@@ -254,7 +254,7 @@ pub enum SubsCmd {
     },
     /// Give a subtitle track the look of a preset. The track's font is kept.
     #[command(
-        after_help = "Example:\n  tandemcut subs style --preset bold-highlight\n\nPresets:\n  clean           white with a thin outline\n  bold-highlight  large capitals, the spoken word in yellow\n  boxed           white on a dark box\n\nSizes follow the project's output height. Change a single field with `tandemcut apply` and a set_track operation."
+        after_help = "Example:\n  tandemcut subs style --preset bold-highlight\n\nPresets:\n  clean           white with a thin outline\n  bold-highlight  large capitals, the spoken word in yellow\n  boxed           white on a dark box\n\nSizes follow the project's output height. set_track (through `tandemcut apply`) replaces the whole style, like every object field: to change one field, send the style with all its fields."
     )]
     Style {
         /// The preset.

@@ -168,6 +168,13 @@
             "null"
           ]
         },
+        "language": {
+          "description": "Subtitle tracks only: the language of the captions, a BCP 47 tag such as `tr` or `en-US`.\nCapital letters follow it: in Turkish and Azerbaijani `i` becomes `İ`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "style": {
           "description": "Subtitle tracks only: the style of every caption.",
           "anyOf": [
@@ -304,7 +311,7 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         }
       },
       "additionalProperties": true

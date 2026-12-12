@@ -1025,8 +1025,8 @@ fn caption_presets_and_ass_export() {
     assert_eq!(
         events,
         [
-            "Dialogue: 0,0:00:01.00,0:00:01.50,Default,,0,0,0,,{\\an5\\pos(960,777.6)}{\\1c&H0000D4FF&}HI{\\r} (THERE)",
-            "Dialogue: 0,0:00:01.50,0:00:02.00,Default,,0,0,0,,{\\an5\\pos(960,777.6)}HI {\\1c&H0000D4FF&}(THERE){\\r}",
+            "Dialogue: 0,0:00:01.00,0:00:01.50,Default,,0,0,0,,{\\an5\\pos(960,777.6)}{\\1c&H00D4FF&}HI{\\r} (THERE)",
+            "Dialogue: 0,0:00:01.50,0:00:02.00,Default,,0,0,0,,{\\an5\\pos(960,777.6)}HI {\\1c&H00D4FF&}(THERE){\\r}",
         ]
     );
 
@@ -1038,4 +1038,33 @@ fn caption_presets_and_ass_export() {
         ass.contains(",&H4C000000,&H00000000,0,0,0,0,100,100,0,0,3,10,0,5,"),
         "{ass}"
     );
+
+    // Turkish captions: the capital of i is İ.
+    std::fs::write(
+        dir.0.join("tr.json"),
+        r#"{"op": "set_track", "args": {"id": "t_subs", "language": "tr"}}"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "tr.json"]);
+    ok(&dir.0, &["subs", "style", "--preset", "bold-highlight"]);
+    ok(&dir.0, &["subs", "export", "out.ass"]);
+    let ass = std::fs::read_to_string(dir.0.join("out.ass")).unwrap();
+    assert!(ass.contains("}Hİ{\\r} (THERE)"), "{ass}");
+
+    // A style or a language belongs to subtitle tracks only.
+    let video = project["tracks"][0]["id"].as_str().unwrap().to_owned();
+    for field in [r#""style": {"uppercase": true}"#, r#""language": "tr""#] {
+        std::fs::write(
+            dir.0.join("wrong.json"),
+            format!(r#"{{"op": "set_track", "args": {{"id": "{video}", {field}}}}}"#),
+        )
+        .unwrap();
+        let out = tandemcut(&dir.0, &["apply", "wrong.json"]);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("only subtitle tracks have a"),
+            "{}",
+            stderr(&out)
+        );
+    }
 }

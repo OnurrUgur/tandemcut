@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// Fields `set_track` may change.
-pub const TRACK_FIELDS: &[&str] = &["name", "muted", "locked", "style"];
+pub const TRACK_FIELDS: &[&str] = &["name", "muted", "locked", "language", "style"];
 /// Fields `trim_clip` may change.
 pub const TRIM_FIELDS: &[&str] = &["start", "in", "out", "duration"];
 /// Fields `set_clip` may change.
@@ -295,6 +295,20 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
         Op::SetTrack(args) => {
             check_fields(&args.fields, TRACK_FIELDS, "set_track")?;
             let t = find_track(doc, &args.id).ok_or_else(|| not_found("track", &args.id))?;
+            let kind = track_kind(doc, t);
+            if kind != "subtitle"
+                && let Some(field) = ["style", "language"]
+                    .into_iter()
+                    .find(|f| args.fields.get(*f).is_some_and(|v| !v.is_null()))
+            {
+                return Err(OpError::new(
+                    "WRONG_TRACK",
+                    format!(
+                        "only subtitle tracks have a {field}; {} is a {kind} track",
+                        args.id
+                    ),
+                ));
+            }
             // Unlocking (or locking) is the one change allowed on a locked track.
             let only_lock = args.fields.keys().all(|k| k == "locked");
             if !only_lock {
@@ -318,7 +332,10 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
             if is_text_op && kind != "text" {
                 return Err(OpError::new(
                     "WRONG_TRACK",
-                    format!("add_text needs a text track; {track} is a {kind} track"),
+                    format!(
+                        "add_text needs a text track; {track} is {} track",
+                        crate::validate::with_article(&kind)
+                    ),
                 ));
             }
             let track_obj = object(&mut list(doc, "tracks")[t]);

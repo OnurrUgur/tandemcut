@@ -113,6 +113,10 @@ pub struct Track {
     /// Default `false`. Tools must not change anything on a locked track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
+    /// Subtitle tracks only: the language of the captions, a BCP 47 tag such as `tr` or `en-US`.
+    /// Capital letters follow it: in Turkish and Azerbaijani `i` becomes `İ`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// Subtitle tracks only: the style of every caption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<Style>,
@@ -263,6 +267,7 @@ pub struct Style {
     /// Subtitle tracks: break a caption into lines of at most this many characters, between
     /// words. Default: one line per line of the caption's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub max_chars: Option<u32>,
     #[serde(flatten)]
     pub extra: Extra,

@@ -152,17 +152,44 @@ impl<'a> Validator<'a> {
                 if let Some(style) = &track.style {
                     self.style(style, format!("{path}.style"));
                 }
+                if let Some(language) = &track.language
+                    && !is_language_tag(language)
+                {
+                    self.push(
+                        format!("{path}.language"),
+                        "BAD_LANGUAGE",
+                        format!(
+                            "language must be a tag such as \"tr\" or \"en-US\", got {language:?}"
+                        ),
+                    );
+                }
                 self.captions(&path, track.captions());
             }
             _ => {
+                for (present, field) in [
+                    (track.style.is_some(), "style"),
+                    (track.language.is_some(), "language"),
+                ] {
+                    if present {
+                        self.push(
+                            format!("{path}.{field}"),
+                            "WRONG_FIELD",
+                            format!(
+                                "only subtitle tracks have a {field}; track {} is {} track",
+                                track.id,
+                                with_article(kind_name(track.kind))
+                            ),
+                        );
+                    }
+                }
                 if track.captions.is_some() {
                     self.push(
                         format!("{path}.captions"),
                         "WRONG_FIELD",
                         format!(
-                            "only subtitle tracks have captions; track {} is a {} track",
+                            "only subtitle tracks have captions; track {} is {} track",
                             track.id,
-                            kind_name(track.kind)
+                            with_article(kind_name(track.kind))
                         ),
                     );
                 }
@@ -714,6 +741,16 @@ fn round_ms(seconds: f64) -> f64 {
     (seconds * 1000.0).round() / 1000.0
 }
 
+/// `a video`, `an audio`: a kind name with its article.
+pub(crate) fn with_article(name: &str) -> String {
+    let article = if name.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
+    format!("{article} {name}")
+}
+
 pub(crate) fn kind_name(kind: TrackKind) -> &'static str {
     match kind {
         TrackKind::Video => "video",
@@ -763,4 +800,14 @@ fn short_number(x: f64) -> String {
     } else {
         x.to_string()
     }
+}
+
+/// A BCP 47 language tag in its common form: a 2 or 3 letter language, then parts of 1 to 8
+/// letters or digits after hyphens (`tr`, `en-US`, `zh-Hant-TW`).
+fn is_language_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let language = parts.next().unwrap_or_default();
+    (2..=3).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
 }

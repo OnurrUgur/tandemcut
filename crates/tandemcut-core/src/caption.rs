@@ -77,9 +77,19 @@ pub struct Look {
     pub caption_box: Option<(String, f64)>,
     pub uppercase: bool,
     pub max_chars: Option<usize>,
+    /// The track's language, for capital letters.
+    pub language: Option<String>,
 }
 
 impl Look {
+    /// The look of a subtitle track.
+    pub fn of_track(track: &Track, settings: &Settings) -> Look {
+        Look {
+            language: track.language.clone(),
+            ..Look::of(track.style.as_ref(), settings)
+        }
+    }
+
     pub fn of(style: Option<&Style>, settings: &Settings) -> Look {
         let empty = Style {
             font: None,
@@ -109,6 +119,7 @@ impl Look {
                 .map(|b| (b.color.clone(), b.padding.unwrap_or(0.0))),
             uppercase: s.uppercase.unwrap_or(false),
             max_chars: s.max_chars.map(|n| n.max(1) as usize),
+            language: None,
         }
     }
 }
@@ -137,7 +148,7 @@ pub struct Span {
 pub fn layout(caption: &Caption, look: &Look) -> Layout {
     let shown = |w: &str| {
         if look.uppercase {
-            w.to_uppercase()
+            uppercase(w, look.language.as_deref())
         } else {
             w.to_owned()
         }
@@ -218,17 +229,37 @@ fn wrap(words: Vec<String>, max: usize) -> Vec<Vec<String>> {
     lines
 }
 
+/// `text` in capital letters for `language`. Rust's `to_uppercase` knows no language, so Turkish
+/// and Azerbaijani, where the capital of `i` is `İ`, are handled here (`ı` becomes `I` either way).
+pub fn uppercase(text: &str, language: Option<&str>) -> String {
+    let primary = language
+        .and_then(|l| l.split('-').next())
+        .map(str::to_ascii_lowercase);
+    if matches!(primary.as_deref(), Some("tr" | "az")) {
+        text.chars()
+            .map(|c| match c {
+                'i' => "İ".to_owned(),
+                _ => c.to_uppercase().collect(),
+            })
+            .collect()
+    } else {
+        text.to_uppercase()
+    }
+}
+
 /// The `.ass` file of a subtitle track: one style, and one event for each change of the spoken
 /// word, so the highlight moves at the words' own times rather than through `\k` karaoke tags.
 /// `font_name` gives the family name of a font asset, which the project does not store.
 pub fn to_ass(project: &Project, track: &Track, font_name: &dyn Fn(&str) -> String) -> String {
     let settings = &project.settings;
-    let look = Look::of(track.style.as_ref(), settings);
+    let look = Look::of_track(track, settings);
     let (w, h) = (settings.width, settings.height);
     let font = look
         .font
         .as_deref()
-        .map_or_else(|| "Arial".to_owned(), font_name);
+        .map_or_else(|| "Arial".to_owned(), font_name)
+        // A comma would end the field in the `Style:` line.
+        .replace(',', " ");
     let (border_style, outline, outline_color) = match &look.caption_box {
         Some((color, padding)) => (3, *padding, ass_color(color)),
         None => (1, look.outline, "&H00000000".to_owned()),
@@ -266,7 +297,7 @@ pub fn to_ass(project: &Project, track: &Track, font_name: &dyn Fn(&str) -> Stri
         number(f64::from(w) / 2.0),
         number(look.y * f64::from(h))
     );
-    let highlight = look.highlight.as_deref().map(ass_color);
+    let highlight = look.highlight.as_deref().map(ass_override_color);
     for caption in track.captions() {
         let layout = layout(caption, &look);
         for span in &layout.spans {
@@ -287,7 +318,7 @@ pub fn to_ass(project: &Project, track: &Track, font_name: &dyn Fn(&str) -> Stri
                     }
                     match (&highlight, span.word) {
                         (Some(c), Some(spoken)) if spoken == index => {
-                            let _ = write!(text, "{{\\1c{c}&}}{}{{\\r}}", escape(word));
+                            let _ = write!(text, "{{{c}}}{}{{\\r}}", escape(word));
                         }
                         _ => text.push_str(&escape(word)),
                     }
@@ -313,6 +344,18 @@ pub fn ass_color(color: &str) -> String {
         byte(2),
         byte(0)
     )
+}
+
+/// Override tags that set the fill color: `\1c&HBBGGRR&`, and `\1a&HAA&` when the color has
+/// transparency, since `\1c` takes no alpha.
+fn ass_override_color(color: &str) -> String {
+    let full = ass_color(color);
+    let (alpha, bgr) = full["&H".len()..].split_at(2);
+    if color.trim_start_matches('#').len() == 8 {
+        format!("\\1c&H{bgr}&\\1a&H{alpha}&")
+    } else {
+        format!("\\1c&H{bgr}&")
+    }
 }
 
 /// `h:mm:ss.cc`, rounded to the centisecond.
@@ -380,7 +423,25 @@ mod tests {
             caption_box: None,
             uppercase: false,
             max_chars,
+            language: None,
         }
+    }
+
+    #[test]
+    fn a_highlight_keeps_its_transparency() {
+        assert_eq!(ass_override_color("#FFD400"), "\\1c&H00D4FF&");
+        assert_eq!(ass_override_color("#FFD40080"), "\\1c&H00D4FF&\\1a&H7F&");
+    }
+
+    #[test]
+    fn capitals_follow_the_language() {
+        assert_eq!(
+            uppercase("istanbul ikinci ılık", Some("tr")),
+            "İSTANBUL İKİNCİ ILIK"
+        );
+        assert_eq!(uppercase("bir iki", Some("az-Latn-AZ")), "BİR İKİ");
+        assert_eq!(uppercase("this is it", Some("en")), "THIS IS IT");
+        assert_eq!(uppercase("straße", None), "STRASSE");
     }
 
     #[test]
