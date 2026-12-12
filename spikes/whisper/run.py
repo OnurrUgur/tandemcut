@@ -133,9 +133,14 @@ def run_cli_dtw(model, wav, lang, vad, name):
             "cpu_percent": None, "words": words, "text": " ".join(w["word"] for w in words)}
 
 
+# Scored by hand with `score.py --one`, so it doesn't change the offsets the matrices learn.
+HAND_ONLY = {"tr-pauses.wav"}
+
+
 def main():
     os.makedirs(RUNS, exist_ok=True)
-    clips = sys.argv[1:] or sorted(glob.glob(os.path.join(HERE, "clips", "*.wav")))
+    clips = sys.argv[1:] or [c for c in sorted(glob.glob(os.path.join(HERE, "clips", "*.wav")))
+                             if os.path.basename(c) not in HAND_ONLY]
     wait_until_quiet()
     results = []
     for wav in clips:

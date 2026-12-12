@@ -10,7 +10,7 @@ It is not a workspace member. It has its own `Cargo.toml` and lockfile; build it
 |---|---|
 | `src/main.rs` | `whisper-spike`: transcribes a 16 kHz mono WAV through `whisper-rs` 0.16 (Metal) and writes the words with their start times, the speed and the peak memory as JSON. `--dtw` and `--vad-blocks` run the recommended pipeline. |
 | `tts_truth.swift` | Speaks a text with a macOS voice and writes the audio plus the exact start of every word, from the synthesizer's own word markers. |
-| `make_clips.py` | Makes the six test clips and their answer keys with `tts_truth.swift`. |
+| `make_clips.py` | Makes the seven test clips and their answer keys with `tts_truth.swift`. |
 | `run.py` | Runs every clip through each engine setup, three models, VAD on and off, each in its own process. |
 | `score.py` | Matches the words to the answer key and reports the start-time error. |
 | `texts/` | The English and Turkish texts the clips are spoken from. |
@@ -70,6 +70,14 @@ One clip by hand:
 ```sh
 target/release/whisper-spike ~/.cache/whisper-cpp/ggml-small-q5_1.bin clips/tr.wav runs/one.json --lang tr \
     --dtw small --vad-blocks ~/.cache/whisper-cpp/ggml-silero-v5.1.2.bin
+```
+
+`run.py` leaves out `tr-pauses` (several VAD blocks), so it doesn't change the offsets the matrices learn. Score it by hand, with the `small` offset learned from the other audio:
+
+```sh
+target/release/whisper-spike ~/.cache/whisper-cpp/ggml-small-q5_1.bin clips/tr-pauses.wav runs/pauses.json --lang tr \
+    --dtw small --vad-blocks ~/.cache/whisper-cpp/ggml-silero-v5.1.2.bin
+python3 -I score.py --one tr-pauses runs/pauses.json 164
 ```
 
 Other WAVs must be 16 kHz mono: `ffmpeg -i in.mp4 -ar 16000 -ac 1 -c:a pcm_s16le out.wav`.

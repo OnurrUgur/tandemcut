@@ -67,11 +67,11 @@ As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFm
 
 ## D5. whisper.cpp for automatic subtitles
 
-**Decision.** whisper.cpp 1.9.6 (MIT, Metal and Core ML on Apple Silicon). We wrap it in our own thin crate. `whisper-rs` 0.16 (Unlicense) is a starting point, but it lags upstream. Models are downloaded on first use, never shipped in the repo.
+**Decision.** whisper.cpp (MIT, Metal on Apple Silicon) through `whisper-rs` 0.16 (Unlicense), which bundles whisper.cpp 1.8.3. Our own thin crate wraps it, so the rest of the code never sees `whisper-rs`. Models are downloaded on first use, never shipped in the repo. (Updated after the spike below; the first plan was our own bindings to 1.9.6.)
 
 **Risk.** Word-level timestamps are still marked "experimental" upstream. We test them in week 2 on real talking-head clips. If they are not good enough, we align words with a separate forced-alignment step later; sentence-level captions still work.
 
-**Spike (2026-12-12, #11, [report](spikes/whisper.md)).** On synthetic speech in English and Turkish, `small` passes all three criteria with DTW word times and a fixed offset of about 150 ms: a median word-start error of 43–65 ms and a p90 of 96–166 ms, at 0.08–0.13× real time and under 600 MB. Plain token timestamps miss the 120 ms target. So:
+**Spike (2026-12-12, #11, [report](spikes/whisper.md)).** On synthetic speech in English and Turkish, `small` passes all three criteria with DTW word times and a fixed offset of about 150 ms: a median word-start error of 54–65 ms and a p90 of 96–166 ms, at 0.08–0.13× real time and under 600 MB. Plain token timestamps miss the 120 ms target. So:
 
 - **The crate wraps `whisper-rs` 0.16**, which bundles whisper.cpp 1.8.3. It has the VAD and DTW calls we need, and DTW timing measured the same on 1.8.3, 1.8.4 and 1.9.6. We write no bindings of our own unless `whisper-rs` falls behind on something we need.
 - **We run VAD ourselves** (`WhisperVadContext`) and transcribe each speech block on its own. whisper.cpp's built-in VAD is ignored by `whisper-rs` (it calls `whisper_full_with_state`, which skips VAD), and it doesn't map DTW times back.

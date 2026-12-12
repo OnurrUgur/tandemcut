@@ -10,7 +10,7 @@ Issue #11, decision D5. Code: [`spikes/whisper/`](../../spikes/whisper/). Measur
 - DTW word times;
 - our own VAD step that transcribes each speech block on its own.
 
-Across six clips (English, Turkish, fast Turkish, Turkish over music, two English speakers, Turkish after 20 s of silence), this setup gives a median start error of 43–65 ms and a p90 of 96–166 ms, once a constant lag of about 150 ms is taken off. It runs at 0.08–0.13× real time and peaks under 600 MB.
+Across six clips (English, Turkish, fast Turkish, Turkish over music, two English speakers, Turkish after 20 s of silence), this setup gives a median start error of 54–65 ms and a p90 of 96–166 ms, once a constant lag of about 150 ms is taken off. It runs at 0.08–0.13× real time and peaks under 600 MB.
 
 The speech is from the macOS synthesizer, which reports the exact start of each word. Real speech is harder, so these errors are a lower bound. The check on the maintainer's recordings is still open (see [What is left](#what-is-left)).
 
@@ -18,10 +18,10 @@ The speech is from the macOS synthesizer, which reports the exact start of each 
 
 | Pass criterion (`small`, M1 Pro) | Target | Result |
 |---|---|---|
-| Median word-start error | ≤ 120 ms | **43–65 ms** with DTW and the offset, per clip. Token timestamps: 85–195 ms, over the limit on 4 of 5 clips with either engine |
+| Median word-start error | ≤ 120 ms | **54–65 ms** with DTW and the offset, per clip. Token timestamps: 85–195 ms, over the limit on 4 of 5 clips with either engine |
 | p90 word-start error | ≤ 300 ms | **96–166 ms** with DTW and the offset. Token timestamps: 191–457 ms |
 | Speed | ≤ 0.3× real time | **0.08–0.13×** (a minute of audio in 5–8 s). `whisper-cli` 1.9.6 with DTW: 0.05–0.08× |
-| Peak memory | < 1.5 GB | **540–572 MB** |
+| Peak memory | < 1.5 GB | **539–575 MB** |
 
 ## Machine
 
@@ -63,9 +63,9 @@ As a check, for words that follow a pause, the audio's energy rises a median of 
 - the mean signed error (positive means whisper is late);
 - how many of the key's words were matched. This also gives a rough idea of how well the text was recognized.
 
-**Offset.** DTW times lag the true start by a nearly constant amount. To judge an offset fairly, each clip is corrected with the median signed error of the same setup on the other clips, never with its own data. `tr-silence` and `tr-fast` share their audio, so neither is used for the other.
+**Offset.** DTW times lag the true start by a nearly constant amount. To judge an offset fairly, each clip is corrected with the median signed error of the same setup on the other clips, never with its own data. Clips made from the same audio are never used for each other: `tr` and `tr-music` (the same samples, with music added), and `tr-fast`, `tr-silence` and `tr-pauses`.
 
-The clips are still not fully independent: `tr-music` and `tr-fast` reuse the `tr` text and voice, and `en-two` reuses the `en` voice for half its sentences. The offsets agree across both languages and all three voices (130–164 ms for `small`), so the effect is small, but the real recordings must confirm them.
+The clips are still not fully independent: `tr-fast` reuses the `tr` text and voice, and `en-two` reuses the `en` voice for half its sentences. The offsets agree across both languages and all three voices (119–164 ms for `small`), so the effect is small, but the real recordings must confirm them.
 
 **What is not scored.** Only words that whisper got right are timed. Misrecognized words (4–11 of 164 in Turkish with `small`) and made-up words are left out, and they are likely the hardest ones to time. The "words recognized" table shows how many were left out.
 
@@ -78,17 +78,17 @@ Median / p90 in ms after the leave-one-out offset; the offset learned is in brac
 | Clip | `base` | `small` | `medium` |
 |---|---|---|---|
 | `en` | 65 / 187 (+149) | **56 / 153** (+137) | 65 / 196 (+264) |
-| `tr` | 58 / 197 (+141) | **43 / 136** (+130) | 94 / 246 (+247) |
+| `tr` | 62 / 203 (+136) | **54 / 147** (+119) | 107 / 260 (+234) |
 | `tr-fast` | 69 / 120 (+180) | **65 / 97** (+164) | 101 / 161 (+303) |
-| `tr-music` | 61 / 238 (+143) | **48 / 143** (+130) | 87 / 251 (+247) |
+| `tr-music` | 66 / 245 (+136) | **58 / 154** (+119) | 100 / 265 (+234) |
 | `en-two` | 68 / 199 (+148) | **54 / 166** (+136) | 62 / 209 (+264) |
 | `tr-silence` | 64 / 116 (+180) | **64 / 96** (+164) | 102 / 161 (+303) |
 
 Without the offset, `small` gives medians of 101–176 ms and p90s of 168–303 ms, with a mean lag of 111–191 ms.
 
-**Several blocks.** `tr-pauses` came out as 6 VAD blocks. With `small` and the 164 ms offset, the error is 66 / 100 ms and 153 of 164 words are matched. That is the same as without VAD (64 / 97 ms, 153 words), so cutting into blocks lost nothing here.
+**Several blocks.** `tr-pauses` came out as 6 VAD blocks. With `small` and the 164 ms offset learned from the other audio, the error is 66 / 100 ms and 153 of 164 words are matched. That is the same as without VAD (64 / 97 ms, 153 words), so cutting into blocks lost nothing here. This clip was run by hand, not in the matrix; the README has the command.
 
-**Same timing in every version.** With `small`, the raw DTW numbers through `whisper-rs` (1.8.3) equal those of `whisper-cli` 1.9.6 to the millisecond on all five shared clips; for example, `en` is 148 / 291 ms raw in both. With `base` and `medium` they differ by at most 2 ms. Homebrew's 1.8.4 scores `tr` the same too (40 / 125 ms with the offset).
+**Same timing in every version.** With `small`, the raw DTW numbers through `whisper-rs` (1.8.3) equal those of `whisper-cli` 1.9.6 to the millisecond on all five shared clips; for example, `en` is 148 / 291 ms raw in both. With `base` and `medium` they differ by at most 2 ms. Homebrew's 1.8.4 scores `tr` the same as 1.9.6 too, with the same offset in both.
 
 ### Token timestamps (VAD off, no offset)
 
@@ -118,7 +118,7 @@ Median / p90 in ms. A constant offset does not help these: the lag changes sign 
 | `base` | `whisper-cli`, token | 0.022–0.034× | 272–283 MB | 0.04 s | 86–90% |
 | `small` | `whisper-rs`, token | 0.041–0.063× | 509–515 MB | 0.15 s | 44–47% |
 | `small` | `whisper-cli`, token | 0.042–0.063× | 533–538 MB | 0.08 s | 51–55% |
-| `small` | **`whisper-rs`, DTW, VAD blocks** | **0.078–0.128×** | **540–572 MB** | 0.15 s | 46–48% |
+| `small` | **`whisper-rs`, DTW, VAD blocks** | **0.078–0.128×** | **539–575 MB** | 0.15 s | 46–48% |
 | `small` | `whisper-cli`, DTW | 0.051–0.080× | 552–583 MB | 0.08 s | – |
 | `medium` | `whisper-rs`, token | 0.094–0.137× | 1,152–1,161 MB | 0.27 s | 22–25% |
 | `medium` | `whisper-cli`, token | 0.099–0.145× | 1,176–1,181 MB | 0.19 s | 28–31% |
@@ -156,13 +156,13 @@ Running VAD ourselves avoids it: each speech block is transcribed on its own, an
 
 ### 5. DTW lags by a near-constant amount that depends on the model
 
-The lag is about 150 ms for `small` (130–164 ms across clips), 140–180 ms for `base`, and 245–305 ms for `medium`. Taking it off leaves errors well inside the target. Token timestamps lag by −150 to +190 ms depending on the clip, so no fixed offset fixes them.
+The lag is about 150 ms for `small` (119–164 ms across clips), 136–180 ms for `base`, and 234–303 ms for `medium`. Taking it off leaves errors well inside the target. Token timestamps lag by −150 to +190 ms depending on the clip, so no fixed offset fixes them.
 
 DTW needs flash attention off. With it on, whisper.cpp logs `dtw_token_timestamps is not supported with flash_attn - disabling` and returns `t_dtw = -1` for every token. That warning is easy to miss: `whisper-rs` drops whisper.cpp's log unless a logger is installed, and `whisper-cli` prints it among the load messages.
 
 ### 6. `medium` is not better at timing
 
-`medium` recognizes 2–7 more Turkish words than `small`, but its DTW timing is worse (median 62–102 ms against 43–65 ms), and it uses twice the memory and time. `base` misses 14–29 of the 164 Turkish words. `small` is the default.
+`medium` recognizes 2–7 more Turkish words than `small`, but its DTW timing is worse (median 62–107 ms against 54–65 ms), and it uses twice the memory and time. `base` misses 14–29 of the 164 Turkish words. `small` is the default.
 
 ## Decision
 
@@ -171,7 +171,7 @@ DTW needs flash attention off. With it on, whisper.cpp logs `dtw_token_timestamp
 1. **Depend on `whisper-rs` 0.16** with the `metal` feature. It bundles whisper.cpp 1.8.3 (MIT) and is Unlicense, both on our allow-list.
 2. **Run VAD itself.** Use `WhisperVadContext::segments_from_samples` with Silero v5.1.2. Merge segments less than 2 s apart into blocks, and pad each block by 0.2 s; these are starting values. **Never** use `FullParams::enable_vad`: it does nothing (finding 1).
 3. **Transcribe each block on its own** with DTW: `DtwParameters` with the model's preset, flash attention off, beam 5, the language from the project or `auto`. A word starts at its first token's `t_dtw`, minus the model's offset, plus the block's start.
-4. **Default to `small`.** Use offsets of 150 ms for `small`, 155 ms for `base` and 270 ms for `medium` until the real recordings refine them.
+4. **Default to `small`.** Use offsets of 145 ms for `small`, 155 ms for `base` and 270 ms for `medium` until the real recordings refine them.
 5. **Route whisper.cpp's log into ours,** through `whisper-rs`'s `log_backend` feature, so warnings like the flash-attention one (finding 5) are seen.
 
 The spike's `whisper-spike --dtw small --vad-blocks <vad model>` is this setup; the VAD blocks and the DTW words take about 85 lines (`spikes/whisper/src/main.rs`).

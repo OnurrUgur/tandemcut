@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.path.join(HERE, "runs")
 CLIPS = os.path.join(HERE, "clips")
 # Clips made from the same audio; one is never corrected with the other's data.
-SAME_AUDIO = [{"tr-fast.wav", "tr-silence.wav"}]
+SAME_AUDIO = [{"tr-fast.wav", "tr-silence.wav", "tr-pauses.wav"}, {"tr.wav", "tr-music.wav"}]
 
 
 def related(a, b):
@@ -75,7 +75,23 @@ def corrected(out):
             s["corrected"]["median_ms"], s["corrected"]["p90_ms"]))
 
 
+def one(clip, run, shift_ms):
+    """Scores one run by hand: `score.py --one tr-pauses runs/pauses.json 164`. The offset is
+    taken off before the error is measured."""
+    with open(os.path.join(CLIPS, clip + ".truth.json")) as f:
+        truth = json.load(f)["words"]
+    with open(run) as f:
+        words = [dict(w, start=w["start"] - shift_ms / 1000) for w in json.load(f)["words"]]
+    s = score(truth, words)
+    print("%s  %d/%d matched  median %.0f ms  p90 %.0f ms  bias %+.0f ms  max %.0f ms  (offset %d ms taken off)" % (
+        clip, s["matched"], s["truth_words"], s["median_ms"], s["p90_ms"], s["mean_signed_ms"], s["max_ms"],
+        shift_ms))
+
+
 def main():
+    if sys.argv[1:2] == ["--one"]:
+        one(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 0)
+        return
     name = sys.argv[1] if len(sys.argv) > 1 else "matrix.json"
     with open(os.path.join(RUNS, name)) as f:
         runs = json.load(f)
