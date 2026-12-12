@@ -215,6 +215,70 @@ fn undo_a_whole_agent_session() {
     );
 }
 
+/// A hand edit of the JSON is logged by the next command as one direct edit, and `undo` puts the
+/// file back exactly (#25).
+#[test]
+fn a_hand_edit_is_logged_and_can_be_undone() {
+    let dir = Scratch::project("hand-edit");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, before.replace("\"Main\"", "\"Interview\"")).unwrap();
+
+    // Any command that opens the project logs the edit first; `undo` then takes it back.
+    assert_eq!(
+        ok(&dir.0, &["undo"]),
+        "Undid #4: edited the file directly (1 change). Now at rev 5.\n"
+    );
+    assert_eq!(
+        log_without_times(&dir.0)[3..],
+        [
+            "#4 external edited the file directly (1 change)  (undone)",
+            "#5 cli undid #4: edited the file directly (1 change)",
+        ]
+    );
+    let after = std::fs::read_to_string(&file).unwrap();
+    let rev = |text: &str| -> Value {
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        v.as_object_mut().unwrap().remove("rev");
+        v.as_object_mut().unwrap().remove("head");
+        v
+    };
+    assert_eq!(rev(&after), rev(&before));
+    assert!(after.contains("\"name\": \"Main\""), "{after}");
+}
+
+/// A hand edit that breaks the project is reported with its problems and exit code 2; nothing is
+/// logged or written until it is fixed.
+#[test]
+fn an_invalid_hand_edit_exits_with_2() {
+    let dir = Scratch::project("hand-edit-invalid");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let broken = before.replace("\"fps\": 30", "\"fps\": -1");
+    assert_ne!(broken, before);
+    std::fs::write(&file, &broken).unwrap();
+
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).starts_with(
+            "error: the file was edited directly and is now invalid; fix it, then try again:\n"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("fps"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+    let json = json_out(&tandemcut(
+        &dir.0,
+        &["marker", "add", "--at", "1", "--label", "intro", "--json"],
+    ));
+    assert_eq!(json["error"]["code"], "EDITED_INVALID");
+
+    std::fs::write(&file, &before).unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+}
+
 #[test]
 fn nothing_to_undo_or_redo_exits_with_1() {
     let dir = Scratch::new("nothing");

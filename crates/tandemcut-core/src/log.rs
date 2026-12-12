@@ -97,6 +97,13 @@ pub fn lock_path(project: &Path) -> std::path::PathBuf {
     sibling(project, |stem| format!(".{stem}.lock"))
 }
 
+/// The copy of the last logged state next to a project: `film.tandem.json` →
+/// `.film.tandem.last`. Written with every logged change, so a direct edit of the JSON can be
+/// diffed against it and logged as an undoable `external_edit` (#25).
+pub fn last_path(project: &Path) -> std::path::PathBuf {
+    sibling(project, |stem| format!(".{stem}.last"))
+}
+
 fn sibling(project: &Path, name: impl Fn(&str) -> String) -> std::path::PathBuf {
     let file = project
         .file_name()

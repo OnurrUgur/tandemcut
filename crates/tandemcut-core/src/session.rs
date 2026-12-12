@@ -39,10 +39,11 @@ pub struct Conflict {
     pub op_index: usize,
     pub op: String,
     pub mismatches: Vec<Mismatch>,
-    /// Someone edited the JSON directly since the caller's revision. That edit has no stored
-    /// patch yet (#25), so nothing the caller read can be checked against it: every operation
-    /// that depends on existing content conflicts, and `mismatches` may be empty. Read the
-    /// project again and retry.
+    /// Someone edited the JSON directly since the caller's revision while no copy of the last
+    /// logged state was kept, so that edit has no stored patch and nothing the caller read can
+    /// be checked against it: every operation that depends on existing content conflicts, and
+    /// `mismatches` may be empty. Read the project again and retry. A direct edit logged with
+    /// its patch is checked like any other change and never sets this.
     pub external_edit: bool,
     /// The other side's logged changes since the caller's revision that touched the same things.
     pub theirs: Vec<Record>,
@@ -68,6 +69,10 @@ pub enum ApplyError {
     },
     #[error("the change would make the project invalid: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     Invalid(Vec<Issue>),
+    /// The JSON was edited directly and the edit leaves problems the last logged state did not
+    /// have. Nothing is logged or written until the file is fixed (#25).
+    #[error("the file was edited directly and is now invalid; fix it, then try again: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    EditedInvalid(Vec<Issue>),
     #[error("revision {base_rev} cannot be rebuilt from the log; read the project again")]
     BaseUnavailable { base_rev: u64 },
     /// `undo` or `redo` found nothing it can take back.
@@ -134,7 +139,10 @@ impl Session {
             drop_pre: None,
         };
         let _lock = session.lock()?;
-        session.project = session.recover()?;
+        let mut project = session.recover()?;
+        let mut history = log::read(&log::log_path(&session.path))?;
+        session.absorb_outside_edit(&mut project, &mut history, false)?;
+        session.project = project;
         Ok(session)
     }
 
@@ -246,19 +254,7 @@ impl Session {
 
         // 1. A content hash that does not match means someone edited the JSON directly. It is a
         //    change of its own, in a batch of its own.
-        if current.head.as_deref() != Some(content_hash(&current).as_str()) {
-            let rev = current.rev + 1;
-            let edit_batch = new_token("b", &self.path);
-            let record = self.record(rev, current.rev, &at, &edit_batch, EXTERNAL_EDIT, json!({}));
-            if !mode.dry {
-                log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
-            }
-            history.push(record);
-            current.rev = rev;
-            if !mode.dry {
-                self.write(&mut current)?;
-            }
-        }
+        self.absorb_outside_edit(&mut current, &mut history, mode.dry)?;
         if !mode.dry {
             self.project = current.clone();
         }
@@ -282,6 +278,18 @@ impl Session {
 
                 // 2. Fill in missing IDs; refuse IDs that were ever used.
                 let mut ops: Vec<Op> = ops.into_iter().flat_map(flatten).collect();
+                if !mode.restoring
+                    && let Some(i) = ops.iter().position(|op| matches!(op, Op::Patch { .. }))
+                {
+                    return Err(rejected(
+                        i,
+                        "patch",
+                        OpError::new(
+                            "BAD_ARGS",
+                            "patch only takes back a direct edit; use the named operations",
+                        ),
+                    ));
+                }
                 let used = used_ids(&current, &history);
                 let created_ids = assign_ids(&mut ops, &used, mode.restoring)?;
 
@@ -343,12 +351,12 @@ impl Session {
         };
         let base_rev = since;
 
-        // 4. Check each expectation against the file as it is, then apply. A direct edit since
-        //    the caller's revision cannot be undone to rebuild what the caller saw (#25), so any
-        //    operation that depends on existing content conflicts with it.
+        // 4. Check each expectation against the file as it is, then apply. A direct edit logged
+        //    without a patch since the caller's revision cannot be undone to rebuild what the
+        //    caller saw, so any operation that depends on existing content conflicts with it.
         let external: Vec<Record> = history
             .iter()
-            .filter(|r| r.rev > base_rev && r.op == EXTERNAL_EDIT)
+            .filter(|r| r.rev > base_rev && r.op == EXTERNAL_EDIT && r.inv.is_none())
             .cloned()
             .collect();
         let targets: HashSet<u64> = undoes.iter().flatten().copied().collect();
@@ -440,12 +448,19 @@ impl Session {
         if pending.is_empty() {
             return Ok(project);
         }
+        // The copy of the last written state is newer than the file: someone put an older file
+        // back (from git, say) after it was written. Not a crash; the caller logs it as a
+        // direct edit.
+        if read_file(&log::last_path(&self.path)).is_ok_and(|last| last.rev > project.rev) {
+            return Ok(project);
+        }
         let last = pending.iter().map(|r| r.rev).max().unwrap_or(project.rev);
         let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
         let at = log::now();
 
         // The JSON was edited by hand after the crash: the logged change was made against a file
-        // that no longer exists. Cancel it and log the hand edit, never re-apply over it.
+        // that no longer exists. Cancel it; the caller then logs the hand edit. Never re-apply
+        // over it.
         if project.head.as_deref() != Some(content_hash(&project).as_str()) {
             let aborted = self.record(
                 last + 1,
@@ -455,17 +470,7 @@ impl Session {
                 ABORTED,
                 json!({ "revs": revs }),
             );
-            let edit = self.record(
-                last + 2,
-                last + 1,
-                &at,
-                "recovery",
-                EXTERNAL_EDIT,
-                json!({}),
-            );
-            log::append(&log_path, &[aborted, edit])?;
-            project.rev = last + 2;
-            self.write(&mut project)?;
+            log::append(&log_path, &[aborted])?;
             return Ok(project);
         }
 
@@ -522,6 +527,82 @@ impl Session {
     fn write(&self, project: &mut Project) -> Result<(), ApplyError> {
         project.head = Some(content_hash(project));
         write_file(&self.path, project)?;
+        write_file(&log::last_path(&self.path), project)?;
+        Ok(())
+    }
+
+    /// Logs a direct edit of the JSON as one `external_edit`, in a batch of its own, by
+    /// `external`. A direct edit shows as a `head` that does not match the content, or as a file
+    /// older than the log (an old copy put back). The record carries the JSON Patch from the last
+    /// logged state (`.last`) to the file, and its inverse, so the edit can be undone and older
+    /// revisions rebuilt (#25). An edit that changed only formatting or `rev` logs nothing. An
+    /// edit that leaves new validation problems is refused and nothing is written. Without a
+    /// usable `.last` the edit is logged without a patch. Call with the lock held.
+    fn absorb_outside_edit(
+        &mut self,
+        current: &mut Project,
+        history: &mut Vec<Record>,
+        dry: bool,
+    ) -> Result<(), ApplyError> {
+        let last_path = log::last_path(&self.path);
+        let last = read_file(&last_path).ok();
+        let logged_rev = history.last().map_or(0, |r| r.rev);
+        let clean = current.head.as_deref() == Some(content_hash(current).as_str());
+        if clean && current.rev >= logged_rev {
+            // Keep the copy current: projects from before it existed, or a write that stopped
+            // between the file and the copy.
+            if !dry && last.as_ref().is_none_or(|last| last != current) {
+                write_file(&last_path, current)?;
+            }
+            return Ok(());
+        }
+        if let Some(last) = &last
+            && content(last) == content(current)
+        {
+            // Only formatting or `rev` changed: put the logged revision back, log nothing.
+            current.rev = logged_rev.max(last.rev);
+            if !dry {
+                self.write(current)?;
+            }
+            return Ok(());
+        }
+        // `.last` must be the state the edit started from: the one the file's `head` names, or
+        // the newest logged state. Otherwise the diff would be wrong.
+        let last = last.filter(|last| {
+            current.head.as_deref() == Some(content_hash(last).as_str()) || last.rev == logged_rev
+        });
+        let (args, inv) = match &last {
+            Some(last) => {
+                let issues = new_issues(last, current);
+                if !issues.is_empty() {
+                    return Err(ApplyError::EditedInvalid(issues));
+                }
+                let (before, after) = (content(last), content(current));
+                let patch = json_patch::diff(&before, &after);
+                let inverse = json_patch::diff(&after, &before);
+                (
+                    json!({ "patch": patch }),
+                    Some(json!({ "op": "patch", "args": { "patch": inverse } })),
+                )
+            }
+            None => (json!({}), None),
+        };
+        let rev = logged_rev.max(current.rev) + 1;
+        let batch = new_token("b", &self.path);
+        let mut record = self.record(rev, rev - 1, &log::now(), &batch, EXTERNAL_EDIT, args);
+        record.by = "external".to_owned();
+        record.inv = inv.map(|mut inv| {
+            normalize_numbers(&mut inv);
+            inv
+        });
+        if !dry {
+            log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+        }
+        history.push(record);
+        current.rev = rev;
+        if !dry {
+            self.write(current)?;
+        }
         Ok(())
     }
 
@@ -582,8 +663,9 @@ fn new_issues(before: &Project, next: &Project) -> Vec<Issue> {
         .collect()
 }
 
-/// Rebuilds the project as it was at `base_rev` by undoing later log records. Outside edits have
-/// no stored undo yet (#25) and are taken as part of the current file. `None` if an undo fails.
+/// Rebuilds the project as it was at `base_rev` by undoing later log records. Outside edits
+/// logged without a patch cannot be undone and are taken as part of the current file. `None` if
+/// an undo fails.
 fn rebuild(current: &Value, history: &[Record], base_rev: u64) -> Option<Value> {
     rebuild_with(current, history, base_rev, |_, _| Some(()))
 }
@@ -604,7 +686,10 @@ fn rebuild_with(
         .collect();
     let mut state = current.clone();
     for record in history.iter().rev().filter(|r| r.rev > base_rev) {
-        if record.op == EXTERNAL_EDIT || record.op == ABORTED || aborted.contains(&record.rev) {
+        if (record.op == EXTERNAL_EDIT && record.inv.is_none())
+            || record.op == ABORTED
+            || aborted.contains(&record.rev)
+        {
             continue;
         }
         visit(&state, record)?;
@@ -667,6 +752,14 @@ fn used_ids(project: &Project, history: &[Record]) -> HashSet<String> {
     fn collect(value: &Value, out: &mut HashSet<String>) {
         match value {
             Value::Object(map) => {
+                // A patch step that sets an ID: `{"op": "replace", "path": ".../id", "value": "c_7"}`.
+                if let (Some(path), Some(id)) = (
+                    map.get("path").and_then(Value::as_str),
+                    map.get("value").and_then(Value::as_str),
+                ) && path.ends_with("/id")
+                {
+                    out.insert(id.to_owned());
+                }
                 for (key, v) in map {
                     if (key == "id" || key == "new_id")
                         && let Some(s) = v.as_str()
@@ -777,6 +870,16 @@ fn rejected(op_index: usize, op: &str, error: OpError) -> ApplyError {
         op: op.to_owned(),
         error,
     }
+}
+
+/// What a direct edit is compared on: the project without `rev` and `head`.
+fn content(project: &Project) -> Value {
+    let mut value = to_value(project);
+    if let Some(map) = value.as_object_mut() {
+        map.remove("rev");
+        map.remove("head");
+    }
+    value
 }
 
 fn to_value(project: &Project) -> Value {

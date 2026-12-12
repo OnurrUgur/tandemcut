@@ -429,8 +429,10 @@ fn removed_clips_come_back_under_their_own_id() {
     assert_eq!(clip_field(&path, "c_3", "opacity"), Value::Null);
 }
 
+/// A direct edit is logged with its patch, so undo takes it back and redo puts it again, and it
+/// no longer blocks undoing older changes that touch other things (#25).
 #[test]
-fn a_direct_edit_cannot_be_undone_and_blocks_older_undos() {
+fn a_direct_edit_is_undone_and_redone() {
     let dir = Scratch::new("external");
     let path = dir.example();
     let mut s = Session::open(&path, agent()).unwrap();
@@ -441,17 +443,89 @@ fn a_direct_edit_cannot_be_undone_and_blocks_older_undos() {
         0,
     )
     .unwrap();
+    let before = read_file(&path).unwrap();
     let text = std::fs::read_to_string(&path)
         .unwrap()
         .replace("\"opacity\": 1", "\"opacity\": 0.9");
     std::fs::write(&path, text).unwrap();
 
     let mut cli = Session::open(&path, Actor::Cli).unwrap();
-    // Opening logs the direct edit as #2.
+    // Opening logs the direct edit as #2; undo takes it back exactly.
+    assert_eq!(records(&path)[1].op, "external_edit");
+    let undone = cli.undo(Selector::Last(None)).unwrap();
+    assert_eq!(undone.rev, 3);
+    assert_eq!(
+        without_rev(read_file(&path).unwrap()),
+        without_rev(before.clone())
+    );
+    let log = records(&path);
+    assert_eq!((log[2].op.as_str(), log[2].undoes), ("patch", Some(2)));
+
+    // Redo puts the edit back, by the same patch.
+    cli.redo().unwrap();
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.9));
+
+    // The agent's older trim touches something else, so it can still be undone.
+    cli.undo(by_agent()).unwrap();
+    assert_eq!(clip_field(&path, "c_1", "out"), json!(11));
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.9));
+}
+
+/// Undoing a direct edit expects the values it left; if something changed them since, the undo
+/// is a conflict and nothing is written.
+#[test]
+fn undoing_a_direct_edit_conflicts_with_later_changes_to_the_same_values() {
+    let dir = Scratch::new("external-conflict");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"opacity\": 1", "\"opacity\": 0.9");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+
+    let err = s.undo(Selector::Rev(1)).unwrap_err();
+    let ApplyError::Conflict(c) = &err else {
+        panic!("expected a conflict, got {err}");
+    };
+    assert_eq!(c.mismatches[0].path, "/tracks/1/clips/0/opacity");
+    assert_eq!(c.mismatches[0].expected, json!(0.9));
+    assert_eq!(c.mismatches[0].found, json!(0.5));
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.5));
+}
+
+/// Without the copy of the last logged state, a direct edit is logged without a patch: it
+/// cannot be undone, and it blocks undoing anything older that it may have touched.
+#[test]
+fn a_direct_edit_without_a_copy_cannot_be_undone() {
+    let dir = Scratch::new("external-no-copy");
+    let path = dir.example();
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
+        )],
+        0,
+    )
+    .unwrap();
+    std::fs::remove_file(log::last_path(&path)).unwrap();
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"opacity\": 1", "\"opacity\": 0.9");
+    std::fs::write(&path, text).unwrap();
+
+    let mut cli = Session::open(&path, Actor::Cli).unwrap();
     let err = cli.undo(Selector::Last(None)).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "the newest change (#2) is a direct edit of the file, which cannot be undone yet (#25)"
+        "the newest change (#2) is a direct edit of the file made when no copy of the last saved state was kept, so it cannot be undone"
     );
     let err = cli.undo(by_agent()).unwrap_err();
     assert!(

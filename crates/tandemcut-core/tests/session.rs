@@ -236,10 +236,55 @@ fn changes_that_break_the_project_are_refused() {
 }
 
 #[test]
-fn direct_edits_are_logged_then_editing_continues() {
+fn direct_edits_are_logged_with_their_patch() {
     let dir = Scratch::new("external");
     let path = dir.example();
     let mut s = Session::open(&path, Actor::Cli).unwrap();
+    assert!(log::last_path(&path).exists(), "a clean open keeps a copy");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
+
+    // The hand edit is logged with its patch. A change made before it was seen still applies,
+    // because it does not touch what the edit changed.
+    let applied = s
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+            )],
+            0,
+        )
+        .unwrap();
+    assert_eq!(applied.rev, 2);
+    let log = records(&path);
+    assert_eq!(log.len(), 2);
+    assert_eq!((log[0].rev, log[0].base), (1, 0));
+    assert_eq!(log[0].op, "external_edit");
+    assert_eq!(log[0].by, "external");
+    assert_eq!(
+        log[0].args,
+        json!({"patch": [{"op": "replace", "path": "/tracks/0/name", "value": "Talking head"}]})
+    );
+    assert_eq!(
+        log[0].inv,
+        Some(json!({"op": "patch", "args": {"patch": [
+            {"op": "replace", "path": "/tracks/0/name", "value": "Main"}
+        ]}}))
+    );
+    assert_eq!(log[1].op, "set_clip");
+    let file = read_file(&path).unwrap();
+    assert_eq!(file.tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(file.tracks[1].clips()[0].opacity, Some(0.5));
+    assert_eq!(read_file(&log::last_path(&path)).unwrap(), file);
+}
+
+/// Without the copy of the last logged state, a direct edit is logged without a patch: it
+/// cannot be undone, and anything made before it conflicts (the behaviour before #25).
+#[test]
+fn a_direct_edit_without_a_copy_is_logged_without_a_patch() {
+    let dir = Scratch::new("external-no-copy");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    std::fs::remove_file(log::last_path(&path)).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
     let set_opacity = || {
@@ -248,25 +293,24 @@ fn direct_edits_are_logged_then_editing_continues() {
         )]
     };
 
-    // The hand edit is logged; a change made before it was seen conflicts with it.
     let Err(ApplyError::Conflict(c)) = s.apply(set_opacity(), 0) else {
-        panic!("a change made before a hand edit must conflict");
+        panic!("a change made before an unpatched hand edit must conflict");
     };
     assert!(c.external_edit);
     assert_eq!(c.theirs.len(), 1);
-    assert_eq!(c.theirs[0].op, "external_edit");
     let log = records(&path);
     assert_eq!(log.len(), 1);
-    assert_eq!((log[0].rev, log[0].base), (1, 0));
+    assert_eq!(
+        (log[0].op.as_str(), &log[0].args),
+        ("external_edit", &json!({}))
+    );
+    assert!(log[0].inv.is_none());
 
-    // After reading the file again, editing continues.
+    // After reading the file again, editing continues, and the copy is back.
     let base = s.reload().unwrap().rev;
     assert_eq!(base, 1);
-    let applied = s.apply(set_opacity(), base).unwrap();
-    assert_eq!(applied.rev, 2);
-    assert_eq!(records(&path)[1].op, "set_clip");
-    let file = read_file(&path).unwrap();
-    assert_eq!(file.tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(s.apply(set_opacity(), base).unwrap().rev, 2);
+    assert!(log::last_path(&path).exists());
 }
 
 /// The case from the review of PR #49: an agent read revision 0, a person changed a volume by
@@ -288,11 +332,112 @@ fn a_stale_change_never_overwrites_a_hand_edit() {
     let Err(ApplyError::Conflict(c)) = result else {
         panic!("expected a conflict, got {result:?}");
     };
-    assert!(c.external_edit);
+    assert!(!c.external_edit, "the patch lets the normal check run");
+    assert_eq!(c.mismatches.len(), 1);
+    assert_eq!(c.mismatches[0].path, "clips.c_5.volume");
+    assert_eq!(c.mismatches[0].expected, json!(0.25));
+    assert_eq!(c.mismatches[0].found, json!(0.9));
     assert_eq!(c.theirs[0].op, "external_edit");
     let file = read_file(&path).unwrap();
     assert_eq!(file.tracks[4].clips()[0].volume, Some(0.9));
     assert_eq!(file.rev, 1);
+}
+
+/// A hand edit that breaks the project is refused: nothing is logged or written, and the file
+/// keeps the edit so it can be fixed.
+#[test]
+fn an_invalid_hand_edit_is_refused() {
+    let dir = Scratch::new("hand-edit-invalid");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let broken = text.replace("\"volume\": 0.25", "\"volume\": 5");
+    std::fs::write(&path, &broken).unwrap();
+
+    let err = Session::open(&path, Actor::Cli).err().expect("refused");
+    let ApplyError::EditedInvalid(issues) = &err else {
+        panic!("expected EditedInvalid, got {err}");
+    };
+    assert_eq!(issues[0].code, "OUT_OF_RANGE");
+    assert!(
+        err.to_string()
+            .starts_with("the file was edited directly and is now invalid")
+    );
+    assert!(records(&path).is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+    // Fixed by hand, it is logged as one edit.
+    std::fs::write(&path, text.replace("\"volume\": 0.25", "\"volume\": 0.5")).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().rev, 1);
+    assert_eq!(records(&path)[0].op, "external_edit");
+}
+
+/// Changing only the layout of the file, or its `rev`, logs nothing.
+#[test]
+fn a_formatting_only_edit_logs_nothing() {
+    let dir = Scratch::new("hand-edit-format");
+    let path = dir.example();
+    let canonical = {
+        Session::open(&path, Actor::Cli).unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    };
+    let value: Value = serde_json::from_str(&canonical).unwrap();
+    let mut squashed = serde_json::to_string(&value).unwrap();
+    squashed = squashed.replace("\"rev\":0", "\"rev\":7");
+    std::fs::write(&path, &squashed).unwrap();
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().rev, 0);
+    assert!(records(&path).is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), canonical);
+}
+
+/// An ID that one direct edit created and a later one removed is in neither the file nor any
+/// operation, but it is in their patches, so it is never handed out again.
+#[test]
+fn ids_from_direct_edits_are_never_reused() {
+    let dir = Scratch::new("hand-edit-ids");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    // Rename c_5 to c_42 by hand, then rename it back.
+    std::fs::write(&path, text.replace("\"c_5\"", "\"c_42\"")).unwrap();
+    s.reload().unwrap();
+    Session::open(&path, Actor::Cli).unwrap();
+    std::fs::write(&path, &text).unwrap();
+    Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(records(&path).len(), 2);
+
+    let base = s.reload().unwrap().rev;
+    let applied = s
+        .apply(
+            vec![op(
+                json!({"op": "add_clip", "args": {"track": "t_music", "clip": {
+                    "asset": "a_music", "start": 60, "in": 0, "out": 1
+                }}}),
+            )],
+            base,
+        )
+        .unwrap();
+    assert_eq!(applied.created_ids, ["c_43"]);
+}
+
+/// Callers cannot send a raw patch; it only takes back a direct edit.
+#[test]
+fn callers_cannot_send_a_patch() {
+    let dir = Scratch::new("raw-patch");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    let err = s
+        .apply(
+            vec![op(json!({"op": "patch", "args": {"patch": [
+                {"op": "replace", "path": "/tracks/0/name", "value": "x"}
+            ]}}))],
+            0,
+        )
+        .unwrap_err();
+    assert!(matches!(&err, ApplyError::Rejected { error, .. } if error.code == "BAD_ARGS"));
 }
 
 #[test]

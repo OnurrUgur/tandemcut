@@ -977,7 +977,7 @@ impl Failure {
             }
             Failure::UndoConflict(c) => {
                 let mut lines = if c.external_edit {
-                    vec!["conflict: the file was edited directly since that change, and a direct edit cannot be undone yet (#25)".to_owned()]
+                    vec!["conflict: the file was edited directly since that change, when no copy of the last saved state was kept, so what the edit changed is unknown".to_owned()]
                 } else {
                     vec!["conflict: a later change touched the same things".to_owned()]
                 };
@@ -1014,6 +1014,23 @@ impl Failure {
                         "code": "CONFLICT",
                         "message": ApplyError::Conflict(c.clone()).to_string(),
                         "conflict": c,
+                    }),
+                    lines,
+                )
+            }
+            Failure::Apply(ApplyError::EditedInvalid(issues)) => {
+                let mut lines = vec![
+                    "the file was edited directly and is now invalid; fix it, then try again:"
+                        .to_owned(),
+                ];
+                lines.extend(issues.iter().map(|i| format!("  {i}")));
+                lines.push("Nothing was logged or written.".to_owned());
+                (
+                    EXIT_VALIDATION,
+                    json!({
+                        "code": "EDITED_INVALID",
+                        "message": "the file was edited directly and is now invalid",
+                        "issues": issues,
                     }),
                     lines,
                 )

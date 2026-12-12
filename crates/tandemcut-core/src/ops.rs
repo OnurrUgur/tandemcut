@@ -156,6 +156,11 @@ pub enum Op {
     Batch {
         ops: Vec<Op>,
     },
+    /// A JSON Patch (RFC 6902) on the whole file, outside `rev` and `head`. Only the inverse of a
+    /// direct edit (`external_edit`) uses it, to undo and redo that edit; callers cannot send one.
+    Patch {
+        patch: Vec<Value>,
+    },
 }
 
 impl Op {
@@ -194,7 +199,7 @@ pub struct OpError {
 }
 
 impl OpError {
-    fn new(code: &'static str, message: impl Into<String>) -> OpError {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> OpError {
         OpError {
             code,
             message: message.into(),
@@ -553,7 +558,48 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
             inverses.reverse();
             Ok(Op::Batch { ops: inverses })
         }
+        Op::Patch { patch } => apply_patch(root, patch, checks),
     }
+}
+
+/// Applies a JSON Patch and returns the patch that takes it back. With `checks.locks`, refuses
+/// to change a track that is locked before and after.
+fn apply_patch(root: &mut Value, patch: &[Value], checks: Checks) -> R<Op> {
+    let parsed: json_patch::Patch = serde_json::from_value(Value::Array(patch.to_vec()))
+        .map_err(|e| OpError::new("BAD_ARGS", format!("not a JSON Patch: {e}")))?;
+    let mut after = root.clone();
+    json_patch::patch(&mut after, &parsed)
+        .map_err(|e| OpError::new("BAD_ARGS", format!("the patch does not apply: {e}")))?;
+    if checks.locks {
+        let tracks = |v: &Value| -> Vec<Value> {
+            v.get("tracks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let (old, new) = (tracks(root), tracks(&after));
+        for track in &old {
+            let id = track.get("id");
+            let locked = |t: &Value| t.get("locked") == Some(&Value::Bool(true));
+            let now = new.iter().find(|t| t.get("id") == id);
+            if locked(track) && now.is_none_or(|n| locked(n) && n != track) {
+                return Err(OpError::new(
+                    "TRACK_LOCKED",
+                    format!(
+                        "track {} is locked; unlock it to change it",
+                        id.and_then(Value::as_str).unwrap_or("?")
+                    ),
+                ));
+            }
+        }
+    }
+    let inverse = json_patch::diff(&after, root);
+    *root = after;
+    let inverse =
+        serde_json::to_value(inverse).map_err(|e| OpError::new("BAD_ARGS", e.to_string()))?;
+    Ok(Op::Patch {
+        patch: inverse.as_array().cloned().unwrap_or_default(),
+    })
 }
 
 /// The values an operation depends on, read from the project before it is applied, as
@@ -613,6 +659,17 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
         Op::SetSettings(a) => a.fields.keys().for_each(|k| put(format!("settings.{k}"))),
         Op::AddMarker { marker, .. } => put(format!("markers.{}", str_id(marker))),
         Op::RemoveMarker { id, .. } => put(format!("markers.{id}")),
+        // Every place the patch writes or reads, by JSON Pointer: undoing a direct edit expects
+        // the values that edit left there.
+        Op::Patch { patch } => {
+            for step in patch {
+                for key in ["path", "from"] {
+                    if let Some(pointer) = step.get(key).and_then(Value::as_str) {
+                        put(pointer.to_owned());
+                    }
+                }
+            }
+        }
         Op::Batch { ops } => {
             // Each step depends on the state the earlier steps leave behind.
             let mut state = root.clone();
@@ -631,6 +688,10 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
 
 /// Reads a `pre` path; `null` when the thing or field does not exist.
 pub fn read_path(root: &Value, path: &str) -> Value {
+    // A JSON Pointer, from a patch.
+    if path.starts_with('/') {
+        return root.pointer(path).cloned().unwrap_or(Value::Null);
+    }
     let mut parts = path.splitn(3, '.');
     let (kind, id, field) = (parts.next().unwrap_or(""), parts.next(), parts.next());
     let Some(doc) = root.as_object() else {
