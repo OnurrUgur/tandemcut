@@ -662,6 +662,19 @@ impl<'a> Validator<'a> {
                 self.color(color, format!("{path}.{name}"));
             }
         }
+        if let Some(b) = &style.caption_box {
+            self.color(&b.color, format!("{path}.box.color"));
+            if let Some(padding) = b.padding {
+                self.non_negative(padding, format!("{path}.box.padding"), "padding");
+            }
+        }
+        if style.max_chars == Some(0) {
+            self.push(
+                format!("{path}.max_chars"),
+                "OUT_OF_RANGE",
+                "max_chars must be at least 1, got 0".to_owned(),
+            );
+        }
     }
 
     fn color(&mut self, color: &str, path: String) {

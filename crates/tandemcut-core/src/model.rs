@@ -254,6 +254,29 @@ pub struct Style {
     /// Subtitle tracks: vertical position of the captions, from 0 (top) to 1 (bottom).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>,
+    /// Subtitle tracks: a box behind each caption.
+    #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
+    pub caption_box: Option<CaptionBox>,
+    /// Subtitle tracks: show captions in capital letters. Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uppercase: Option<bool>,
+    /// Subtitle tracks: break a caption into lines of at most this many characters, between
+    /// words. Default: one line per line of the caption's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<u32>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// A box behind each caption.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaptionBox {
+    /// `#RRGGBB` or `#RRGGBBAA`.
+    pub color: String,
+    /// Space between the text and the edge of the box, in pixels at the project's output size.
+    /// Default 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<f64>,
     #[serde(flatten)]
     pub extra: Extra,
 }

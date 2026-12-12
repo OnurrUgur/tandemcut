@@ -241,15 +241,47 @@ pub enum SubsCmd {
         #[arg(long)]
         allow_empty: bool,
     },
-    /// Write a subtitle track's captions to a .srt file.
-    #[command(after_help = "Example:\n  tandemcut subs export talk.srt --track t_subs")]
+    /// Write a subtitle track's captions to a .srt file, or to a styled .ass file.
+    #[command(
+        after_help = "Examples:\n  tandemcut subs export talk.srt --track t_subs\n  tandemcut subs export talk.ass\n\nThe file's extension picks the format. A .ass file carries the track's style: font, size, colors, box, position and the highlighted word."
+    )]
     Export {
-        /// The .srt file to write.
+        /// The .srt or .ass file to write.
         file: PathBuf,
         /// The subtitle track. Default: the only one.
         #[arg(long)]
         track: Option<String>,
     },
+    /// Give a subtitle track the look of a preset. The track's font is kept.
+    #[command(
+        after_help = "Example:\n  tandemcut subs style --preset bold-highlight\n\nPresets:\n  clean           white with a thin outline\n  bold-highlight  large capitals, the spoken word in yellow\n  boxed           white on a dark box\n\nSizes follow the project's output height. Change a single field with `tandemcut apply` and a set_track operation."
+    )]
+    Style {
+        /// The preset.
+        #[arg(long, value_enum)]
+        preset: CaptionPreset,
+        /// The subtitle track. Default: the only one.
+        #[arg(long)]
+        track: Option<String>,
+    },
+}
+
+/// Caption looks for `tandemcut subs style` (#31).
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CaptionPreset {
+    Clean,
+    BoldHighlight,
+    Boxed,
+}
+
+impl CaptionPreset {
+    fn name(self) -> &'static str {
+        match self {
+            CaptionPreset::Clean => "clean",
+            CaptionPreset::BoldHighlight => "bold-highlight",
+            CaptionPreset::Boxed => "boxed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -478,6 +510,9 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
             allow_empty,
         }) => plan_subs_import(&file, into, offset.unwrap_or(0.0), allow_empty, project)?,
         Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
+        Edit::Subs(SubsCmd::Style { preset, track }) => {
+            plan_subs_style(preset, track.as_deref(), project)?
+        }
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
         Edit::Add(_) => unreachable!("planned with the session's taken IDs"),
@@ -999,12 +1034,66 @@ fn export_subs(
 ) -> Result<ExitCode> {
     let project = tandemcut_core::read_file(project_path)
         .with_context(|| format!("cannot read {}", project_path.display()))?;
+    let chosen = subtitle_track(&project, track)?;
+    let ass = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ass"));
+    let (contents, count) = if ass {
+        let font_name = |id: &str| {
+            // libass finds a font by its family name, which the project does not store; the
+            // file name is the usual stand-in (`Inter-Bold.ttf` → `Inter-Bold`).
+            project
+                .asset(id)
+                .and_then(|a| Path::new(&a.path).file_stem())
+                .map_or_else(|| id.to_owned(), |s| s.to_string_lossy().into_owned())
+        };
+        (
+            tandemcut_core::caption::to_ass(&project, chosen, &font_name),
+            chosen.captions().len(),
+        )
+    } else {
+        let cues: Vec<srt::Cue> = chosen
+            .captions()
+            .iter()
+            .map(|c| srt::Cue {
+                start: c.start,
+                end: c.end,
+                text: c.text.clone(),
+            })
+            .collect();
+        (srt::write(&cues), cues.len())
+    };
+    std::fs::write(file, contents).with_context(|| format!("cannot write {}", file.display()))?;
+    if json {
+        print_json(&json!({
+            "ok": true,
+            "path": file.display().to_string(),
+            "track": chosen.id,
+            "count": count,
+        }));
+    } else {
+        println!(
+            "Wrote {} subtitle{} from {} to {}.",
+            count,
+            if count == 1 { "" } else { "s" },
+            chosen.id,
+            file.display()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The subtitle track named by `--track`, or the only one.
+fn subtitle_track<'a>(
+    project: &'a Project,
+    track: Option<&str>,
+) -> Result<&'a tandemcut_core::Track> {
     let subtitle_tracks: Vec<&tandemcut_core::Track> = project
         .tracks
         .iter()
         .filter(|t| t.kind == TrackKind::Subtitle)
         .collect();
-    let chosen = match (track, subtitle_tracks.as_slice()) {
+    Ok(match (track, subtitle_tracks.as_slice()) {
         (Some(id), _) => subtitle_tracks
             .iter()
             .find(|t| t.id == id)
@@ -1020,35 +1109,26 @@ fn export_subs(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-    };
-    let cues: Vec<srt::Cue> = chosen
-        .captions()
-        .iter()
-        .map(|c| srt::Cue {
-            start: c.start,
-            end: c.end,
-            text: c.text.clone(),
-        })
-        .collect();
-    std::fs::write(file, srt::write(&cues))
-        .with_context(|| format!("cannot write {}", file.display()))?;
-    if json {
-        print_json(&json!({
-            "ok": true,
-            "path": file.display().to_string(),
-            "track": chosen.id,
-            "count": cues.len(),
-        }));
-    } else {
-        println!(
-            "Wrote {} subtitle{} from {} to {}.",
-            cues.len(),
-            if cues.len() == 1 { "" } else { "s" },
-            chosen.id,
-            file.display()
-        );
-    }
-    Ok(ExitCode::SUCCESS)
+    })
+}
+
+/// Sets a subtitle track's style to a preset, as one `set_track`.
+fn plan_subs_style(preset: CaptionPreset, track: Option<&str>, project: &Project) -> Result<Plan> {
+    let chosen = subtitle_track(project, track)?;
+    let font = chosen.style.as_ref().and_then(|s| s.font.clone());
+    let name = preset.name();
+    let style = tandemcut_core::caption::preset(name, &project.settings, font)
+        .expect("every CaptionPreset is a preset");
+    let id = chosen.id.clone();
+    let mut fields = Map::new();
+    fields.insert("style".into(), serde_json::to_value(style)?);
+    Ok(Plan {
+        ops: vec![Op::SetTrack(SetArgs {
+            id: id.clone(),
+            fields,
+        })],
+        describe: Box::new(move |_| format!("Styled track {id} with the {name} preset")),
+    })
 }
 
 /// The end of the last clip on a track, or 0 for an empty track.

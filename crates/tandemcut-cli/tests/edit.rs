@@ -509,6 +509,7 @@ fn every_help_shows_an_example() {
         &["marker", "rm"],
         &["subs", "import"],
         &["subs", "export"],
+        &["subs", "style"],
         &["apply"],
         &["settings"],
     ] {
@@ -967,4 +968,74 @@ fn an_empty_srt_is_refused_unless_allowed() {
         "error: empty.srt has no subtitles; importing it would remove every caption from the track. Give --allow-empty if that is what you want\n"
     );
     ok(&dir.0, &["subs", "import", "empty.srt", "--allow-empty"]);
+}
+
+/// `subs style` sets a preset sized to the project and keeps the font; `subs export x.ass` writes
+/// the style and one event per spoken word, with that word in the highlight color (#31).
+#[test]
+fn caption_presets_and_ass_export() {
+    let dir = Scratch::project("ass");
+    std::fs::write(
+        dir.0.join("in.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nHi {there}\n\n",
+    )
+    .unwrap();
+    ok(&dir.0, &["subs", "import", "in.srt"]);
+    std::fs::write(
+        dir.0.join("words.json"),
+        r#"{"op": "set_caption", "args": {"id": "s_1", "words": [
+            {"text": "Hi", "start": 1.0, "end": 1.4},
+            {"text": "{there}", "start": 1.5, "end": 1.9}]}}"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "words.json"]);
+    std::fs::write(
+        dir.0.join("font.json"),
+        r#"[{"op": "add_asset", "args": {"asset": {"id": "a_font", "kind": "font", "path": "fonts/Inter-Bold.ttf"}}},
+           {"op": "set_track", "args": {"id": "t_subs", "style": {"font": "a_font"}}}]"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "font.json"]);
+
+    assert_eq!(
+        ok(&dir.0, &["subs", "style", "--preset", "bold-highlight"]),
+        "Styled track t_subs with the bold-highlight preset (rev 9).\n"
+    );
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    // A horizontal project is 1080 high: sizes are scaled from the 1920-high design.
+    assert_eq!(
+        project["tracks"][1]["style"],
+        json!({"font": "a_font", "size": 47, "color": "#FFFFFF", "highlight": "#FFD400",
+               "outline": 4, "y": 0.72, "uppercase": true, "max_chars": 16})
+    );
+
+    assert_eq!(
+        ok(&dir.0, &["subs", "export", "out.ass"]),
+        "Wrote 1 subtitle from t_subs to out.ass.\n"
+    );
+    let ass = std::fs::read_to_string(dir.0.join("out.ass")).unwrap();
+    assert!(ass.contains("PlayResX: 1920\nPlayResY: 1080\n"), "{ass}");
+    assert!(
+        ass.contains("Style: Default,Inter-Bold,47,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,5,"),
+        "{ass}"
+    );
+    let events: Vec<&str> = ass.lines().filter(|l| l.starts_with("Dialogue:")).collect();
+    assert_eq!(
+        events,
+        [
+            "Dialogue: 0,0:00:01.00,0:00:01.50,Default,,0,0,0,,{\\an5\\pos(960,777.6)}{\\1c&H0000D4FF&}HI{\\r} (THERE)",
+            "Dialogue: 0,0:00:01.50,0:00:02.00,Default,,0,0,0,,{\\an5\\pos(960,777.6)}HI {\\1c&H0000D4FF&}(THERE){\\r}",
+        ]
+    );
+
+    // The boxed preset draws the box with the outline: ASS border style 3.
+    ok(&dir.0, &["subs", "style", "--preset", "boxed"]);
+    ok(&dir.0, &["subs", "export", "out.ass"]);
+    let ass = std::fs::read_to_string(dir.0.join("out.ass")).unwrap();
+    assert!(
+        ass.contains(",&H4C000000,&H00000000,0,0,0,0,100,100,0,0,3,10,0,5,"),
+        "{ass}"
+    );
 }

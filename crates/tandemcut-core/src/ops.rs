@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// Fields `set_track` may change.
-pub const TRACK_FIELDS: &[&str] = &["name", "muted", "locked"];
+pub const TRACK_FIELDS: &[&str] = &["name", "muted", "locked", "style"];
 /// Fields `trim_clip` may change.
 pub const TRIM_FIELDS: &[&str] = &["start", "in", "out", "duration"];
 /// Fields `set_clip` may change.

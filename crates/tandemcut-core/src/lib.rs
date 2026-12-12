@@ -3,6 +3,7 @@
 //! produce the same kind of file. See docs/project-format.md and decisions D7 and D8.
 
 pub mod canonical;
+pub mod caption;
 pub mod history;
 pub mod load;
 pub mod log;
