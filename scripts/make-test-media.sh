@@ -22,6 +22,9 @@
 #   index-vfr.mp4      index.mp4 without frames 30 to 59 and without each frame whose index n has
 #                      n mod 7 = 3; frames keep their times, so the gaps between them vary
 #   index-rotated.mp4  index.mp4 with a display matrix that turns it 90° counterclockwise: 48x64
+#   sine.wav           PCM 32-bit float mono 48 kHz, 4 s, 0.25 × sin(2π · 440 Hz · t)
+#   ramp.wav           PCM 32-bit float mono 48 kHz, 4 s, sample n is (n + 1) / 2^20: a mixer can
+#                      tell which source sample it got
 #
 # Any FFmpeg 6 or newer works, Homebrew's included: these files are only test input.
 set -eu
@@ -70,3 +73,6 @@ ff -f lavfi -i "$INDEX" -c:v libx264 -qp 0 -g 30 -pix_fmt yuv420p "$OUT/index.mp
 ff -f lavfi -i "$INDEX,select='not(between(n,30,59))*not(eq(mod(n,7),3))'" -fps_mode vfr \
     -c:v libx264 -qp 0 -g 30 -pix_fmt yuv420p "$OUT/index-vfr.mp4"
 ff -display_rotation:v:0 90 -i "$OUT/index.mp4" -c copy "$OUT/index-rotated.mp4"
+
+ff -f lavfi -i "aevalsrc=0.25*sin(2*PI*440*t):s=48000:d=4" -c:a pcm_f32le "$OUT/sine.wav"
+ff -f lavfi -i "aevalsrc=(n+1)/1048576:s=48000:d=4" -c:a pcm_f32le "$OUT/ramp.wav"

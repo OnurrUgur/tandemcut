@@ -31,6 +31,9 @@ pub enum Error {
     /// FFmpeg read the file, but it is not media TandemCut can use.
     #[error("{0}")]
     Media(String),
+    /// The file has no audio stream. Not a failure for a mixer: a silent video adds nothing.
+    #[error("{0} has no audio")]
+    NoAudio(String),
 }
 
 /// Sets FFmpeg up and sends its log lines to `tracing` (target `ffmpeg`) instead of stderr.

@@ -482,7 +482,7 @@ impl AudioDecoder {
         let stream = input
             .streams()
             .find(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
-            .ok_or_else(|| Error::Media(format!("{} has no audio", path.display())))?;
+            .ok_or_else(|| Error::NoAudio(path.display().to_string()))?;
         let index = stream.index();
         let time_base = f64::from(stream.time_base());
         let decoder = ffmpeg::codec::Context::from_parameters(stream.parameters())?

@@ -999,6 +999,11 @@ dependencies = [
 [[package]]
 name = "tandemcut-render"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tandemcut-core",
+ "tandemcut-media",
+]
 
 [[package]]
 name = "tandemcut-whisper"
