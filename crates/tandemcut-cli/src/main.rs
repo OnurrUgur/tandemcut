@@ -12,7 +12,6 @@ use tandemcut_core::{Issue, Preset, Project};
 mod edit;
 mod history;
 mod summary;
-mod time;
 
 use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
 
