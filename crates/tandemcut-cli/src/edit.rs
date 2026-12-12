@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use tandemcut_core::ops::{CLIP_FIELDS, SetArgs, TEXT_FIELDS};
-use tandemcut_core::{Actor, ApplyError, Issue, Op, Project, Record, Session, TrackKind};
+use tandemcut_core::{Actor, ApplyError, Issue, Op, Project, Record, Session, TrackKind, srt};
 
 use crate::time::{format_time, parse_time};
 
@@ -202,6 +202,33 @@ pub enum MarkerCmd {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SubsCmd {
+    /// Replace a subtitle track's captions with the cues of a .srt file, as one change.
+    #[command(
+        after_help = "Example:\n  tandemcut subs import talk.srt --into t_subs --offset 2.5\n\nWithout --into: the only subtitle track, or a new one (t_subs) when there is none."
+    )]
+    Import {
+        /// The .srt file.
+        file: PathBuf,
+        /// The subtitle track to fill.
+        #[arg(long)]
+        into: Option<String>,
+        /// Shift every cue later by this much.
+        #[arg(long, value_parser = time_arg)]
+        offset: Option<f64>,
+    },
+    /// Write a subtitle track's captions to a .srt file.
+    #[command(after_help = "Example:\n  tandemcut subs export talk.srt --track t_subs")]
+    Export {
+        /// The .srt file to write.
+        file: PathBuf,
+        /// The subtitle track. Default: the only one.
+        #[arg(long)]
+        track: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum KindArg {
     Video,
@@ -226,6 +253,7 @@ pub enum Edit {
     Clip(ClipCmd),
     Track(TrackCmd),
     Marker(MarkerCmd),
+    Subs(SubsCmd),
     /// A JSON file of operations, or `-` for standard input.
     Apply(PathBuf),
 }
@@ -256,6 +284,12 @@ fn try_run(
     let path = match &opts.project {
         Some(p) => p.clone(),
         None => project_finder().map_err(Failure::input)?,
+    };
+    let edit = match edit {
+        Edit::Subs(SubsCmd::Export { file, track }) => {
+            return export_subs(&path, &file, track.as_deref(), opts.json).map_err(Failure::input);
+        }
+        edit => edit,
     };
     let actor = actor().map_err(Failure::input)?;
     let mut session = Session::open(&path, actor).map_err(Failure::apply)?;
@@ -323,6 +357,10 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         Edit::Clip(cmd) => plan_clip(cmd, project)?,
         Edit::Track(cmd) => plan_track(cmd),
         Edit::Marker(cmd) => plan_marker(cmd),
+        Edit::Subs(SubsCmd::Import { file, into, offset }) => {
+            plan_subs_import(&file, into, offset.unwrap_or(0.0), project)?
+        }
+        Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
         Edit::Apply(file) => plan_apply(&file)?,
     })
 }
@@ -674,6 +712,127 @@ fn plan_apply(file: &Path) -> Result<Plan> {
             )
         }),
     })
+}
+
+/// One `replace_captions` (plus `add_track` when the project has no subtitle track yet).
+fn plan_subs_import(
+    file: &Path,
+    into: Option<String>,
+    offset: f64,
+    project: &Project,
+) -> Result<Plan> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let cues = srt::parse(&text)
+        .with_context(|| format!("{} is not a valid .srt file", file.display()))?;
+    let captions: Vec<Value> = cues
+        .iter()
+        .map(|c| json!({"start": c.start + offset, "end": c.end + offset, "text": c.text}))
+        .collect();
+    let mut ops = Vec::new();
+    let track = match into {
+        Some(t) => t,
+        None => {
+            let subtitle_tracks: Vec<&str> = project
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .map(|t| t.id.as_str())
+                .collect();
+            match subtitle_tracks.as_slice() {
+                [] => {
+                    ops.push(Op::AddTrack {
+                        track: json!({"id": "t_subs", "kind": "subtitle", "name": "Subtitles"})
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default(),
+                        index: None,
+                    });
+                    "t_subs".to_owned()
+                }
+                [one] => (*one).to_owned(),
+                several => bail!(
+                    "several subtitle tracks ({}); choose one with --into",
+                    several.join(", ")
+                ),
+            }
+        }
+    };
+    let n = captions.len();
+    let name = file.display().to_string();
+    ops.push(Op::ReplaceCaptions {
+        track: track.clone(),
+        captions: Value::Array(captions),
+    });
+    Ok(Plan {
+        ops,
+        describe: Box::new(move |_| {
+            format!(
+                "Imported {n} subtitle{} from {name} into {track}",
+                if n == 1 { "" } else { "s" }
+            )
+        }),
+    })
+}
+
+fn export_subs(
+    project_path: &Path,
+    file: &Path,
+    track: Option<&str>,
+    json: bool,
+) -> Result<ExitCode> {
+    let project = tandemcut_core::read_file(project_path)
+        .with_context(|| format!("cannot read {}", project_path.display()))?;
+    let subtitle_tracks: Vec<&tandemcut_core::Track> = project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .collect();
+    let chosen = match (track, subtitle_tracks.as_slice()) {
+        (Some(id), _) => subtitle_tracks
+            .iter()
+            .find(|t| t.id == id)
+            .copied()
+            .ok_or_else(|| anyhow!("no subtitle track with ID {id}"))?,
+        (None, [one]) => *one,
+        (None, []) => bail!("the project has no subtitle track"),
+        (None, several) => bail!(
+            "several subtitle tracks ({}); choose one with --track",
+            several
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let cues: Vec<srt::Cue> = chosen
+        .captions()
+        .iter()
+        .map(|c| srt::Cue {
+            start: c.start,
+            end: c.end,
+            text: c.text.clone(),
+        })
+        .collect();
+    std::fs::write(file, srt::write(&cues))
+        .with_context(|| format!("cannot write {}", file.display()))?;
+    if json {
+        print_json(&json!({
+            "ok": true,
+            "path": file.display().to_string(),
+            "track": chosen.id,
+            "count": cues.len(),
+        }));
+    } else {
+        println!(
+            "Wrote {} subtitle{} from {} to {}.",
+            cues.len(),
+            if cues.len() == 1 { "" } else { "s" },
+            chosen.id,
+            file.display()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The end of the last clip on a track, or 0 for an empty track.

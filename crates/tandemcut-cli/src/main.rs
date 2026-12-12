@@ -11,7 +11,7 @@ use tandemcut_core::{Issue, Preset, Project};
 mod edit;
 mod time;
 
-use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, TrackCmd};
+use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, SubsCmd, TrackCmd};
 
 /// TandemCut: a video editor where you and your AI agent edit the same project.
 ///
@@ -71,6 +71,13 @@ enum Command {
     Marker {
         #[command(subcommand)]
         cmd: MarkerCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Import or export .srt subtitles.
+    Subs {
+        #[command(subcommand)]
+        cmd: SubsCmd,
         #[command(flatten)]
         opts: EditOpts,
     },
@@ -136,6 +143,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Clip { cmd, opts } => Ok(edit_run(Edit::Clip(cmd), &opts)),
         Command::Track { cmd, opts } => Ok(edit_run(Edit::Track(cmd), &opts)),
         Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
+        Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
     }
 }

@@ -497,6 +497,8 @@ fn every_help_shows_an_example() {
         &["track", "set"],
         &["marker", "add"],
         &["marker", "rm"],
+        &["subs", "import"],
+        &["subs", "export"],
         &["apply"],
     ] {
         let mut args = cmd.to_vec();
@@ -541,4 +543,50 @@ fn demo1_script_builds_a_project_from_scratch() {
         log.lines()
             .all(|l| l.contains("\"by\":\"agent:demo-script\""))
     );
+}
+
+#[test]
+fn srt_import_then_export_gives_the_same_file() {
+    let dir = Scratch::project("srt");
+    let clean = "1\n00:00:01,000 --> 00:00:02,500\nHello there\n\n\
+                 2\n00:00:03,000 --> 00:00:05,250\nTwo lines\nof text\n\n";
+    std::fs::write(dir.0.join("in.srt"), clean).unwrap();
+    assert_eq!(
+        ok(&dir.0, &["subs", "import", "in.srt"]),
+        "Imported 2 subtitles from in.srt into t_subs (rev 5).\n"
+    );
+    assert_eq!(
+        ok(&dir.0, &["subs", "export", "out.srt"]),
+        "Wrote 2 subtitles from t_subs to out.srt.\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("out.srt")).unwrap(),
+        clean
+    );
+
+    // Importing again replaces the captions, in one change, with the offset applied.
+    let out = tandemcut(
+        &dir.0,
+        &["subs", "import", "in.srt", "--offset", "1", "--json"],
+    );
+    assert_eq!(
+        json_out(&out),
+        json!({"ok": true, "rev": 6, "created_ids": ["s_3", "s_4"], "warnings": []})
+    );
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["captions"],
+        json!([
+            {"id": "s_3", "start": 2, "end": 3.5, "text": "Hello there"},
+            {"id": "s_4", "start": 4, "end": 6.25, "text": "Two lines\nof text"}
+        ])
+    );
+    assert!(project["tracks"][1]["captions"][0].get("words").is_none());
+
+    std::fs::write(dir.0.join("bad.srt"), "1\nsoon\nHi\n").unwrap();
+    let out = tandemcut(&dir.0, &["subs", "import", "bad.srt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("line 1"), "{}", stderr(&out));
 }
