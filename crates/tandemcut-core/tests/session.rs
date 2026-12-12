@@ -666,10 +666,13 @@ fn child() {
 /// `TANDEMCUT_TEST_BROKEN_PRE` names a path to leave out of every `pre`, to break D7 on purpose.
 fn worker(path: &Path, name: &str, time: Duration) {
     let mut s = Session::open(path, Actor::Agent(name.into())).unwrap();
-    if let Ok(broken) = std::env::var("TANDEMCUT_TEST_BROKEN_PRE") {
-        s.drop_pre_for_tests(&broken);
+    let broken = std::env::var("TANDEMCUT_TEST_BROKEN_PRE").ok();
+    if let Some(broken) = &broken {
+        s.drop_pre_for_tests(broken);
     }
-    let undoer = std::env::var("TANDEMCUT_TEST_UNDO").is_ok();
+    // With a broken `pre`, every step sets c_5's volume and none undoes, so the stale write the
+    // check must catch happens within the time even on a slow machine.
+    let undoer = std::env::var("TANDEMCUT_TEST_UNDO").is_ok() && broken.is_none();
     let (mut applied, mut conflicts, mut undos, mut n) = (0u64, 0u64, 0u64, 0u64);
     let mut seed = u64::from(std::process::id());
     let mut rand = move || {
@@ -688,7 +691,8 @@ fn worker(path: &Path, name: &str, time: Duration) {
         }
         let value = (rand() % 100) as f64 / 100.0;
         // The operation, and the field it changes, which the worker reads from its own view.
-        let (op, depends_on) = match rand() % 4 {
+        let pick = if broken.is_some() { 1 } else { rand() % 4 };
+        let (op, depends_on) = match pick {
             0 => (
                 json!({"op": "set_clip", "args": {"id": "c_3", "opacity": value}}),
                 "clips.c_3.opacity",
