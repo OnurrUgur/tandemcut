@@ -17,6 +17,11 @@
 #   audio.m4a          AAC stereo 48 kHz, 2 s
 #   image.png          PNG 200x100
 #   image.jpg          JPEG 200x100
+#   index.mp4          H.264 lossless 64x48, 30 fps, 4 s (120 frames), a keyframe each second, every
+#                      pixel's luma 16 + 2 × the frame's index: a decoder can tell which frame it got
+#   index-vfr.mp4      index.mp4 without frames 30 to 59 and without each frame whose index n has
+#                      n mod 7 = 3; frames keep their times, so the gaps between them vary
+#   index-rotated.mp4  index.mp4 with a display matrix that turns it 90° counterclockwise: 48x64
 #
 # Any FFmpeg 6 or newer works, Homebrew's included: these files are only test input.
 set -eu
@@ -59,3 +64,9 @@ ff -f lavfi -i "testsrc2=size=200x100:rate=1" -frames:v 1 "$OUT/image.png"
 ff -f lavfi -i "testsrc2=size=200x100:rate=1" -frames:v 1 -q:v 3 "$OUT/image.jpg"
 
 echo "Test media in $OUT"
+
+INDEX="color=c=gray:s=64x48:r=30:d=4,format=yuv420p,geq=lum='16+2*N':cb=128:cr=128"
+ff -f lavfi -i "$INDEX" -c:v libx264 -qp 0 -g 30 -pix_fmt yuv420p "$OUT/index.mp4"
+ff -f lavfi -i "$INDEX,select='not(between(n,30,59))*not(eq(mod(n,7),3))'" -fps_mode vfr \
+    -c:v libx264 -qp 0 -g 30 -pix_fmt yuv420p "$OUT/index-vfr.mp4"
+ff -display_rotation:v:0 90 -i "$OUT/index.mp4" -c copy "$OUT/index-rotated.mp4"

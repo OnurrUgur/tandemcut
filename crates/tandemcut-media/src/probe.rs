@@ -240,7 +240,7 @@ fn rate(r: ffmpeg::Rational) -> Option<f64> {
 
 /// The display rotation of a video stream, counterclockwise in degrees, rounded to a quarter turn:
 /// from the display matrix, or from the `rotate` tag older files carry (clockwise there).
-fn rotation(stream: &ffmpeg::format::stream::Stream) -> u32 {
+pub(crate) fn rotation(stream: &ffmpeg::format::stream::Stream) -> u32 {
     let from_matrix = stream.side_data().find_map(|sd| {
         if sd.kind() != ffmpeg::codec::packet::side_data::Type::DisplayMatrix {
             return None;
