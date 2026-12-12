@@ -46,6 +46,9 @@ fn new_then_validate() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let text = std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap();
+    // `$schema` comes first, so editors complete and check fields (#32).
+    let schema_line = format!("{{\n  \"$schema\": \"{}\",\n", tandemcut_core::SCHEMA_URL);
+    assert!(text.starts_with(&schema_line), "{text}");
     assert!(
         text.contains("\"width\": 1080,\n    \"height\": 1080"),
         "{text}"
@@ -114,6 +117,25 @@ fn schema_matches_the_checked_in_file() {
     )
     .unwrap();
     assert_eq!(stdout(&out), file);
+}
+
+#[test]
+fn schema_url_points_at_the_checked_in_file() {
+    let name = format!(
+        "schema/tandemcut-{}.schema.json",
+        tandemcut_core::FORMAT_VERSION
+    );
+    assert!(
+        tandemcut_core::SCHEMA_URL.ends_with(&format!("/main/{name}")),
+        "{}",
+        tandemcut_core::SCHEMA_URL
+    );
+    assert!(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(&name)
+            .exists()
+    );
 }
 
 #[test]

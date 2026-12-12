@@ -17,10 +17,19 @@ pub type Extra = Map<String, Value>;
 /// The format version this build writes.
 pub const FORMAT_VERSION: &str = "0.1";
 
+/// Where the JSON Schema for this format version is published. `tandemcut new` writes it as
+/// `$schema`, so editors such as VS Code and Zed complete fields and flag wrong ones.
+pub const SCHEMA_URL: &str =
+    "https://raw.githubusercontent.com/OnurrUgur/tandemcut/main/schema/tandemcut-0.1.schema.json";
+
 /// A TandemCut project: the contents of one `<name>.tandem.json` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(title = "TandemCut project")]
 pub struct Project {
+    /// Link to the JSON Schema of this format, so editors can complete and check fields. Optional;
+    /// kept like any other field.
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     /// Format version, for example `"0.1"`. Minor versions only add optional fields.
     pub tandemcut: String,
     /// Revision counter. Increases by one with every logged operation.
@@ -352,6 +361,7 @@ impl Project {
     pub fn new(preset: Preset, fps: f64) -> Project {
         let (width, height) = preset.size();
         let mut project = Project {
+            schema: Some(SCHEMA_URL.to_owned()),
             tandemcut: FORMAT_VERSION.to_owned(),
             rev: 0,
             head: None,

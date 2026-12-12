@@ -17,9 +17,10 @@ A 20-second talking-head clip with music, a title, and generated subtitles.
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/OnurrUgur/tandemcut/main/schema/tandemcut-0.1.schema.json",
   "tandemcut": "0.1",
   "rev": 17,
-  "head": "aa12cd078393fe15",
+  "head": "329cf64ec1ba328b",
   "settings": {
     "width": 1080,
     "height": 1920,
@@ -205,6 +206,18 @@ Tools always write the file the same way, so the same project gives the same byt
 - Numbers in their shortest form: `11`, not `11.0`.
 
 You can write the file any way you like; the next tool that saves it puts it back in this layout.
+
+## Completion in your editor
+
+`tandemcut new` puts a `$schema` link at the top of the file, pointing at [schema/tandemcut-0.1.schema.json](../schema/tandemcut-0.1.schema.json) on GitHub. VS Code and Zed read it on their own: open the project and you get field completion, a short description on hover, and a warning on a wrong value: `"fps": "thirty"`, a track `kind` of `"vidoe"`, or a missing required field such as a misspelled `settings`. Other unknown fields are allowed, because tools keep them (rule 4 below). `tandemcut validate` does the checks the schema can't, such as overlapping clips.
+
+To add it to an older project, put this line first:
+
+```text
+"$schema": "https://raw.githubusercontent.com/OnurrUgur/tandemcut/main/schema/tandemcut-0.1.schema.json",
+```
+
+Offline, or to pin a version, point it at a local copy (`tandemcut schema > tandemcut.schema.json`, then `"$schema": "./tandemcut.schema.json"`). The link is optional and kept like any other field.
 
 ## Editing rules for humans and agents
 

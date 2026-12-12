@@ -57,6 +57,21 @@ fn unknown_fields_survive_at_every_level() {
 }
 
 #[test]
+fn schema_link_is_kept_and_written_first() {
+    let text = r#"{"tandemcut":"0.1","rev":0,"$schema":"./my.schema.json",
+        "settings":{"width":1080,"height":1920,"fps":30},"assets":[],"tracks":[]}"#;
+    let project = parse(text).unwrap();
+    assert_eq!(project.schema.as_deref(), Some("./my.schema.json"));
+    assert!(
+        to_canonical_string(&project)
+            .starts_with("{\n  \"$schema\": \"./my.schema.json\",\n  \"tandemcut\""),
+        "{}",
+        to_canonical_string(&project)
+    );
+    assert_eq!(validate(&project), vec![]);
+}
+
+#[test]
 fn absent_optional_fields_stay_absent() {
     let text = fs::read_to_string(fixtures().join("valid/minimal.json")).unwrap();
     let project = parse(&text).unwrap();
