@@ -283,7 +283,7 @@
       "additionalProperties": true
     },
     "Clip": {
-      "description": "A clip on a video, audio or text track. Media clips use `asset`, `start`, `in` and `out`;\ntext clips use `start`, `duration` and `text`.",
+      "description": "A clip on a video, audio or text track. Video and audio clips use `asset`, `start`, `in` and\n`out`; image clips use `asset`, `start` and `duration`; text clips use `start`, `duration` and\n`text`.",
       "type": "object",
       "properties": {
         "id": {
@@ -303,7 +303,7 @@
           "format": "double"
         },
         "duration": {
-          "description": "Text clips: length on the timeline, in seconds.",
+          "description": "Text and image clips: length on the timeline, in seconds.",
           "type": [
             "number",
             "null"
@@ -311,7 +311,7 @@
           "format": "double"
         },
         "in": {
-          "description": "Media clips: start of the used part of the source, in seconds.",
+          "description": "Video and audio clips: start of the used part of the source, in seconds.",
           "type": [
             "number",
             "null"
@@ -319,7 +319,7 @@
           "format": "double"
         },
         "out": {
-          "description": "Media clips: end of the used part of the source, in seconds.",
+          "description": "Video and audio clips: end of the used part of the source, in seconds.",
           "type": [
             "number",
             "null"

@@ -415,3 +415,52 @@ fn path_rules() {
     assert_eq!(ops::read_path(&b, "settings.fps"), json!(30));
     assert_eq!(ops::read_path(&b, "captions.s_1.end"), json!(2.1));
 }
+
+/// Image clips are timed with `start` + `duration` (#52): trim and split work on `duration`,
+/// never add `in` or `out`, and both undo exactly.
+#[test]
+fn image_clips_trim_and_split_by_duration() {
+    let mut v = base();
+    ops::apply(
+        &mut v,
+        &op(json!({"op": "add_clip", "args": {"track": "t_empty", "clip": {"id": "c_img", "asset": "a_spare", "start": 0, "duration": 4}}})),
+        Checks::default(),
+    )
+    .unwrap();
+    assert!(validate(&project(&v)).is_empty());
+
+    let trimmed = round_trip(
+        &v,
+        &op(json!({"op": "trim_clip", "args": {"id": "c_img", "duration": 3}})),
+        &["clips.c_img.duration"],
+    );
+    assert_eq!(ops::read_path(&trimmed, "clips.c_img.duration"), json!(3));
+
+    let split = round_trip(
+        &v,
+        &op(json!({"op": "split_clip", "args": {"id": "c_img", "at": 1.5, "new_id": "c_img2"}})),
+        &["clips.c_img", "clips.c_img2"],
+    );
+    let left = ops::read_path(&split, "clips.c_img");
+    let right = ops::read_path(&split, "clips.c_img2");
+    assert_eq!(left["duration"], json!(1.5));
+    assert_eq!(right["start"], json!(1.5));
+    assert_eq!(right["duration"], json!(2.5));
+    for clip in [&left, &right] {
+        assert!(clip.get("in").is_none() && clip.get("out").is_none());
+    }
+
+    // An image has no source time, so trimming `in` is refused as a validation problem.
+    let mut bad = v.clone();
+    ops::apply(
+        &mut bad,
+        &op(json!({"op": "trim_clip", "args": {"id": "c_img", "in": 1}})),
+        Checks::default(),
+    )
+    .unwrap();
+    assert!(
+        validate(&project(&bad))
+            .iter()
+            .any(|i| i.code == "WRONG_FIELD")
+    );
+}

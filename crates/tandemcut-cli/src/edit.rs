@@ -45,7 +45,7 @@ pub struct EditOpts {
 pub enum ClipCmd {
     /// Add a media clip (with --asset) or a text clip (with --text) to a track.
     #[command(
-        after_help = "Examples:\n  tandemcut clip add --track t_main --asset a_interview --in 12.5 --out 1:04.2\n  tandemcut clip add --track t_titles --text \"Day one\" --start 0 --duration 2.5"
+        after_help = "Examples:\n  tandemcut clip add --track t_main --asset a_interview --in 12.5 --out 1:04.2\n  tandemcut clip add --track t_titles --text \"Day one\" --start 0 --duration 2.5\n  tandemcut clip add --track t_main --asset a_logo --start 4 --duration 3"
     )]
     Add {
         /// The track to add to.
@@ -60,13 +60,14 @@ pub enum ClipCmd {
         /// Where the clip begins on the timeline. Default: the end of the track.
         #[arg(long, value_parser = time_arg)]
         start: Option<f64>,
-        /// Media clips: start of the used part of the source. Default: 0.
+        /// Video and audio clips: start of the used part of the source. Default: 0.
         #[arg(long = "in", value_parser = time_arg)]
         source_in: Option<f64>,
-        /// Media clips: end of the used part of the source (or give --duration).
+        /// Video and audio clips: end of the used part of the source (or give --duration).
         #[arg(long = "out", value_parser = time_arg, conflicts_with = "duration")]
         source_out: Option<f64>,
-        /// Length on the timeline. Media clips: the same as --out minus --in.
+        /// Length on the timeline. Needed for text and image clips; for video and audio clips,
+        /// the same as --out minus --in.
         #[arg(long, value_parser = time_arg)]
         duration: Option<f64>,
         /// The new clip's ID. Default: the next free c_<n>.
@@ -365,6 +366,13 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
     })
 }
 
+/// Whether `asset` is an image, whose clips are timed with `--duration` (#52).
+fn is_image(project: &Project, asset: &str) -> bool {
+    project
+        .asset(asset)
+        .is_some_and(|a| a.kind == tandemcut_core::AssetKind::Image)
+}
+
 fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
     Ok(match cmd {
         ClipCmd::Add {
@@ -382,6 +390,15 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
                 clip.insert("id".into(), json!(id));
             }
             let length = match (&asset, &text) {
+                (Some(asset), None) if is_image(project, asset) => {
+                    if source_in.is_some() || source_out.is_some() {
+                        bail!("an image has no --in or --out; give --duration");
+                    }
+                    let d = duration.context("image clips need --duration")?;
+                    clip.insert("asset".into(), json!(asset));
+                    clip.insert("duration".into(), json!(d));
+                    d
+                }
                 (Some(asset), None) => {
                     let source_in = source_in.unwrap_or(0.0);
                     let source_out = match (source_out, duration) {

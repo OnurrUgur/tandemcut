@@ -600,3 +600,66 @@ fn srt_import_then_export_gives_the_same_file() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("line 1"), "{}", stderr(&out));
 }
+
+/// An image clip is added with `--duration` and gets no `in`/`out` (#52); `--in` or `--out` on
+/// an image, or no `--duration`, is refused before anything is written.
+#[test]
+fn image_clips_take_a_duration() {
+    let dir = Scratch::project("image");
+    std::fs::write(
+        dir.0.join("logo.json"),
+        r#"[{"op": "add_asset", "args": {"asset": {"id": "a_logo", "kind": "image", "path": "media/logo.png"}}}]"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "logo.json"]);
+
+    for args in [
+        &[
+            "clip",
+            "add",
+            "--track",
+            "t_1",
+            "--asset",
+            "a_logo",
+            "--in",
+            "0",
+            "--duration",
+            "3",
+        ][..],
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_logo", "--out", "3",
+        ],
+        &["clip", "add", "--track", "t_1", "--asset", "a_logo"],
+    ] {
+        let out = tandemcut(&dir.0, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+    }
+
+    assert_eq!(
+        ok(
+            &dir.0,
+            &[
+                "clip",
+                "add",
+                "--track",
+                "t_1",
+                "--asset",
+                "a_logo",
+                "--duration",
+                "3"
+            ]
+        ),
+        "Added clip c_1 on t_1 at 0:00.000, 0:03.000 long (rev 5).\n"
+    );
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        file["tracks"][0]["clips"][0],
+        json!({"id": "c_1", "asset": "a_logo", "start": 0, "duration": 3})
+    );
+    assert_eq!(
+        ok(&dir.0, &["clip", "trim", "c_1", "--duration", "2"]),
+        "Trimmed clip c_1: duration 0:02.000 (rev 6).\n"
+    );
+}

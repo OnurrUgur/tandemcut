@@ -288,6 +288,15 @@ impl<'a> Validator<'a> {
                 }
             },
         }
+        let is_image = clip
+            .asset
+            .as_deref()
+            .and_then(|a| self.project.asset(a))
+            .is_some_and(|a| a.kind == AssetKind::Image);
+        if is_image {
+            self.image_clip(clip, path);
+            return;
+        }
         match (clip.source_in, clip.source_out) {
             (Some(i), Some(o)) => {
                 self.non_negative(i, format!("{path}.in"), "in");
@@ -325,6 +334,40 @@ impl<'a> Validator<'a> {
                     clip.id
                 ),
             );
+        }
+    }
+
+    /// An image has no source length, so its clip is timed like a text clip: `start` +
+    /// `duration`, with no `in` or `out` (#52).
+    fn image_clip(&mut self, clip: &'a Clip, path: &str) {
+        if clip.source_in.is_some() || clip.source_out.is_some() {
+            let field = if clip.source_in.is_some() {
+                "in"
+            } else {
+                "out"
+            };
+            self.push(
+                format!("{path}.{field}"),
+                "WRONG_FIELD",
+                format!(
+                    "clip {} shows an image, which has no source time; remove \"in\" and \"out\" \
+                     and give \"duration\"",
+                    clip.id
+                ),
+            );
+        }
+        match clip.duration {
+            None => self.push(
+                format!("{path}.duration"),
+                "MISSING_FIELD",
+                format!("image clip {} needs a \"duration\" in seconds", clip.id),
+            ),
+            Some(d) if !above(d, 0.0) => self.push(
+                format!("{path}.duration"),
+                "OUT_OF_RANGE",
+                format!("image clip {}: duration must be above 0, got {d}", clip.id),
+            ),
+            Some(_) => {}
         }
     }
 

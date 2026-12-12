@@ -147,6 +147,7 @@ A 20-second talking-head clip with music, a title, and generated subtitles.
 - `start`: where a clip begins on the timeline.
 - `in` / `out`: the part of the source asset that is used. The clip's length on the timeline is `out - in`.
 - Text clips and captions have no source, so they use `start` + `duration` (text) or `start` + `end` (captions).
+- An image has no source time either, so an image clip also uses `start` + `duration`, with no `in` or `out`.
 
 Why seconds and not frames: agents and people both think in seconds, and the project stays valid if the frame rate changes.
 
@@ -183,8 +184,8 @@ Clips on the same track must not overlap, except during a transition (see below)
 |---|---|---|
 | `id` | all | Unique in the project. |
 | `asset` | video, audio | Asset ID. |
-| `start`, `in`, `out` | video, audio | See Time. |
-| `start`, `duration` | text | See Time. |
+| `start`, `in`, `out` | video, audio | See Time. Not on image clips. |
+| `start`, `duration` | text, image clips | See Time. |
 | `volume` | video, audio | 0 to 2, default 1. |
 | `fade_in`, `fade_out` | video, audio | Seconds, default 0. |
 | `transform` | video, text | `{ "scale", "x", "y", "rotation" }`. `x` and `y` are the clip's center, from 0 (left/top) to 1 (right/bottom). Default: full frame, centered. |

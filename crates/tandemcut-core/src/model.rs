@@ -144,8 +144,9 @@ impl Track {
     }
 }
 
-/// A clip on a video, audio or text track. Media clips use `asset`, `start`, `in` and `out`;
-/// text clips use `start`, `duration` and `text`.
+/// A clip on a video, audio or text track. Video and audio clips use `asset`, `start`, `in` and
+/// `out`; image clips use `asset`, `start` and `duration`; text clips use `start`, `duration` and
+/// `text`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Clip {
     /// Unique in the project.
@@ -155,13 +156,13 @@ pub struct Clip {
     pub asset: Option<String>,
     /// Where the clip begins on the timeline, in seconds.
     pub start: f64,
-    /// Text clips: length on the timeline, in seconds.
+    /// Text and image clips: length on the timeline, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
-    /// Media clips: start of the used part of the source, in seconds.
+    /// Video and audio clips: start of the used part of the source, in seconds.
     #[serde(rename = "in", default, skip_serializing_if = "Option::is_none")]
     pub source_in: Option<f64>,
-    /// Media clips: end of the used part of the source, in seconds.
+    /// Video and audio clips: end of the used part of the source, in seconds.
     #[serde(rename = "out", default, skip_serializing_if = "Option::is_none")]
     pub source_out: Option<f64>,
     /// Text clips: the text shown.
@@ -202,7 +203,8 @@ impl Clip {
         self.asset.is_none()
     }
 
-    /// Length on the timeline: `out - in` for media clips, `duration` for text clips.
+    /// Length on the timeline: `out - in` for video and audio clips, `duration` for text and
+    /// image clips.
     pub fn length(&self) -> Option<f64> {
         match (self.source_in, self.source_out, self.duration) {
             (Some(i), Some(o), _) => Some(o - i),
