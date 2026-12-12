@@ -693,3 +693,18 @@ async fn numbers_that_are_not_finite_or_far_too_large_are_refused_in_plain_words
     assert!(!scratch.path("huge.tandem.json").exists());
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn the_agent_can_still_take_back_the_persons_change_when_it_names_it() {
+    let scratch = Scratch::new("undo-named");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let theirs = person(&scratch, "set_clip", json!({"id": "c_1", "volume": 0.3}));
+    ok(&client, "summary", json!({})).await;
+
+    // Kept as the CLI has it, by the maintainer's choice in #63.
+    let undone = ok(&client, "undo", json!({"by": "human"})).await;
+    assert!(text(&call(&client, "history", json!({})).await).contains(&format!("undid #{theirs}")));
+    assert_eq!(listed(&undone["changes"]).len(), 1, "{undone}");
+    client.cancel().await.unwrap();
+}

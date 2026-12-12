@@ -335,7 +335,7 @@ pub fn all() -> Vec<Tool> {
              Default: your own newest change over this connection, as a whole (one tool call), \
              even if the person changed something after it. If a later change touched the same \
              things, nothing changes and you get CONFLICT. Give at most one of by, rev and \
-             session. Example: {}",
+             session. Take back the person's changes only when they ask you to. Example: {}",
             Schema::new()
                 .prop(
                     "by",
