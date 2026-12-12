@@ -1,0 +1,498 @@
+//! The write protocol: log, lock, conflicts, outside edits, crash recovery, and two real
+//! processes editing one file at the same time.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tandemcut_core::log::{self, Actor};
+use tandemcut_core::ops::{self, Checks, Op};
+use tandemcut_core::{ApplyError, Project, Session, read_file, to_canonical_string};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir =
+            std::env::temp_dir().join(format!("tandemcut-session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    /// Writes the example project from docs/project-format.md at revision 0.
+    fn example(&self) -> PathBuf {
+        let doc = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/project-format.md"
+        ))
+        .unwrap();
+        let start = doc.find("```json\n").unwrap() + 8;
+        let end = start + doc[start..].find("\n```").unwrap();
+        let mut project: Project = serde_json::from_str(&doc[start..end]).unwrap();
+        project.rev = 0;
+        project.head = Some(tandemcut_core::content_hash(&project));
+        let path = self.0.join("film.tandem.json");
+        tandemcut_core::write_file(&path, &project).unwrap();
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn op(value: Value) -> Op {
+    serde_json::from_value(value).unwrap()
+}
+
+fn without_rev(mut p: Project) -> Project {
+    p.rev = 0;
+    p.head = None;
+    p
+}
+
+fn records(path: &Path) -> Vec<log::Record> {
+    log::read(&log::log_path(path)).unwrap()
+}
+
+#[test]
+fn apply_logs_one_record_per_operation() {
+    let dir = Scratch::new("basic");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    let applied = s
+        .apply(
+            vec![
+                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}})),
+                op(json!({"op": "add_clip", "args": {"track": "t_overlay", "clip": {"asset": "a_broll", "start": 12, "in": 0, "out": 1}}})),
+                op(json!({"op": "add_marker", "args": {"marker": {"time": 2}}})),
+            ],
+            0,
+        )
+        .unwrap();
+    assert_eq!(applied.rev, 3);
+    // IDs continue after the highest number in use: c_1..c_5 and m_1 exist.
+    assert_eq!(applied.created_ids, ["c_6", "m_2"]);
+
+    let file = read_file(&path).unwrap();
+    assert_eq!(file.rev, 3);
+    assert_eq!(
+        file.head.as_deref(),
+        Some(tandemcut_core::content_hash(&file).as_str())
+    );
+    let log = records(&path);
+    assert_eq!(log.len(), 3);
+    let first = &log[0];
+    assert_eq!((first.rev, first.base), (1, 0));
+    assert_eq!(first.by, "agent:claude-code");
+    assert_eq!(first.op, "trim_clip");
+    assert_eq!(first.args, json!({"id": "c_1", "out": 9.4}));
+    assert_eq!(
+        Value::Object(first.pre.clone()),
+        json!({"clips.c_1.out": 11})
+    );
+    assert_eq!(
+        first.inv,
+        Some(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 11}}))
+    );
+    assert!(
+        log.iter()
+            .all(|r| r.batch == log[0].batch && r.session.as_deref() == Some(s.id()))
+    );
+    let line = std::fs::read_to_string(log::log_path(&path)).unwrap();
+    assert!(line.starts_with(r#"{"rev":1,"base":0,"at":""#), "{line}");
+
+    // The lock file sits next to the project.
+    assert!(log::lock_path(&path).exists());
+}
+
+#[test]
+fn same_field_is_a_conflict_other_fields_merge() {
+    let dir = Scratch::new("conflict");
+    let path = dir.example();
+    let mut app = Session::open(&path, Actor::App).unwrap();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+
+    app.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+        )],
+        0,
+    )
+    .unwrap();
+
+    // The agent still works from revision 0.
+    let err = agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.8}}),
+            )],
+            0,
+        )
+        .unwrap_err();
+    let ApplyError::Conflict(conflict) = err else {
+        panic!("expected a conflict, got {err}");
+    };
+    assert_eq!(conflict.op, "set_clip");
+    assert_eq!(conflict.mismatches[0].path, "clips.c_3.opacity");
+    assert_eq!(conflict.mismatches[0].expected, json!(1));
+    assert_eq!(conflict.mismatches[0].found, json!(0.5));
+    assert_eq!(conflict.theirs.len(), 1);
+    assert_eq!(conflict.theirs[0].by, "human:app");
+    assert_eq!(
+        read_file(&path).unwrap().rev,
+        1,
+        "a conflict writes nothing"
+    );
+
+    // A different field of the same clip, from the same old revision, still applies.
+    let applied = agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_3", "fade_in": 0.2}}),
+            )],
+            0,
+        )
+        .unwrap();
+    assert_eq!(applied.rev, 2);
+    let file = read_file(&path).unwrap();
+    let clip = &file.tracks[1].clips()[0];
+    assert_eq!((clip.opacity, clip.fade_in), (Some(0.5), Some(0.2)));
+
+    // Removing a clip someone else changed is a conflict too.
+    let err = agent.apply(
+        vec![op(json!({"op": "remove_clip", "args": {"id": "c_3"}}))],
+        0,
+    );
+    assert!(matches!(err, Err(ApplyError::Conflict(_))));
+}
+
+#[test]
+fn ids_are_never_reused() {
+    let dir = Scratch::new("ids");
+    let path = dir.example();
+    let rev0 = read_file(&path).unwrap();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    s.apply(
+        vec![op(json!({"op": "remove_clip", "args": {"id": "c_3"}}))],
+        0,
+    )
+    .unwrap();
+    let err = s
+        .apply(
+            vec![op(json!({"op": "add_clip", "args": {"track": "t_overlay", "clip": {"id": "c_3", "asset": "a_broll", "start": 4, "in": 0, "out": 1}}}))],
+            1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, ApplyError::Rejected { error, .. } if error.code == "ID_REUSED"),
+        "{err}"
+    );
+    let err = s
+        .apply(
+            vec![op(
+                json!({"op": "add_marker", "args": {"marker": {"id": "m 2", "time": 1}}}),
+            )],
+            1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, ApplyError::Rejected { error, .. } if error.code == "BAD_ID"),
+        "{err}"
+    );
+
+    // Undo may bring the clip back under its own ID: the stored inverse, applied as a new change.
+    let inv: Op = serde_json::from_value(records(&path)[0].inv.clone().unwrap()).unwrap();
+    s.apply_undo(vec![inv], 1).unwrap();
+    let restored = without_rev(read_file(&path).unwrap());
+    assert_eq!(
+        to_canonical_string(&restored),
+        to_canonical_string(&without_rev(rev0))
+    );
+    assert!(restored.tracks[1].clips().iter().any(|c| c.id == "c_3"));
+}
+
+#[test]
+fn changes_that_break_the_project_are_refused() {
+    let dir = Scratch::new("invalid");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    // c_2 would overlap c_1 by more than its transition.
+    let err = s
+        .apply(
+            vec![op(
+                json!({"op": "move_clip", "args": {"id": "c_2", "start": 2}}),
+            )],
+            0,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ApplyError::Invalid(_)), "{err}");
+    assert!(records(&path).is_empty());
+    assert_eq!(read_file(&path).unwrap().rev, 0);
+}
+
+#[test]
+fn direct_edits_are_logged_then_editing_continues() {
+    let dir = Scratch::new("external");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
+
+    let applied = s
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+            )],
+            0,
+        )
+        .unwrap();
+    assert_eq!(applied.rev, 2);
+    let log = records(&path);
+    assert_eq!(log[0].op, "external_edit");
+    assert_eq!((log[0].rev, log[0].base), (1, 0));
+    assert_eq!(log[1].op, "set_clip");
+    let file = read_file(&path).unwrap();
+    assert_eq!(file.tracks[0].name.as_deref(), Some("Talking head"));
+}
+
+#[test]
+fn a_stale_base_is_rebuilt_from_the_log() {
+    let dir = Scratch::new("rebuild");
+    let path = dir.example();
+    let mut a = Session::open(&path, Actor::App).unwrap();
+    let mut b = Session::open(&path, Actor::Cli).unwrap();
+    // A splits c_5 and moves the marker; B, still at revision 0, sets c_1's volume.
+    a.apply(
+        vec![
+            op(json!({"op": "split_clip", "args": {"id": "c_5", "at": 10}})),
+            op(json!({"op": "remove_marker", "args": {"id": "m_1"}})),
+        ],
+        0,
+    )
+    .unwrap();
+    b.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_1", "volume": 0.5}}),
+        )],
+        0,
+    )
+    .unwrap();
+    // B's add of the old marker conflicts: A removed it.
+    let err = b.apply(
+        vec![op(json!({"op": "remove_marker", "args": {"id": "m_1"}}))],
+        0,
+    );
+    assert!(matches!(err, Err(ApplyError::Conflict(_))));
+    assert_eq!(read_file(&path).unwrap().rev, 3);
+}
+
+// ---- other processes -------------------------------------------------------------------------
+
+const CHILD_ENV: &str = "TANDEMCUT_TEST_CHILD";
+
+/// Runs this test binary again as a child process that does one job (see `child`).
+fn spawn_child(job: &str, path: &Path, extra: &[(&str, String)]) -> std::process::Child {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["child", "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, job)
+        .env("TANDEMCUT_TEST_FILE", path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    cmd.spawn().unwrap()
+}
+
+/// The child side. Does nothing when run as a normal test.
+#[test]
+fn child() {
+    let Ok(job) = std::env::var(CHILD_ENV) else {
+        return;
+    };
+    let path = PathBuf::from(std::env::var("TANDEMCUT_TEST_FILE").unwrap());
+    match job.as_str() {
+        "crash" => {
+            let mut s = Session::open(&path, Actor::Cli).unwrap();
+            s.crash_after_log_for_tests();
+            let _ = s.apply(
+                vec![op(
+                    json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+                )],
+                0,
+            );
+            unreachable!("the session ends the process after writing the log");
+        }
+        "worker" => {
+            let name = std::env::var("TANDEMCUT_TEST_NAME").unwrap();
+            let secs: f64 = std::env::var("TANDEMCUT_TEST_SECS")
+                .unwrap()
+                .parse()
+                .unwrap();
+            worker(&path, &name, Duration::from_secs_f64(secs));
+        }
+        other => panic!("unknown child job {other}"),
+    }
+}
+
+/// Edits the same few fields as the other worker, sometimes from a stale read, and prints its
+/// tally: `applied <n> conflicts <n>`.
+fn worker(path: &Path, name: &str, time: Duration) {
+    let mut s = Session::open(path, Actor::Agent(name.into())).unwrap();
+    let (mut applied, mut conflicts, mut n) = (0u64, 0u64, 0u64);
+    let mut seed = u64::from(std::process::id());
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        n += 1;
+        let base = s.project().rev;
+        if rand() % 3 == 0 {
+            std::thread::sleep(Duration::from_millis(rand() % 3));
+        }
+        let value = (rand() % 100) as f64 / 100.0;
+        let op = match rand() % 4 {
+            0 => json!({"op": "set_clip", "args": {"id": "c_3", "opacity": value}}),
+            1 => json!({"op": "set_clip", "args": {"id": "c_5", "volume": value}}),
+            2 => json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.0 + value}}),
+            _ => {
+                json!({"op": "set_track", "args": {"id": "t_music", "name": format!("{name} {n}")}})
+            }
+        };
+        match s.apply(vec![self::op(op)], base) {
+            Ok(_) => applied += 1,
+            Err(ApplyError::Conflict(_)) => {
+                conflicts += 1;
+                s.reload().unwrap();
+            }
+            Err(e) => panic!("{name}: {e}"),
+        }
+        // Read fresh most of the time; keep a stale view now and then to cause clashes.
+        if rand() % 4 != 0 {
+            s.reload().unwrap();
+        }
+    }
+    println!("applied {applied} conflicts {conflicts} session {}", s.id());
+}
+
+#[test]
+fn a_crash_between_log_and_json_is_finished_on_open() {
+    let dir = Scratch::new("crash");
+    let path = dir.example();
+    let status = spawn_child("crash", &path, &[]).wait().unwrap();
+    assert!(!status.success());
+    assert_eq!(read_file(&path).unwrap().rev, 0, "the JSON was not written");
+    assert_eq!(records(&path).len(), 1, "the log was");
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().rev, 1);
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.5));
+    assert_eq!(read_file(&path).unwrap().rev, 1);
+}
+
+#[test]
+fn a_crashed_change_that_no_longer_fits_is_aborted() {
+    let dir = Scratch::new("abort");
+    let path = dir.example();
+    assert!(!spawn_child("crash", &path, &[]).wait().unwrap().success());
+    // Before anyone reopens, a person edits the same field by hand.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"volume\": 0.25", "\"volume\": 0.9")).unwrap();
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    let log = records(&path);
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].op, "aborted");
+    assert_eq!(log[1].args, json!({"revs": [1]}));
+    assert_eq!(s.project().rev, 2);
+}
+
+#[test]
+fn two_processes_edit_one_file() {
+    let secs: f64 = std::env::var("TANDEMCUT_STRESS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3.0);
+    let dir = Scratch::new("stress");
+    let path = dir.example();
+    let start = std::fs::read_to_string(&path).unwrap();
+
+    let children: Vec<_> = ["one", "two"]
+        .iter()
+        .map(|name| {
+            spawn_child(
+                "worker",
+                &path,
+                &[
+                    ("TANDEMCUT_TEST_NAME", (*name).to_owned()),
+                    ("TANDEMCUT_TEST_SECS", secs.to_string()),
+                ],
+            )
+        })
+        .collect();
+    let mut tallies = Vec::new();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "a worker failed");
+        let text = String::from_utf8(out.stdout).unwrap();
+        // libtest may print its own text on the same line, so look for the tally anywhere.
+        let at = text.find("applied ").expect("the worker printed its tally");
+        let line = text[at..].lines().next().unwrap().to_owned();
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        tallies.push((
+            parts[1].parse::<u64>().unwrap(),
+            parts[3].parse::<u64>().unwrap(),
+            parts[5].to_owned(),
+        ));
+    }
+
+    let log = records(&path);
+    let file = read_file(&path).unwrap();
+    // Revisions are 1..n without gaps, and the file is at the last one.
+    assert!(log.iter().enumerate().all(|(i, r)| r.rev == i as u64 + 1));
+    assert_eq!(file.rev, log.len() as u64);
+    // No lost change: every change a worker was told succeeded is in the log, and nothing else.
+    for (applied, _, session) in &tallies {
+        let logged = log
+            .iter()
+            .filter(|r| r.session.as_deref() == Some(session))
+            .count() as u64;
+        assert_eq!(logged, *applied, "worker {session}");
+    }
+    // Replaying the log from the start gives the file: every logged change made it into the JSON,
+    // and each one was applied to exactly the values it expected (no stale overwrite).
+    let mut state: Value = serde_json::from_str(&start).unwrap();
+    for record in &log {
+        for (path, expected) in &record.pre {
+            assert!(
+                ops::same_value(expected, &ops::read_path(&state, path)),
+                "rev {} applied over a change it did not see at {path}",
+                record.rev
+            );
+        }
+        let op = Op::from_parts(&record.op, &record.args).unwrap();
+        ops::apply(&mut state, &op, Checks::default()).unwrap();
+    }
+    let mut replayed: Project = serde_json::from_value(state).unwrap();
+    replayed.rev = file.rev;
+    replayed.head = file.head.clone();
+    assert_eq!(to_canonical_string(&replayed), to_canonical_string(&file));
+
+    let total_conflicts: u64 = tallies.iter().map(|t| t.1).sum();
+    let total_applied: u64 = tallies.iter().map(|t| t.0).sum();
+    eprintln!("{secs} s: {total_applied} changes applied, {total_conflicts} conflicts reported");
+    assert!(
+        total_applied > 0 && total_conflicts > 0,
+        "the test did not create any clash"
+    );
+}

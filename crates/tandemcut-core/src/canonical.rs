@@ -43,6 +43,24 @@ pub fn content_hash(project: &Project) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Writes whole-number floats as integers (`11.0` → `11`), as the canonical file does, so values
+/// in the log read the same as in the project.
+pub fn normalize_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if !n.is_i64() && !n.is_u64() => {
+            if let Some(f) = n.as_f64()
+                && f.fract() == 0.0
+                && f.abs() < 9.0e15
+            {
+                *value = Value::from(f as i64);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_numbers),
+        Value::Object(map) => map.values_mut().for_each(normalize_numbers),
+        _ => {}
+    }
+}
+
 /// `prefix` is the number of columns already used on the current line (indent and key).
 fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize) {
     match value {

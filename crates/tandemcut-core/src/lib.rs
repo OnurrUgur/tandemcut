@@ -4,12 +4,18 @@
 
 pub mod canonical;
 pub mod load;
+pub mod log;
 pub mod model;
+pub mod ops;
+pub mod session;
 pub mod validate;
 
 pub use canonical::{content_hash, to_canonical_string};
 pub use load::{LoadError, parse, read_file, write_file};
+pub use log::{Actor, Record};
 pub use model::*;
+pub use ops::{Op, OpError};
+pub use session::{Applied, ApplyError, Conflict, Mismatch, Session};
 pub use validate::{Issue, validate};
 
 /// The JSON Schema of the project format, generated from the types in [`model`].
