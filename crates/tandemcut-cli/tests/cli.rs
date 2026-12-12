@@ -139,9 +139,24 @@ fn schema_url_points_at_the_checked_in_file() {
 }
 
 #[test]
+fn completions_cover_commands_and_options() {
+    let dir = Scratch::new("completions");
+    for shell in ["bash", "zsh", "fish"] {
+        let out = tandemcut(&dir.0, &["completions", shell]);
+        assert!(out.status.success(), "{shell}: {}", stderr(&out));
+        let script = stdout(&out);
+        for word in ["clip", "split", "subs", "kind", "dry-run"] {
+            assert!(script.contains(word), "{shell} completion lacks {word}");
+        }
+    }
+    let out = tandemcut(&dir.0, &["completions", "tcsh"]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn help_has_examples() {
     let dir = Scratch::new("help");
-    for cmd in ["new", "validate", "schema"] {
+    for cmd in ["new", "validate", "schema", "completions"] {
         let out = tandemcut(&dir.0, &[cmd, "--help"]);
         assert!(stdout(&out).contains("Example"), "{cmd}: {}", stdout(&out));
     }

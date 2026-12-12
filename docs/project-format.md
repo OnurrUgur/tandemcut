@@ -234,6 +234,14 @@ The operations, each logged under its name: `add_asset`, `remove_asset` (only if
 
 From the command line every operation has a command: `tandemcut clip add|trim|split|move|rm|set`, `tandemcut track add|rm|set`, `tandemcut marker add|rm`, `tandemcut subs import|export` for `.srt` files, and `tandemcut apply <ops.json>` for a list of operations as one change (one undo step). They take `--project`, `--base <rev>` (the revision you read; a stale change to the same thing is a conflict), `--json` and `--dry-run` (prints a JSON Patch, writes nothing). `TANDEMCUT_ACTOR` (for example `agent:claude-code`) is recorded as `by`. Exit codes: 0 ok, 1 invalid input, 2 validation failed, 3 conflict, 4 locked track. `scripts/demo1-cli.sh` builds a small project with them.
 
+`tandemcut completions <bash|zsh|fish>` prints a completion script for commands and options (clip and track IDs are not completed yet). For zsh on macOS:
+
+```sh
+mkdir -p ~/.zfunc && tandemcut completions zsh > ~/.zfunc/_tandemcut
+# in ~/.zshrc, before compinit:
+fpath=(~/.zfunc $fpath)
+```
+
 The app watches the file. When another writer changes it, the app reloads, highlights the clips whose IDs changed, and lists the change by author so it can be undone.
 
 ## Open questions

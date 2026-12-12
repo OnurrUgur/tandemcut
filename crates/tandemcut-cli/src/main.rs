@@ -1,11 +1,12 @@
 //! The `tandemcut` command line. Every command reads and writes the project file through
 //! `tandemcut-core`, so any agent that can run a shell can edit a project.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tandemcut_core::{Issue, Preset, Project};
 
 mod edit;
@@ -53,6 +54,12 @@ enum Command {
     /// Print the JSON Schema of the project format.
     #[command(after_help = "Example:\n  tandemcut schema > tandemcut.schema.json")]
     Schema,
+    /// Print a shell completion script for bash, zsh, fish, elvish or PowerShell.
+    #[command(after_help = COMPLETIONS_HELP)]
+    Completions {
+        /// The shell to complete in.
+        shell: clap_complete::Shell,
+    },
     /// Add, trim, split, move, remove or change clips.
     Clip {
         #[command(subcommand)]
@@ -110,6 +117,15 @@ impl From<PresetArg> for Preset {
     }
 }
 
+const COMPLETIONS_HELP: &str = "\
+Examples:
+  zsh:   mkdir -p ~/.zfunc && tandemcut completions zsh > ~/.zfunc/_tandemcut
+         then in ~/.zshrc, before compinit: fpath=(~/.zfunc $fpath)
+  bash:  tandemcut completions bash > ~/.local/share/bash-completion/completions/tandemcut
+  fish:  tandemcut completions fish > ~/.config/fish/completions/tandemcut.fish
+
+Completes commands and options. Clip and track IDs are not completed yet.";
+
 fn main() -> ExitCode {
     // Usage errors exit with 1 (invalid input): 2 means "validation failed" for edit commands.
     let cli = match Cli::try_parse() {
@@ -138,6 +154,10 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Validate { file, json } => validate(file, json),
         Command::Schema => {
             print!("{}", tandemcut_core::schema_string());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "tandemcut", &mut io::stdout());
             Ok(ExitCode::SUCCESS)
         }
         Command::Clip { cmd, opts } => Ok(edit_run(Edit::Clip(cmd), &opts)),
