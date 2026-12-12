@@ -242,3 +242,12 @@ fn whole_number_floats_are_read_as_integers() {
     let err = parse(&text.replace("17.0", "17.5")).unwrap_err();
     assert_eq!(err.to_issue().path, "$.rev");
 }
+
+#[test]
+fn an_absurd_fps_is_reported_short() {
+    let issues = validate(&Project::new(Preset::Square, 1e300));
+    assert_eq!(
+        issues[0].message,
+        "fps must be above 0 and at most 240, got 1e300"
+    );
+}

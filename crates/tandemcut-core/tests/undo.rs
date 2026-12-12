@@ -838,3 +838,67 @@ fn undo_of_a_cancelled_change_says_recovery_cancelled_it() {
         "#2 is recovery cancelling unfinished changes after a crash; there is nothing to undo"
     );
 }
+
+#[test]
+fn last_in_session_skips_newer_changes_by_others_and_goes_further_back_each_time() {
+    let dir = Scratch::new("last-in-session");
+    let path = dir.example();
+    let mut claude = Session::open(&path, agent()).unwrap();
+    claude
+        .apply(
+            vec![op(
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
+            )],
+            0,
+        )
+        .unwrap();
+    claude
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+            )],
+            1,
+        )
+        .unwrap();
+    // A second connection of the same agent, then the person, change things after it.
+    let mut other = Session::open(&path, agent()).unwrap();
+    other
+        .apply(
+            vec![op(
+                json!({"op": "add_marker", "args": {"marker": {"time": 2}}}),
+            )],
+            2,
+        )
+        .unwrap();
+    let mut person = Session::open(&path, Actor::App).unwrap();
+    person
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_1", "volume": 0.8}}),
+            )],
+            3,
+        )
+        .unwrap();
+
+    let id = claude.id().to_owned();
+    claude.undo(Selector::LastInSession(id.clone())).unwrap();
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(1));
+    claude.undo(Selector::LastInSession(id.clone())).unwrap();
+    assert_eq!(clip_field(&path, "c_1", "out"), json!(11));
+    assert_eq!(clip_field(&path, "c_1", "volume"), json!(0.8));
+    assert!(
+        read_file(&path)
+            .unwrap()
+            .markers()
+            .iter()
+            .any(|m| m.time == 2.0),
+        "the other session's marker stays"
+    );
+    let Err(ApplyError::NothingToUndo(said)) = claude.undo(Selector::LastInSession(id)) else {
+        panic!("a third undo has nothing left")
+    };
+    assert_eq!(
+        said,
+        "this session has changed nothing that is left to undo"
+    );
+}

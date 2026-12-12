@@ -36,6 +36,18 @@ pub use tools::OP_TOOLS;
 /// `summary`, so one call cannot fill its context.
 pub const MAX_OUTPUT_CHARS: usize = 60_000;
 
+/// Largest size, either way, of a number in a tool's arguments. Far past any time, size or
+/// level a project uses, and small enough that sums of such numbers stay finite and short when
+/// a message repeats them (#63).
+pub const MAX_ARG_NUMBER: f64 = 1e9;
+
+/// The end of an undo conflict whose later change is not listed.
+const UNDO_LATER_FIRST: &str = "Nothing was changed. Undo the later change first, or keep both.";
+
+/// What `READ_FIRST` says: every way the agent can read the project counts.
+const READ_FIRST: &str = "read the project first (summary, get_project or open_project), then \
+pass the rev it shows as base";
+
 const INSTRUCTIONS: &str = "TandemCut edits a video project file (*.tandem.json) that a person \
 may be editing at the same time in the TandemCut app. Start with `summary`: it shows the tracks, \
 clips and captions with their IDs, and the current `rev`. Times in tool arguments are seconds. \
@@ -43,7 +55,8 @@ Pass the `rev` you read as `base` on every edit. If the person changed the same 
 edit fails with CONFLICT and shows their change: read the project again and decide again, rather \
 than redoing your edit over theirs. A locked track belongs to the person; ask before unlocking \
 it. Use `apply_batch` for several edits that belong together, so they undo as one. Your changes \
-are logged under your name; `undo {\"session\": \"this\"}` takes back everything you did.";
+are logged under your name: `undo {}` takes back your newest change, and `undo {\"session\": \
+\"this\"}` everything you did.";
 
 /// Where the server finds its project and who it says made the changes.
 #[derive(Debug, Clone)]
@@ -222,7 +235,10 @@ impl State {
             "validate" => self.validate(),
             "history" => self.history(&args, client),
             "undo" => self.undo(&args, client),
-            "redo" => self.take_back(client, "Redid", Session::redo),
+            "redo" => {
+                self.read_first()?;
+                self.take_back(client, "Redid", Session::redo)
+            }
             op => self.edit(op, args, client),
         }
     }
@@ -298,6 +314,18 @@ impl State {
         Ok(self.session.as_mut().expect("opened above"))
     }
 
+    /// Undo and redo act on what the agent knows, like edits, so they need a read first: an
+    /// agent that has not read cannot know whose change is newest (#63).
+    fn read_first(&self) -> Result<(), Failure> {
+        match self.seen_rev {
+            Some(_) => Ok(()),
+            None => Err(Failure::new(
+                "READ_FIRST",
+                "read the project first (summary, get_project or open_project), then undo or redo",
+            )),
+        }
+    }
+
     fn edit(&mut self, op: &str, args: Args, client: Option<&str>) -> Outcome {
         let (op, base) = parse_op(op, args.0)?;
         self.apply(vec![op], base, client)
@@ -338,13 +366,9 @@ impl State {
     fn apply(&mut self, ops: Vec<Op>, base: Option<u64>, client: Option<&str>) -> Outcome {
         let seen = self.seen_rev;
         let session = self.session(client)?;
-        let base = base.or(seen).ok_or_else(|| {
-            Failure::new(
-                "READ_FIRST",
-                "read the project first (summary or get_project), then pass the rev it shows \
-                 as base",
-            )
-        })?;
+        let base = base
+            .or(seen)
+            .ok_or_else(|| Failure::new("READ_FIRST", READ_FIRST))?;
         let path = session.path().to_owned();
         let Applied {
             rev,
@@ -398,9 +422,11 @@ impl State {
         };
         let fps = match args.0.get("fps") {
             None | Some(Value::Null) => 30.0,
-            Some(v) => v
-                .as_f64()
-                .ok_or_else(|| Failure::bad_input("fps must be a number"))?,
+            Some(v) => {
+                check_numbers(v, "fps")?;
+                v.as_f64()
+                    .ok_or_else(|| Failure::bad_input("fps must be a number"))?
+            }
         };
         let project = Project::new(preset, fps);
         if let Some(issue) = tandemcut_core::validate(&project).first() {
@@ -580,12 +606,16 @@ impl State {
                 "give at most one of by, rev and session",
             ));
         }
+        self.read_first()?;
         let this = self.session(client)?.id().to_owned();
-        let selector = match (rev, wanted) {
-            (Some(rev), _) => Selector::Rev(rev),
-            (_, Some(s)) if s == "this" => Selector::Session(this),
-            (_, Some(s)) => Selector::Session(s),
-            _ => Selector::Last(by),
+        let selector = match (rev, wanted, by) {
+            (Some(rev), _, _) => Selector::Rev(rev),
+            (_, Some(s), _) if s == "this" => Selector::Session(this),
+            (_, Some(s), _) => Selector::Session(s),
+            (_, _, Some(by)) => Selector::Last(Some(by)),
+            // Plain undo takes back this connection's own newest change, never a newer one by
+            // the person or another agent (#63).
+            _ => Selector::LastInSession(this),
         };
         self.take_back(client, "Undid", |s| s.undo(selector))
     }
@@ -603,7 +633,26 @@ impl State {
         // The session's view ends at its own last write, so every record after it that carries
         // this session's ID was written by this call; others' changes in between are left out.
         let before = session.project().rev;
-        let applied = run(session).map_err(|e| apply_failure(e, Some((&path, true))))?;
+        let applied = run(session).map_err(|e| match e {
+            // The agent's own undo and redo records are not "theirs": undoing them would only
+            // undo the agent's undo (#63).
+            ApplyError::Conflict(mut c) => {
+                let before = c.theirs.len();
+                c.theirs
+                    .retain(|r| r.session.as_deref() != Some(id.as_str()));
+                let only_ours = before > 0 && c.theirs.is_empty();
+                let mut failure = conflict_failure(c, Some((&path, true)));
+                if only_ours {
+                    failure.text = failure.text.replace(
+                        UNDO_LATER_FIRST,
+                        "Nothing was changed. A later change made over this connection touched \
+                         the same things; undo that one first.",
+                    );
+                }
+                failure
+            }
+            e => apply_failure(e, Some((&path, true))),
+        })?;
         let log =
             tandemcut_core::log::read(&tandemcut_core::log::log_path(&path)).unwrap_or_default();
         let written: Vec<u64> = log
@@ -662,10 +711,40 @@ fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>
         return Err(Failure::bad_input("prune is not an argument of this tool"));
     }
     let mut value = Value::Object(args);
+    check_numbers(&value, "")?;
     normalize_numbers(&mut value);
     let op =
         Op::from_parts(name, &value).map_err(|e| Failure::bad_input(format!("{name}: {e}")))?;
     Ok((op, base))
+}
+
+/// Refuses a number in the arguments that is not finite or is beyond [`MAX_ARG_NUMBER`], with
+/// the number written short, before it reaches an operation whose message would repeat it as
+/// `inf` or as hundreds of digits (#63).
+fn check_numbers(value: &Value, at: &str) -> Result<(), Failure> {
+    match value {
+        Value::Number(n) => match n.as_f64() {
+            Some(x) if x.is_finite() && x.abs() <= MAX_ARG_NUMBER => Ok(()),
+            Some(x) if x.is_finite() => Err(Failure::bad_input(format!(
+                "{at} is {x:e}, too large: numbers must be between -{MAX_ARG_NUMBER:e} and \
+                 {MAX_ARG_NUMBER:e}"
+            ))),
+            _ => Err(Failure::bad_input(format!("{at} must be a finite number"))),
+        },
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, v)| check_numbers(v, &format!("{at}[{i}]"))),
+        Value::Object(map) => map.iter().try_for_each(|(k, v)| {
+            let at = if at.is_empty() {
+                k.clone()
+            } else {
+                format!("{at}.{k}")
+            };
+            check_numbers(v, &at)
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The author for a client that did not set one: `agent:<its name>`, in the characters the log
@@ -861,14 +940,14 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
         )
     } else if undo && !c.external_edit {
         let revs: Vec<String> = theirs.iter().map(|ch| format!("#{}", ch.rev)).collect();
-        format!(
-            "Nothing was changed. Undo {} first, or keep both.",
-            if revs.is_empty() {
-                "the later change".to_owned()
-            } else {
+        if revs.is_empty() {
+            UNDO_LATER_FIRST.to_owned()
+        } else {
+            format!(
+                "Nothing was changed. Undo {} first, or keep both.",
                 revs.join(", ")
-            }
-        )
+            )
+        }
     } else {
         "Nothing was changed. Read the project again (summary or get_project), decide again \
          with their change in mind, and pass the new rev as base."

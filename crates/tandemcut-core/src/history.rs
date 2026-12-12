@@ -67,6 +67,10 @@ pub enum Selector {
     Rev(u64),
     /// Everything a session (one CLI command, one agent connection, one app run) changed.
     Session(String),
+    /// The newest change one session made, as a whole batch, however many changes others made
+    /// after it. Undo records are skipped, so undoing again goes further back. For an agent's
+    /// plain `undo`, which must never take back the person's newer work (#63).
+    LastInSession(String),
 }
 
 /// One change in the log, in plain words.
@@ -189,19 +193,27 @@ impl<'a> View<'a> {
     /// The records an undo takes back, newest first.
     pub(crate) fn undo_targets(&self, selector: &Selector) -> Result<Vec<&'a Record>, String> {
         let targets: Vec<&Record> = match selector {
-            Selector::Last(filter) => {
+            Selector::Last(_) | Selector::LastInSession(_) => {
+                let wanted = |r: &Record| match selector {
+                    Selector::Last(filter) => filter.as_ref().is_none_or(|f| f.matches(&r.by)),
+                    Selector::LastInSession(id) => r.session.as_deref() == Some(id.as_str()),
+                    _ => false,
+                };
                 let batch = self.batches().into_iter().find(|batch| {
                     batch.iter().any(|r| {
-                        filter.as_ref().is_none_or(|f| f.matches(&r.by))
+                        wanted(r)
                             && !self.cancelled.contains(&r.rev)
                             && r.op != ABORTED
                             && (r.op == EXTERNAL_EDIT || !self.is_undo(r))
                     })
                 });
                 let Some(batch) = batch else {
-                    return Err(match filter {
-                        Some(_) => "nothing by that author to undo".to_owned(),
-                        None => "nothing to undo".to_owned(),
+                    return Err(match selector {
+                        Selector::Last(Some(_)) => "nothing by that author to undo".to_owned(),
+                        Selector::LastInSession(_) => {
+                            "this session has changed nothing that is left to undo".to_owned()
+                        }
+                        _ => "nothing to undo".to_owned(),
                     });
                 };
                 if batch
