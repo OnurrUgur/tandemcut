@@ -321,3 +321,126 @@ async fn bad_input_and_locked_tracks_are_tool_errors() {
     assert!(matches!(unknown, Err(ServiceError::McpError(_))));
     client.cancel().await.unwrap();
 }
+
+/// A person's change through the app, made against the file as it is now.
+fn person(dir: &Scratch, op: &str, args: Value) -> u64 {
+    let mut app = Session::open(dir.path("film.tandem.json"), Actor::App).unwrap();
+    let rev = app.project().rev;
+    app.apply(vec![Op::from_parts(op, &args).unwrap()], rev)
+        .unwrap()
+        .rev
+}
+
+#[tokio::test]
+async fn without_base_an_edit_is_checked_against_what_the_agent_read() {
+    let scratch = Scratch::new("seen");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    ok(&client, "summary", json!({})).await;
+
+    // The person trims c_1 after the agent read the project.
+    let theirs = person(&scratch, "trim_clip", json!({"id": "c_1", "out": 50}));
+
+    // An edit of something else still applies, but it does not count as reading their change.
+    ok(&client, "set_track", json!({"id": "t_1", "name": "Talk"})).await;
+    let stale = call(&client, "trim_clip", json!({"id": "c_1", "out": 40})).await;
+    assert_eq!(
+        data(&stale)["error"]["code"],
+        "CONFLICT",
+        "{}",
+        text(&stale)
+    );
+    assert_eq!(data(&stale)["error"]["theirs"][0]["rev"], json!(theirs));
+
+    // Retrying without reading again is still a conflict.
+    let retry = call(&client, "trim_clip", json!({"id": "c_1", "out": 40})).await;
+    assert_eq!(data(&retry)["error"]["code"], "CONFLICT");
+    let clip: Value = serde_json::from_str(&text(
+        &call(&client, "get_project", json!({"id": "c_1"})).await,
+    ))
+    .unwrap();
+    assert_eq!(clip["clip"]["out"].as_f64(), Some(50.0));
+
+    // After reading, the agent decides again and the edit applies.
+    ok(&client, "trim_clip", json!({"id": "c_1", "out": 40})).await;
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_needs_a_base_until_the_agent_has_read_the_project() {
+    let scratch = Scratch::new("read-first");
+    let path = scratch.path("film.tandem.json");
+    let project = tandemcut_core::Project::new(tandemcut_core::Preset::Square, 30.0);
+    tandemcut_core::write_new_file(&path, &project).unwrap();
+    let client = connect(&scratch.0).await;
+    let blind = call(&client, "add_track", json!({"track": {"kind": "video"}})).await;
+    assert_eq!(data(&blind)["error"]["code"], "READ_FIRST");
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"kind": "video"}, "base": 0}),
+    )
+    .await;
+    ok(&client, "add_track", json!({"track": {"kind": "audio"}})).await;
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn undo_lists_only_what_it_took_back() {
+    let scratch = Scratch::new("undo-list");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    ok(
+        &client,
+        "apply_batch",
+        json!({"ops": [
+            {"op": "set_clip", "args": {"id": "c_1", "volume": 0.5}},
+            {"op": "add_marker", "args": {"marker": {"time": 3}}}
+        ]}),
+    )
+    .await;
+    person(&scratch, "add_track", json!({"track": {"kind": "audio"}}));
+
+    let undone = ok(&client, "undo", json!({"session": "this"})).await;
+    let changes = undone["changes"].as_array().unwrap();
+    // The batch was two records and talk() made three; the person's track is not among them.
+    assert_eq!(changes.len(), 5, "{undone}");
+    assert!(
+        changes.iter().all(|c| c["by"] == "agent:test-agent"),
+        "{undone}"
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn open_project_only_opens_project_files_in_the_server_folder() {
+    let scratch = Scratch::new("open");
+    let inner = scratch.path("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let project = tandemcut_core::Project::new(tandemcut_core::Preset::Square, 30.0);
+    tandemcut_core::write_new_file(&scratch.path("outside.tandem.json"), &project).unwrap();
+    tandemcut_core::write_new_file(&inner.join("film.tandem.json"), &project).unwrap();
+    std::fs::write(inner.join("notes.json"), "{}").unwrap();
+    let client = connect(&inner).await;
+
+    for path in [
+        "../outside.tandem.json",
+        scratch.path("outside.tandem.json").to_str().unwrap(),
+        "notes.json",
+        "missing.tandem.json",
+    ] {
+        let refused = call(&client, "open_project", json!({"path": path})).await;
+        assert_eq!(refused.is_error, Some(true), "{path}");
+    }
+    let names: Vec<String> = std::fs::read_dir(&scratch.0)
+        .unwrap()
+        .chain(std::fs::read_dir(&inner).unwrap())
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".lock")), "{names:?}");
+
+    let opened = ok(&client, "open_project", json!({"path": "film.tandem.json"})).await;
+    assert_eq!(opened["rev"], json!(0));
+    ok(&client, "add_track", json!({"track": {"kind": "video"}})).await;
+    client.cancel().await.unwrap();
+}

@@ -39,7 +39,8 @@ pub const OP_TOOLS: &[&str] = &[
 ];
 
 const BASE: &str = "The rev you read before deciding this edit (from summary or get_project). \
-Default: the last rev this connection read or wrote.";
+Default: the rev this connection last read, moved forward by its own edits while nothing else \
+changed.";
 
 /// Collects a tool's input schema: its properties and the `$defs` its property schemas refer to.
 struct Schema {

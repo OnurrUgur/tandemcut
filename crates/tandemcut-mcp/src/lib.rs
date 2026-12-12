@@ -90,6 +90,7 @@ impl Server {
                     path: options.project,
                     actor: options.actor,
                     session: None,
+                    seen_rev: None,
                 }),
             }),
         }
@@ -202,6 +203,11 @@ struct State {
     path: Option<PathBuf>,
     actor: Option<Actor>,
     session: Option<Session>,
+    /// The revision the agent last saw: read with `summary`, `get_project` or `open_project`, or
+    /// reached by its own write when nothing else changed in between. The default `base`, so an
+    /// edit without one is still checked against what the agent knows, never against a newer
+    /// file the session picked up on the way.
+    seen_rev: Option<u64>,
 }
 
 impl State {
@@ -232,6 +238,53 @@ impl State {
                 format!("{e}. Call open_project with a file, or new_project to start one."),
             )
         })
+    }
+
+    /// After this connection's own write that took the file from `from` to `rev`: the agent knows
+    /// the file at `rev` only if every change after `from` is its own.
+    fn advance_seen(&mut self, from: u64, rev: u64) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let only_ours = tandemcut_core::log::read(&tandemcut_core::log::log_path(session.path()))
+            .is_ok_and(|log| {
+                log.iter()
+                    .filter(|r| r.rev > from && r.rev <= rev)
+                    .all(|r| r.session.as_deref() == Some(session.id()))
+            });
+        if only_ours {
+            self.seen_rev = Some(rev);
+        }
+    }
+
+    /// A `*.tandem.json` file inside the server's folder, checked before anything is opened or
+    /// locked: the agent cannot reach other files through `open_project`.
+    fn project_in_dir(&self, given: &str) -> Result<PathBuf, Failure> {
+        let outside = || {
+            Failure::bad_input(format!(
+                "{given:?} is not a *.tandem.json file inside the folder the server runs in ({})",
+                self.dir.display()
+            ))
+        };
+        if !given.ends_with(".tandem.json") {
+            return Err(outside());
+        }
+        let dir = self
+            .dir
+            .canonicalize()
+            .map_err(|e| Failure::new("ERROR", format!("cannot read the server's folder: {e}")))?;
+        let path = self
+            .dir
+            .join(given)
+            .canonicalize()
+            .map_err(|_| Failure::new("NOT_FOUND", format!("{given} does not exist")))?;
+        let named_right = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(".tandem.json"));
+        if !path.starts_with(&dir) || !named_right || !path.is_file() {
+            return Err(outside());
+        }
+        Ok(path)
     }
 
     fn session(&mut self, client: Option<&str>) -> Result<&mut Session, Failure> {
@@ -283,13 +336,21 @@ impl State {
     }
 
     fn apply(&mut self, ops: Vec<Op>, base: Option<u64>, client: Option<&str>) -> Outcome {
+        let seen = self.seen_rev;
         let session = self.session(client)?;
-        let base = base.unwrap_or(session.project().rev);
+        let base = base.or(seen).ok_or_else(|| {
+            Failure::new(
+                "READ_FIRST",
+                "read the project first (summary or get_project), then pass the rev it shows \
+                 as base",
+            )
+        })?;
         let path = session.path().to_owned();
         let Applied { rev, created_ids } = session
             .apply(ops, base)
             .map_err(|e| apply_failure(e, Some((&path, false))))?;
         let warnings = tandemcut_core::validate(session.project());
+        self.advance_seen(base, rev);
         let mut text = format!("Done (rev {rev}).");
         if !created_ids.is_empty() {
             text.push_str(&format!(" Created {}.", created_ids.join(", ")));
@@ -352,6 +413,7 @@ impl State {
         }
         self.path = Some(path);
         self.session = None;
+        self.seen_rev = Some(0);
         let (w, h) = preset.size();
         Ok(Reply::new(format!(
             "Created and opened {file} ({w}x{h}, {fps} fps, rev 0)."
@@ -364,12 +426,13 @@ impl State {
         let Some(given) = args.string("path")? else {
             return Err(Failure::bad_input("path is required"));
         };
-        let path = self.dir.join(&given);
+        let path = self.project_in_dir(&given)?;
         let (old_path, old_session) = (self.path.take(), self.session.take());
         self.path = Some(path);
         match self.session(client) {
             Ok(session) => {
                 let rev = session.project().rev;
+                self.seen_rev = Some(rev);
                 Ok(Reply::new(format!(
                     "Opened {given} (rev {rev}). Call summary to see what is in it."
                 ))
@@ -392,7 +455,9 @@ impl State {
             .map_err(|e| Failure::new("ERROR", format!("cannot read the change log: {e}")))?;
         let summary = summarize(session.project(), &changes);
         let text = tandemcut_core::summary::text(&file_name(&path), &summary, "get_project");
-        Ok(Reply::new(text).with("rev", json!(session.project().rev)))
+        let rev = session.project().rev;
+        self.seen_rev = Some(rev);
+        Ok(Reply::new(text).with("rev", json!(rev)))
     }
 
     fn get_project(&mut self, args: &Args, client: Option<&str>) -> Outcome {
@@ -425,6 +490,7 @@ impl State {
                 ),
             ));
         }
+        self.seen_rev = Some(rev);
         Ok(Reply::new(text).with("rev", json!(rev)))
     }
 
@@ -521,15 +587,28 @@ impl State {
         verb: &str,
         run: impl FnOnce(&mut Session) -> Result<Applied, ApplyError>,
     ) -> Outcome {
+        let seen = self.seen_rev;
         let session = self.session(client)?;
         let path = session.path().to_owned();
+        let id = session.id().to_owned();
+        // The session's view ends at its own last write, so every record after it that carries
+        // this session's ID was written by this call; others' changes in between are left out.
         let before = session.project().rev;
         let applied = run(session).map_err(|e| apply_failure(e, Some((&path, true))))?;
-        let taken: Vec<Change> = history::read(&path)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| c.rev > before)
+        let log =
+            tandemcut_core::log::read(&tandemcut_core::log::log_path(&path)).unwrap_or_default();
+        let written: Vec<u64> = log
+            .iter()
+            .filter(|r| r.rev > before && r.session.as_deref() == Some(id.as_str()))
+            .map(|r| r.rev)
             .collect();
+        let taken: Vec<Change> = history::changes(&log)
+            .into_iter()
+            .filter(|c| written.contains(&c.rev))
+            .collect();
+        if let Some(seen) = seen {
+            self.advance_seen(seen, applied.rev);
+        }
         let mut lines = vec![format!("{verb} (rev {}):", applied.rev)];
         lines.extend(taken.iter().map(change_line));
         Ok(Reply::new(lines.join("\n"))

@@ -212,7 +212,7 @@ fn mcp_serves_tools_over_stdio_and_logs_the_env_actor() {
     send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     send(
         serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-        "name": "add_track", "arguments": {"track": {"kind": "text"}}}}),
+        "name": "add_track", "arguments": {"track": {"kind": "text"}, "base": 0}}}),
     );
     let mut reply = |id: u64| loop {
         let line = lines.next().unwrap().unwrap();
