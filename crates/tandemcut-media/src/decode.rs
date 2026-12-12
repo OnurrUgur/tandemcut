@@ -1,0 +1,681 @@
+//! Frame-accurate decoding of a time range with flat memory (#10).
+//!
+//! Times are seconds from the start of the file, as the container starts it: the same origin for
+//! video and audio, so a clip's `in` means the same moment in both. A frame is found by its
+//! presentation time, never by its index, so variable-frame-rate sources work. The decoder holds at
+//! most two decoded frames of its own (the one handed out last and one read ahead), plus what
+//! FFmpeg's decode threads hold, so memory does not grow with the length of the video (D10).
+//!
+//! Software decoding only for now; VideoToolbox (with software fallback) is still to come.
+
+use std::path::Path;
+
+use ffmpeg::util::error::EAGAIN;
+use ffmpeg_next as ffmpeg;
+
+use crate::Error;
+
+/// How far ahead of the current position a [`VideoDecoder::seek`] still decodes forward instead
+/// of seeking: about one keyframe interval of common files.
+const FORWARD_WINDOW: f64 = 2.0;
+
+/// Pixel layout of decoded frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Two planes: luma, then interleaved chroma (U, V) at half size. What the GPU path takes.
+    Nv12,
+    /// One plane of 8-bit red, green, blue, alpha. What the CPU path takes.
+    Rgba,
+}
+
+impl PixelFormat {
+    fn ffmpeg(self) -> ffmpeg::format::Pixel {
+        match self {
+            PixelFormat::Nv12 => ffmpeg::format::Pixel::NV12,
+            PixelFormat::Rgba => ffmpeg::format::Pixel::RGBA,
+        }
+    }
+}
+
+/// How to open a [`VideoDecoder`].
+#[derive(Debug, Clone, Copy)]
+pub struct VideoOptions {
+    pub format: PixelFormat,
+    /// Decode threads. Each holds a frame, so more threads also mean more memory.
+    pub threads: usize,
+}
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        VideoOptions {
+            format: PixelFormat::Nv12,
+            threads: default_threads(),
+        }
+    }
+}
+
+/// `min(4, cores / 2)`, at least 1: enough to keep up, while leaving the machine usable (D10).
+pub fn default_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    (cores / 2).clamp(1, 4)
+}
+
+/// One plane of a decoded frame, rows packed one after another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plane {
+    pub data: Vec<u8>,
+    /// Bytes per row.
+    pub stride: usize,
+}
+
+/// A decoded frame, turned upright: `width` and `height` are as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoFrame {
+    /// When the frame starts showing, in seconds.
+    pub pts: f64,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    /// NV12: luma, then chroma. RGBA: one plane.
+    pub planes: Vec<Plane>,
+}
+
+/// Decodes one video stream of a file.
+pub struct VideoDecoder {
+    input: ffmpeg::format::context::Input,
+    stream: usize,
+    decoder: ffmpeg::decoder::Video,
+    time_base: f64,
+    /// Start of the file in the stream's time base: time 0.
+    origin: f64,
+    rotation: u32,
+    format: PixelFormat,
+    scaler: Option<(
+        ffmpeg::format::Pixel,
+        u32,
+        u32,
+        ffmpeg::software::scaling::Context,
+    )>,
+    /// A frame decoded but not handed out yet.
+    ahead: Option<ffmpeg::frame::Video>,
+    /// The frame handed out last, still showing until `ahead` starts.
+    last: Option<ffmpeg::frame::Video>,
+    /// Presentation time of the frame handed out last.
+    position: Option<f64>,
+    sent_eof: bool,
+    done: bool,
+}
+
+impl VideoDecoder {
+    /// Opens the first video stream of `path` (cover pictures are skipped).
+    pub fn open(path: &Path, opts: VideoOptions) -> Result<VideoDecoder, Error> {
+        crate::init()?;
+        let input = ffmpeg::format::input(path)?;
+        let stream = input
+            .streams()
+            .find(|s| {
+                s.parameters().medium() == ffmpeg::media::Type::Video
+                    && !s
+                        .disposition()
+                        .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+            })
+            .ok_or_else(|| Error::Media(format!("{} has no video", path.display())))?;
+        let index = stream.index();
+        let time_base = f64::from(stream.time_base());
+        let rotation = crate::probe::rotation(&stream);
+        let mut context = ffmpeg::codec::Context::from_parameters(stream.parameters())?;
+        let mut threading =
+            ffmpeg::codec::threading::Config::kind(ffmpeg::codec::threading::Type::Frame);
+        threading.count = opts.threads.max(1);
+        context.set_threading(threading);
+        let decoder = context.decoder().video()?;
+        let origin = origin(&input) / time_base;
+        Ok(VideoDecoder {
+            input,
+            stream: index,
+            decoder,
+            time_base,
+            origin,
+            rotation,
+            format: opts.format,
+            scaler: None,
+            ahead: None,
+            last: None,
+            position: None,
+            sent_eof: false,
+            done: false,
+        })
+    }
+
+    /// Width and height as shown, after rotation.
+    pub fn size(&self) -> (u32, u32) {
+        let (w, h) = (self.decoder.width(), self.decoder.height());
+        if self.rotation % 180 == 90 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// The frame that shows at `t` seconds: the last one that starts at or before `t`, or the first
+    /// frame when `t` is before it. `None` only for a stream with no frames.
+    pub fn seek(&mut self, t: f64) -> Result<Option<VideoFrame>, Error> {
+        let near_ahead = matches!(self.position, Some(p) if p <= t && t - p < FORWARD_WINDOW);
+        if !near_ahead {
+            self.reposition(t)?;
+        }
+        let mut current = if near_ahead { self.last.take() } else { None };
+        loop {
+            let Some(frame) = self.next_raw()? else {
+                break;
+            };
+            if self.time(&frame) > t + 1e-9 && current.is_some() {
+                self.ahead = Some(frame);
+                break;
+            }
+            let late = self.time(&frame) > t + 1e-9;
+            current = Some(frame);
+            if late {
+                break;
+            }
+        }
+        // Past the last frame: that last frame still shows.
+        match current {
+            Some(frame) => self.hand_out(&frame).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The next frame after the one handed out last, in presentation order.
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>, Error> {
+        match self.next_raw()? {
+            Some(frame) => self.hand_out(&frame).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Every frame that shows between `from` and `to` seconds: the one showing at `from`, then each
+    /// that starts before `to`.
+    pub fn frames(&mut self, from: f64, to: f64) -> Frames<'_> {
+        Frames {
+            decoder: self,
+            from,
+            to,
+            started: false,
+        }
+    }
+
+    /// Seeks the file to the keyframe at or before `t` and empties the decoder, going further back
+    /// while the first frame after the seek still starts after `t`.
+    fn reposition(&mut self, t: f64) -> Result<(), Error> {
+        let mut back = 0.0;
+        loop {
+            let target = (t - back).max(0.0);
+            let ts = ((target + self.origin * self.time_base) * 1e6).floor() as i64;
+            // A seek can fail on a file without an index; reading from the start then still works.
+            if self.input.seek(ts, ..ts).is_err() {
+                self.input.seek(i64::MIN, ..)?;
+            }
+            self.decoder.flush();
+            self.ahead = None;
+            self.last = None;
+            self.position = None;
+            self.sent_eof = false;
+            self.done = false;
+            if target <= 0.0 {
+                return Ok(());
+            }
+            match self.next_raw()? {
+                Some(frame) if self.time(&frame) <= t + 1e-9 => {
+                    self.ahead = Some(frame);
+                    return Ok(());
+                }
+                // Nothing at or before t near here: try a second further back, then more.
+                _ => back = if back == 0.0 { 1.0 } else { back * 2.0 },
+            }
+        }
+    }
+
+    fn time(&self, frame: &ffmpeg::frame::Video) -> f64 {
+        let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
+        (ts as f64 - self.origin) * self.time_base
+    }
+
+    /// The next decoded frame, the one read ahead first.
+    fn next_raw(&mut self) -> Result<Option<ffmpeg::frame::Video>, Error> {
+        if let Some(frame) = self.ahead.take() {
+            return Ok(Some(frame));
+        }
+        let mut frame = ffmpeg::frame::Video::empty();
+        loop {
+            if self.done {
+                return Ok(None);
+            }
+            match self.decoder.receive_frame(&mut frame) {
+                Ok(()) => return Ok(Some(frame)),
+                Err(ffmpeg::Error::Eof) => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
+                Err(e) => return Err(e.into()),
+            }
+            if self.sent_eof {
+                self.done = true;
+                return Ok(None);
+            }
+            self.feed()?;
+        }
+    }
+
+    /// Sends the next packet of the stream to the decoder, or the end of the stream.
+    fn feed(&mut self) -> Result<(), Error> {
+        loop {
+            // A fresh packet for every read: `av_read_frame` does not release what a reused
+            // packet holds, so each skipped packet of another stream would leak.
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) if packet.stream() == self.stream => {
+                    match self.decoder.send_packet(&packet) {
+                        // A broken packet: skip it, as players do.
+                        Ok(()) | Err(ffmpeg::Error::InvalidData) => return Ok(()),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => {
+                    self.decoder.send_eof()?;
+                    self.sent_eof = true;
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Converts, turns upright and remembers the position.
+    fn hand_out(&mut self, frame: &ffmpeg::frame::Video) -> Result<VideoFrame, Error> {
+        let pts = self.time(frame);
+        self.position = Some(pts);
+        self.last = Some(frame.clone());
+        let (src, w, h) = (frame.format(), frame.width(), frame.height());
+        let target = self.format.ffmpeg();
+        if !matches!(&self.scaler, Some((f, sw, sh, _)) if *f == src && *sw == w && *sh == h) {
+            let ctx = ffmpeg::software::scaling::Context::get(
+                src,
+                w,
+                h,
+                target,
+                w,
+                h,
+                ffmpeg::software::scaling::Flags::BILINEAR
+                    | ffmpeg::software::scaling::Flags::ACCURATE_RND,
+            )?;
+            self.scaler = Some((src, w, h, ctx));
+        }
+        let mut out = ffmpeg::frame::Video::empty();
+        let (_, _, _, scaler) = self.scaler.as_mut().expect("set above");
+        scaler.run(frame, &mut out)?;
+
+        let mut planes = Vec::new();
+        let mut size = (w, h);
+        for (index, (pw, ph, bpp)) in plane_sizes(self.format, w, h).into_iter().enumerate() {
+            let packed = pack(
+                out.data(index),
+                out.stride(index),
+                pw as usize * bpp,
+                ph as usize,
+            );
+            let (data, rw, _) = rotate(&packed, pw as usize, ph as usize, bpp, self.rotation);
+            if index == 0 {
+                size = if self.rotation % 180 == 90 {
+                    (h, w)
+                } else {
+                    (w, h)
+                };
+            }
+            planes.push(Plane {
+                data,
+                stride: rw * bpp,
+            });
+        }
+        Ok(VideoFrame {
+            pts,
+            width: size.0,
+            height: size.1,
+            format: self.format,
+            planes,
+        })
+    }
+}
+
+/// The iterator [`VideoDecoder::frames`] returns.
+pub struct Frames<'a> {
+    decoder: &'a mut VideoDecoder,
+    from: f64,
+    to: f64,
+    started: bool,
+}
+
+impl Iterator for Frames<'_> {
+    type Item = Result<VideoFrame, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let frame = if self.started {
+            self.decoder.next_frame()
+        } else {
+            self.started = true;
+            self.decoder.seek(self.from)
+        };
+        match frame {
+            Ok(Some(f)) if !self.started_after_end(&f) => Some(Ok(f)),
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+impl Frames<'_> {
+    /// A frame after the first that starts at or after `to` is outside the range.
+    fn started_after_end(&self, frame: &VideoFrame) -> bool {
+        frame.pts >= self.to - 1e-9 && frame.pts > self.from + 1e-9
+    }
+}
+
+/// `(width, height, bytes per pixel)` of each plane.
+fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> Vec<(u32, u32, usize)> {
+    match format {
+        PixelFormat::Rgba => vec![(w, h, 4)],
+        PixelFormat::Nv12 => vec![(w, h, 1), (w.div_ceil(2), h.div_ceil(2), 2)],
+    }
+}
+
+/// Rows of `row` bytes out of a buffer with `stride` bytes per row.
+fn pack(data: &[u8], stride: usize, row: usize, rows: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(row * rows);
+    for r in 0..rows {
+        out.extend_from_slice(&data[r * stride..r * stride + row]);
+    }
+    out
+}
+
+/// Turns a packed picture of `w`×`h` elements of `bpp` bytes counterclockwise by `degrees`
+/// (0, 90, 180 or 270). Returns the picture and its new width and height.
+fn rotate(data: &[u8], w: usize, h: usize, bpp: usize, degrees: u32) -> (Vec<u8>, usize, usize) {
+    if degrees == 0 {
+        return (data.to_vec(), w, h);
+    }
+    let (nw, nh) = if degrees == 180 { (w, h) } else { (h, w) };
+    let mut out = vec![0u8; data.len()];
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match degrees {
+                90 => (w - 1 - y, x),
+                180 => (w - 1 - x, h - 1 - y),
+                _ => (y, h - 1 - x),
+            };
+            let s = (sy * w + sx) * bpp;
+            let d = (y * nw + x) * bpp;
+            out[d..d + bpp].copy_from_slice(&data[s..s + bpp]);
+        }
+    }
+    (out, nw, nh)
+}
+
+/// Where the file starts, in seconds: the earliest start of its audio and video streams. Both
+/// decoders count time from here, so they agree.
+fn origin(input: &ffmpeg::format::context::Input) -> f64 {
+    input
+        .streams()
+        .filter(|s| {
+            matches!(
+                s.parameters().medium(),
+                ffmpeg::media::Type::Video | ffmpeg::media::Type::Audio
+            )
+        })
+        .filter(|s| s.start_time() != i64::MIN)
+        .map(|s| s.start_time() as f64 * f64::from(s.time_base()))
+        .fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.min(t))))
+        .unwrap_or(0.0)
+}
+
+/// A block of decoded audio: stereo, 32-bit float, interleaved (left, right, left, ...), at the
+/// rate the [`AudioDecoder`] was opened with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioBlock {
+    /// When the first sample plays, in seconds.
+    pub start: f64,
+    pub samples: Vec<f32>,
+}
+
+impl AudioBlock {
+    /// Number of sample frames (one left and one right sample each).
+    pub fn frames(&self) -> usize {
+        self.samples.len() / 2
+    }
+}
+
+/// Decodes the first audio stream of a file, resampled to stereo f32 at a chosen rate.
+pub struct AudioDecoder {
+    input: ffmpeg::format::context::Input,
+    stream: usize,
+    decoder: ffmpeg::decoder::Audio,
+    time_base: f64,
+    origin: f64,
+    rate: u32,
+    resampler: Option<ffmpeg::software::resampling::Context>,
+    /// The source is mono: resampled as mono, then copied to both sides.
+    mono: bool,
+    /// Time of the next sample handed out, once known.
+    next_start: Option<f64>,
+    /// Sample frames to drop before handing out, after a seek.
+    skip: usize,
+    /// The seek target, until the first block after the seek is known.
+    seek_to: Option<f64>,
+    sent_eof: bool,
+    flushed: bool,
+}
+
+impl AudioDecoder {
+    /// Opens the first audio stream of `path`; blocks come at `sample_rate` Hz.
+    pub fn open(path: &Path, sample_rate: u32) -> Result<AudioDecoder, Error> {
+        crate::init()?;
+        let input = ffmpeg::format::input(path)?;
+        let stream = input
+            .streams()
+            .find(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
+            .ok_or_else(|| Error::NoAudio(path.display().to_string()))?;
+        let index = stream.index();
+        let time_base = f64::from(stream.time_base());
+        let decoder = ffmpeg::codec::Context::from_parameters(stream.parameters())?
+            .decoder()
+            .audio()?;
+        let origin = origin(&input);
+        Ok(AudioDecoder {
+            input,
+            stream: index,
+            decoder,
+            time_base,
+            origin,
+            rate: sample_rate,
+            resampler: None,
+            mono: false,
+            next_start: None,
+            skip: 0,
+            seek_to: Some(0.0),
+            sent_eof: false,
+            flushed: false,
+        })
+    }
+
+    /// Moves to `t` seconds: the next block starts exactly there (or at the start of the audio, if
+    /// `t` is before it).
+    pub fn seek(&mut self, t: f64) -> Result<(), Error> {
+        let t = t.max(0.0);
+        let ts = ((t + self.origin) * 1e6).floor() as i64;
+        if self.input.seek(ts, ..ts).is_err() {
+            self.input.seek(i64::MIN, ..)?;
+        }
+        self.decoder.flush();
+        self.resampler = None;
+        self.next_start = None;
+        self.skip = 0;
+        self.seek_to = Some(t);
+        self.sent_eof = false;
+        self.flushed = false;
+        Ok(())
+    }
+
+    /// The next block, or `None` at the end of the audio.
+    pub fn next_block(&mut self) -> Result<Option<AudioBlock>, Error> {
+        loop {
+            let mut frame = ffmpeg::frame::Audio::empty();
+            match self.decoder.receive_frame(&mut frame) {
+                Ok(()) => {
+                    if let Some(block) = self.resample(Some(&mut frame))? {
+                        return Ok(Some(block));
+                    }
+                }
+                Err(ffmpeg::Error::Eof) => {
+                    if self.flushed || self.resampler.is_none() {
+                        return Ok(None);
+                    }
+                    self.flushed = true;
+                    return self.resample(None);
+                }
+                Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {
+                    self.feed()?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn feed(&mut self) -> Result<(), Error> {
+        loop {
+            // A fresh packet for every read: `av_read_frame` does not release what a reused
+            // packet holds, so each skipped packet of another stream would leak.
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) if packet.stream() == self.stream => {
+                    match self.decoder.send_packet(&packet) {
+                        Ok(()) | Err(ffmpeg::Error::InvalidData) => return Ok(()),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => {
+                    if !self.sent_eof {
+                        self.decoder.send_eof()?;
+                        self.sent_eof = true;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Resamples a decoded frame (or what the resampler still holds, with `None`) into a block,
+    /// dropping the samples before a seek target. `None` when nothing is left to hand out yet.
+    fn resample(
+        &mut self,
+        frame: Option<&mut ffmpeg::frame::Audio>,
+    ) -> Result<Option<AudioBlock>, Error> {
+        let target = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
+        let out = match frame {
+            Some(frame) => {
+                if frame.channel_layout().is_empty() {
+                    frame.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(
+                        frame.channels(),
+                    )));
+                }
+                if self.resampler.is_none() {
+                    // Mono stays mono here and is copied to both sides below, at full level as
+                    // editors play it; FFmpeg's own upmix would lower it by 3 dB.
+                    self.mono = frame.channels() == 1;
+                    self.resampler = Some(ffmpeg::software::resampling::Context::get(
+                        frame.format(),
+                        frame.channel_layout(),
+                        frame.rate(),
+                        target,
+                        self.layout(),
+                        self.rate,
+                    )?);
+                }
+                if self.next_start.is_none() {
+                    let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
+                    let start = ts as f64 * self.time_base - self.origin;
+                    let seek_to = self.seek_to.take().unwrap_or(start);
+                    self.skip =
+                        ((seek_to - start) * f64::from(self.rate)).round().max(0.0) as usize;
+                    self.next_start = Some(seek_to.max(start));
+                }
+                let layout = self.layout();
+                let resampler = self.resampler.as_mut().expect("set above");
+                // Room for the samples the rate change adds, and what the resampler holds back.
+                let room = (frame.samples() as u64 * u64::from(self.rate)
+                    / u64::from(frame.rate().max(1))) as usize
+                    + 256;
+                let mut out = ffmpeg::frame::Audio::new(target, room, layout);
+                resampler.run(frame, &mut out)?;
+                out
+            }
+            None => {
+                let layout = self.layout();
+                let Some(resampler) = self.resampler.as_mut() else {
+                    return Ok(None);
+                };
+                let mut out = ffmpeg::frame::Audio::new(target, 4096, layout);
+                resampler.flush(&mut out)?;
+                out
+            }
+        };
+        let count = out.samples();
+        let drop = self.skip.min(count);
+        self.skip -= drop;
+        let samples: Vec<f32> = if self.mono {
+            out.plane::<f32>(0)[drop..count]
+                .iter()
+                .flat_map(|&s| [s, s])
+                .collect()
+        } else {
+            out.plane::<(f32, f32)>(0)[drop..count]
+                .iter()
+                .flat_map(|&(l, r)| [l, r])
+                .collect()
+        };
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        let start = self.next_start.unwrap_or(0.0);
+        self.next_start = Some(start + (samples.len() / 2) as f64 / f64::from(self.rate));
+        Ok(Some(AudioBlock { start, samples }))
+    }
+
+    /// What the resampler puts out: mono for a mono source, otherwise stereo.
+    fn layout(&self) -> ffmpeg::ChannelLayout {
+        if self.mono {
+            ffmpeg::ChannelLayout::MONO
+        } else {
+            ffmpeg::ChannelLayout::STEREO
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_turns_counterclockwise() {
+        // 3x2:  a b c
+        //       d e f
+        let p = b"abcdef";
+        assert_eq!(rotate(p, 3, 2, 1, 90), (b"cfbead".to_vec(), 2, 3));
+        assert_eq!(rotate(p, 3, 2, 1, 180), (b"fedcba".to_vec(), 3, 2));
+        assert_eq!(rotate(p, 3, 2, 1, 270), (b"daebfc".to_vec(), 2, 3));
+        // Two bytes per element stay together.
+        assert_eq!(rotate(b"aAbB", 2, 1, 2, 90), (b"bBaA".to_vec(), 1, 2));
+    }
+}

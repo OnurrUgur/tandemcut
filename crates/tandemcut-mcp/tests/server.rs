@@ -185,6 +185,34 @@ async fn edits_are_logged_under_the_client_name_and_show_in_the_summary() {
     client.cancel().await.unwrap();
 }
 
+/// A hand edit of the file that no change has logged yet is named in the summary, as the CLI
+/// names it, and reading the summary logs nothing (#18).
+#[tokio::test]
+async fn the_summary_names_a_hand_edit_not_logged_yet() {
+    let scratch = Scratch::new("summary-hand-edit");
+    let client = connect(&scratch.0).await;
+    let rev = talk(&client).await;
+    let clean = text(&call(&client, "summary", json!({})).await);
+    assert!(!clean.contains("by hand"), "{clean}");
+
+    let path = scratch.path("film.tandem.json");
+    let file = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, file.replace("\"Main\"", "\"Talk\"")).unwrap();
+    let log = scratch.path("film.tandem.log.jsonl");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let summary = text(&call(&client, "summary", json!({})).await);
+    assert_eq!(
+        summary.lines().nth(1),
+        Some(
+            format!("Edited by hand since rev {rev}, not logged yet: the next change logs it.")
+                .as_str()
+        ),
+        "{summary}"
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), logged);
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_stale_edit_is_a_conflict_that_shows_the_other_change() {
     let scratch = Scratch::new("conflict");
@@ -499,6 +527,56 @@ async fn a_save_from_an_older_revision_that_clashes_tells_the_agent_to_ask_the_p
     );
     assert!(said.contains("next to the file as .film."), "{said}");
     assert!(!said.contains("<name>"), "{said}");
+}
+
+/// A stale save with no `.last` copy is a conflict that says how to get out, never a cancelled
+/// change (#66).
+#[tokio::test]
+async fn a_stale_save_without_a_last_copy_says_to_take_the_hand_edit_back() {
+    let scratch = Scratch::new("stale-no-last");
+    let client = connect(&scratch.0).await;
+    let rev = talk(&client).await;
+    let opened = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+    let renamed = ok(
+        &client,
+        "set_track",
+        json!({"id": "t_1", "name": "Talk", "base": rev}),
+    )
+    .await;
+    std::fs::remove_file(scratch.path(".film.tandem.last")).unwrap();
+
+    let mut save: Value = serde_json::from_str(&opened).unwrap();
+    save["settings"]["background"] = json!("#202020");
+    std::fs::write(
+        scratch.path("film.tandem.json"),
+        serde_json::to_string_pretty(&save).unwrap(),
+    )
+    .unwrap();
+    let out = call(
+        &client,
+        "add_marker",
+        json!({"marker": {"time": 1}, "base": renamed["rev"]}),
+    )
+    .await;
+    assert_eq!(data(&out)["error"]["code"], "CONFLICT", "{}", text(&out));
+    let said = text(&out);
+    assert!(
+        said.contains("No copy of the newest version exists"),
+        "{said}"
+    );
+    assert!(said.contains(&format!("revision {rev} again")), "{said}");
+
+    std::fs::write(scratch.path("film.tandem.json"), &opened).unwrap();
+    ok(
+        &client,
+        "add_marker",
+        json!({"marker": {"time": 1}, "base": renamed["rev"]}),
+    )
+    .await;
+    let now: Value =
+        serde_json::from_str(&std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(now["tracks"][0]["name"], json!("Talk"));
 }
 
 /// The changes an undo or a conflict lists, as (rev, author).

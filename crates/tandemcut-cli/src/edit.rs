@@ -241,15 +241,47 @@ pub enum SubsCmd {
         #[arg(long)]
         allow_empty: bool,
     },
-    /// Write a subtitle track's captions to a .srt file.
-    #[command(after_help = "Example:\n  tandemcut subs export talk.srt --track t_subs")]
+    /// Write a subtitle track's captions to a .srt file, or to a styled .ass file.
+    #[command(
+        after_help = "Examples:\n  tandemcut subs export talk.srt --track t_subs\n  tandemcut subs export talk.ass\n\nThe file's extension picks the format. A .ass file carries the track's style: font, size, colors, box, position and the highlighted word."
+    )]
     Export {
-        /// The .srt file to write.
+        /// The .srt or .ass file to write.
         file: PathBuf,
         /// The subtitle track. Default: the only one.
         #[arg(long)]
         track: Option<String>,
     },
+    /// Give a subtitle track the look of a preset. The track's font is kept.
+    #[command(
+        after_help = "Example:\n  tandemcut subs style --preset bold-highlight\n\nPresets:\n  clean           white with a thin outline\n  bold-highlight  large capitals, the spoken word in yellow\n  boxed           white on a dark box\n\nSizes follow the project's output height. set_track (through `tandemcut apply`) replaces the whole style, like every object field: to change one field, send the style with all its fields."
+    )]
+    Style {
+        /// The preset.
+        #[arg(long, value_enum)]
+        preset: CaptionPreset,
+        /// The subtitle track. Default: the only one.
+        #[arg(long)]
+        track: Option<String>,
+    },
+}
+
+/// Caption looks for `tandemcut subs style` (#31).
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CaptionPreset {
+    Clean,
+    BoldHighlight,
+    Boxed,
+}
+
+impl CaptionPreset {
+    fn name(self) -> &'static str {
+        match self {
+            CaptionPreset::Clean => "clean",
+            CaptionPreset::BoldHighlight => "bold-highlight",
+            CaptionPreset::Boxed => "boxed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -319,16 +351,18 @@ pub enum Edit {
     /// A JSON file of operations, or `-` for standard input.
     Apply(PathBuf),
     Settings(SettingsCmd),
+    /// Media files to add as assets, and as clips with `--to-track` (#9).
+    Add(crate::add::AddCmd),
 }
 
 /// Builds the human line from the IDs a change created.
 type Describe = Box<dyn Fn(&[String]) -> String>;
 
 /// Operations to apply and the line to print when they succeed.
-struct Plan {
-    ops: Vec<Op>,
+pub(crate) struct Plan {
+    pub(crate) ops: Vec<Op>,
     /// Builds the human line from the created IDs.
-    describe: Describe,
+    pub(crate) describe: Describe,
 }
 
 /// Runs an edit command and returns its exit code. Errors are printed here, as JSON with --json.
@@ -356,7 +390,13 @@ fn try_run(
     };
     let mut session = open_session(&path)?;
     let project = session.project().clone();
-    let plan = plan(edit, &project).map_err(Failure::input)?;
+    let plan = match edit {
+        Edit::Add(cmd) => {
+            let taken = session.taken_ids().map_err(Failure::apply)?;
+            crate::add::plan_add(cmd, &project, &path, &taken).map_err(Failure::input)?
+        }
+        edit => plan(edit, &project).map_err(Failure::input)?,
+    };
     let base = opts.base.unwrap_or(project.rev);
 
     if opts.dry_run {
@@ -418,9 +458,10 @@ pub(crate) fn open_session(path: &Path) -> Result<Session, Failure> {
         Session::open(path, actor().map_err(Failure::input)?).map_err(|e| match e {
             ApplyError::Conflict(conflict) if conflict.op == EXTERNAL_EDIT => Failure::StaleSave {
                 conflict,
-                last_file: tandemcut_core::log::last_path(path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned()),
+                last_file: Some(tandemcut_core::log::last_path(path))
+                    .filter(|last| last.is_file())
+                    .and_then(|last| last.file_name().map(|n| n.to_string_lossy().into_owned())),
+                last_missing: !tandemcut_core::log::last_path(path).is_file(),
             },
             e => Failure::apply(e),
         })?;
@@ -469,8 +510,12 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
             allow_empty,
         }) => plan_subs_import(&file, into, offset.unwrap_or(0.0), allow_empty, project)?,
         Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
+        Edit::Subs(SubsCmd::Style { preset, track }) => {
+            plan_subs_style(preset, track.as_deref(), project)?
+        }
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
+        Edit::Add(_) => unreachable!("planned with the session's taken IDs"),
     })
 }
 
@@ -989,12 +1034,66 @@ fn export_subs(
 ) -> Result<ExitCode> {
     let project = tandemcut_core::read_file(project_path)
         .with_context(|| format!("cannot read {}", project_path.display()))?;
+    let chosen = subtitle_track(&project, track)?;
+    let ass = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ass"));
+    let (contents, count) = if ass {
+        let font_name = |id: &str| {
+            // libass finds a font by its family name, which the project does not store; the
+            // file name is the usual stand-in (`Inter-Bold.ttf` → `Inter-Bold`).
+            project
+                .asset(id)
+                .and_then(|a| Path::new(&a.path).file_stem())
+                .map_or_else(|| id.to_owned(), |s| s.to_string_lossy().into_owned())
+        };
+        (
+            tandemcut_core::caption::to_ass(&project, chosen, &font_name),
+            chosen.captions().len(),
+        )
+    } else {
+        let cues: Vec<srt::Cue> = chosen
+            .captions()
+            .iter()
+            .map(|c| srt::Cue {
+                start: c.start,
+                end: c.end,
+                text: c.text.clone(),
+            })
+            .collect();
+        (srt::write(&cues), cues.len())
+    };
+    std::fs::write(file, contents).with_context(|| format!("cannot write {}", file.display()))?;
+    if json {
+        print_json(&json!({
+            "ok": true,
+            "path": file.display().to_string(),
+            "track": chosen.id,
+            "count": count,
+        }));
+    } else {
+        println!(
+            "Wrote {} subtitle{} from {} to {}.",
+            count,
+            if count == 1 { "" } else { "s" },
+            chosen.id,
+            file.display()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The subtitle track named by `--track`, or the only one.
+fn subtitle_track<'a>(
+    project: &'a Project,
+    track: Option<&str>,
+) -> Result<&'a tandemcut_core::Track> {
     let subtitle_tracks: Vec<&tandemcut_core::Track> = project
         .tracks
         .iter()
         .filter(|t| t.kind == TrackKind::Subtitle)
         .collect();
-    let chosen = match (track, subtitle_tracks.as_slice()) {
+    Ok(match (track, subtitle_tracks.as_slice()) {
         (Some(id), _) => subtitle_tracks
             .iter()
             .find(|t| t.id == id)
@@ -1010,39 +1109,30 @@ fn export_subs(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-    };
-    let cues: Vec<srt::Cue> = chosen
-        .captions()
-        .iter()
-        .map(|c| srt::Cue {
-            start: c.start,
-            end: c.end,
-            text: c.text.clone(),
-        })
-        .collect();
-    std::fs::write(file, srt::write(&cues))
-        .with_context(|| format!("cannot write {}", file.display()))?;
-    if json {
-        print_json(&json!({
-            "ok": true,
-            "path": file.display().to_string(),
-            "track": chosen.id,
-            "count": cues.len(),
-        }));
-    } else {
-        println!(
-            "Wrote {} subtitle{} from {} to {}.",
-            cues.len(),
-            if cues.len() == 1 { "" } else { "s" },
-            chosen.id,
-            file.display()
-        );
-    }
-    Ok(ExitCode::SUCCESS)
+    })
+}
+
+/// Sets a subtitle track's style to a preset, as one `set_track`.
+fn plan_subs_style(preset: CaptionPreset, track: Option<&str>, project: &Project) -> Result<Plan> {
+    let chosen = subtitle_track(project, track)?;
+    let font = chosen.style.as_ref().and_then(|s| s.font.clone());
+    let name = preset.name();
+    let style = tandemcut_core::caption::preset(name, &project.settings, font)
+        .expect("every CaptionPreset is a preset");
+    let id = chosen.id.clone();
+    let mut fields = Map::new();
+    fields.insert("style".into(), serde_json::to_value(style)?);
+    Ok(Plan {
+        ops: vec![Op::SetTrack(SetArgs {
+            id: id.clone(),
+            fields,
+        })],
+        describe: Box::new(move |_| format!("Styled track {id} with the {name} preset")),
+    })
 }
 
 /// The end of the last clip on a track, or 0 for an empty track.
-fn track_end(project: &Project, track: &str) -> Result<f64> {
+pub(crate) fn track_end(project: &Project, track: &str) -> Result<f64> {
     let t = project
         .tracks
         .iter()
@@ -1090,7 +1180,7 @@ fn summarize(fields: &Map<String, Value>) -> String {
         .join(", ")
 }
 
-fn time_arg(s: &str) -> Result<f64, String> {
+pub(crate) fn time_arg(s: &str) -> Result<f64, String> {
     parse_time(s).map_err(|e| e.to_string())
 }
 
@@ -1138,6 +1228,8 @@ pub(crate) enum Failure {
     StaleSave {
         conflict: tandemcut_core::Conflict,
         last_file: Option<String>,
+        /// No `.last` copy exists, so the newest state is only in the log (#66).
+        last_missing: bool,
     },
 }
 
@@ -1161,12 +1253,14 @@ impl Failure {
                 return Failure::StaleSave {
                     conflict: c,
                     last_file: None,
+                    last_missing: false,
                 }
                 .report(json);
             }
             Failure::StaleSave {
                 conflict: c,
                 last_file,
+                last_missing,
             } => {
                 // Saved at a revision whose state the log cannot rebuild: what the person
                 // changed is unknown, so nothing is merged.
@@ -1196,13 +1290,20 @@ impl Failure {
                 if c.theirs.len() > SHOWN {
                     lines.push(format!("  and {} more changes", c.theirs.len() - SHOWN));
                 }
-                let copy = match &last_file {
-                    Some(name) => format!("as {name}"),
-                    None => "in a hidden file ending in .last".to_owned(),
-                };
-                lines.push(format!(
-                    "Nothing was logged. Reload the file in your editor (the newest version is kept next to it {copy}) and make your edit again."
-                ));
+                lines.push(if last_missing {
+                    format!(
+                        "Nothing was logged. No copy of the newest version was found next to the file (its hidden .last file is missing), so the changes above are only in the log. Take your edit back in your editor and save, so the file is revision {} again: the next command then adds those changes to it. Then make your edit again.",
+                        shown(&c.mismatches[0].expected)
+                    )
+                } else {
+                    let copy = match &last_file {
+                        Some(name) => format!("as {name}"),
+                        None => "in a hidden file ending in .last".to_owned(),
+                    };
+                    format!(
+                        "Nothing was logged. Reload the file in your editor (the newest version is kept next to it {copy}) and make your edit again."
+                    )
+                });
                 (
                     EXIT_CONFLICT,
                     json!({

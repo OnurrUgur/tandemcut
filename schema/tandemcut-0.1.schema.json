@@ -168,6 +168,13 @@
             "null"
           ]
         },
+        "language": {
+          "description": "Subtitle tracks only: the language of the captions, a BCP 47 tag such as `tr` or `en-US`.\nCapital letters follow it: in Turkish and Azerbaijani `i` becomes `İ`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "style": {
           "description": "Subtitle tracks only: the style of every caption.",
           "anyOf": [
@@ -278,8 +285,57 @@
             "null"
           ],
           "format": "double"
+        },
+        "box": {
+          "description": "Subtitle tracks: a box behind each caption.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaptionBox"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uppercase": {
+          "description": "Subtitle tracks: show captions in capital letters. Default `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_chars": {
+          "description": "Subtitle tracks: break a caption into lines of at most this many characters, between\nwords. Default: one line per line of the caption's text.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         }
       },
+      "additionalProperties": true
+    },
+    "CaptionBox": {
+      "description": "A box behind each caption.",
+      "type": "object",
+      "properties": {
+        "color": {
+          "description": "`#RRGGBB` or `#RRGGBBAA`.",
+          "type": "string"
+        },
+        "padding": {
+          "description": "Space between the text and the edge of the box, in pixels at the project's output size.\nDefault 0.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "required": [
+        "color"
+      ],
       "additionalProperties": true
     },
     "Clip": {

@@ -1,0 +1,2 @@
+$.tracks[0].style: only subtitle tracks have a style; track t_main is a video track
+$.tracks[3].language: only subtitle tracks have a language; track t_music is an audio track

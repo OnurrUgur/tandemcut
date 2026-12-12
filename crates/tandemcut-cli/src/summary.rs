@@ -54,6 +54,8 @@ fn build(
         e => anyhow::anyhow!("{}", e.to_issue()),
     })?;
     let changes = history::read(&path).with_context(|| "cannot read the change log")?;
-    let s = summarize(&file, &changes);
+    let mut s = summarize(&file, &changes);
+    s.hand_edit = tandemcut_core::unlogged_edit(&path, &file)
+        .with_context(|| "cannot read the change log")?;
     Ok((path, s))
 }

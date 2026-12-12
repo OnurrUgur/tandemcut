@@ -186,6 +186,14 @@ impl Session {
         &self.id
     }
 
+    /// Every ID the project uses or the log shows was ever used. IDs are never reused, so a
+    /// caller that picks its own IDs (`tandemcut add` names assets after their files) avoids all
+    /// of these.
+    pub fn taken_ids(&self) -> Result<HashSet<String>, ApplyError> {
+        let history = log::read(&log::log_path(&self.path))?;
+        Ok(used_ids(&self.project, &history))
+    }
+
     /// Reads the project from disk again.
     pub fn reload(&mut self) -> Result<&Project, ApplyError> {
         let _lock = self.lock()?;
@@ -511,9 +519,27 @@ impl Session {
             return Ok(project);
         }
 
-        // The JSON was edited by hand after the crash: the logged change was made against a file
-        // that no longer exists. Cancel it; the caller then logs the hand edit. Never re-apply
-        // over it.
+        // Edited by hand and older than the log, with no copy of the last written state. A crash
+        // before the file was written, then a hand edit, looks the same as an editor buffer
+        // opened before the logged changes and saved after them; cancelling them would silently
+        // undo finished work (#66). Nothing is written until the person sorts it out.
+        if !head_matches(&project) && read_file(&log::last_path(&self.path)).is_err() {
+            return Err(ApplyError::Conflict(Conflict {
+                op_index: 0,
+                op: EXTERNAL_EDIT.to_owned(),
+                mismatches: vec![Mismatch {
+                    path: "rev".to_owned(),
+                    expected: json!(project.rev),
+                    found: json!(last),
+                }],
+                external_edit: false,
+                theirs: pending.into_iter().cloned().collect(),
+            }));
+        }
+
+        // The JSON was edited by hand after the crash (the copy of the last written state is the
+        // file's own revision): the logged change was made against a file that no longer exists.
+        // Cancel it; the caller then logs the hand edit. Never re-apply over it.
         if !head_matches(&project) {
             let aborted = self.record(
                 last + 1,
@@ -945,6 +971,43 @@ fn merge_stale_edit(
     })?;
     merged.head = current.head.clone();
     Ok(merged)
+}
+
+/// An edit of the file made outside TandemCut that is not in the log yet (#18).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HandEdit {
+    /// The revision the file says it was edited from.
+    pub since: u64,
+    /// The first problem the edit leaves that the logged state did not have. While there is one,
+    /// every change is refused until the file is fixed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Whether `project`, read from `path`, holds a hand edit the next change will log (or refuse),
+/// without logging or writing anything. A file TandemCut has never written (no log and no copy
+/// of the last written state) has none: it is the person's own starting point.
+pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<HandEdit>> {
+    let last = read_file(&log::last_path(path)).ok();
+    // Only formatting or `rev` changed: the next change logs nothing either.
+    if head_matches(project)
+        || last
+            .as_ref()
+            .is_some_and(|last| content(last) == content(project))
+    {
+        return Ok(None);
+    }
+    if last.is_none() && log::read(&log::log_path(path))?.is_empty() {
+        return Ok(None);
+    }
+    let issues = match &last {
+        Some(last) => new_issues(last, project),
+        None => validate(project),
+    };
+    Ok(Some(HandEdit {
+        since: project.rev,
+        problem: issues.first().map(ToString::to_string),
+    }))
 }
 
 /// Problems in `next` that `before` did not have. Old problems do not block edits.

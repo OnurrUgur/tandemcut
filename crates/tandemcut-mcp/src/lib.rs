@@ -355,7 +355,8 @@ impl State {
         if self.session.is_none() {
             let path = self.path()?;
             let actor = self.actor.clone().unwrap_or_else(|| client_actor(client));
-            let session = Session::open(&path, actor).map_err(|e| apply_failure(e, None))?;
+            let session =
+                Session::open(&path, actor).map_err(|e| apply_failure(e, Some((&path, false))))?;
             self.path = Some(path);
             self.session = Some(session);
         }
@@ -529,11 +530,17 @@ impl State {
 
     fn summary(&mut self, client: Option<&str>) -> Outcome {
         let session = self.session(client)?;
-        session.reload().map_err(|e| apply_failure(e, None))?;
         let path = session.path().to_owned();
+        session
+            .reload()
+            .map_err(|e| apply_failure(e, Some((&path, false))))?;
         let changes = history::read(&path)
             .map_err(|e| Failure::new("ERROR", format!("cannot read the change log: {e}")))?;
-        let summary = summarize(session.project(), &changes);
+        let mut summary = summarize(session.project(), &changes);
+        // Reloading logs nothing, so the project is still the file as it is on disk; a hand edit
+        // in it is named the way the CLI names it (#18).
+        summary.hand_edit = tandemcut_core::unlogged_edit(&path, session.project())
+            .map_err(|e| Failure::new("ERROR", format!("cannot read the change log: {e}")))?;
         let text = tandemcut_core::summary::text(&file_name(&path), &summary, "get_project");
         let rev = session.project().rev;
         self.seen_rev = Some(rev);
@@ -543,7 +550,10 @@ impl State {
     fn get_project(&mut self, args: &Args, client: Option<&str>) -> Outcome {
         let id = args.string("id")?;
         let session = self.session(client)?;
-        let project = session.reload().map_err(|e| apply_failure(e, None))?;
+        let path = session.path().to_owned();
+        let project = session
+            .reload()
+            .map_err(|e| apply_failure(e, Some((&path, false))))?;
         let rev = project.rev;
         let text = match &id {
             None => tandemcut_core::to_canonical_string(project),
@@ -1008,7 +1018,18 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     for ch in &theirs {
         lines.push(format!("  changed by {}", change_line(ch)));
     }
-    lines.push(if stale_save {
+    let last_missing = log.is_some_and(|(path, _)| !tandemcut_core::log::last_path(path).is_file());
+    lines.push(if stale_save && last_missing {
+        format!(
+            "Nothing was changed. No copy of the newest version exists next to the file, so the \
+             changes above are only in the log. Tell the person to take their hand edit back and \
+             save, so the file is revision {} again; the next call then adds those changes to it. \
+             Then they make their edit again.",
+            c.mismatches
+                .first()
+                .map_or_else(|| "?".to_owned(), |m| shown(&m.expected))
+        )
+    } else if stale_save {
         let copy = log
             .and_then(|(path, _)| {
                 tandemcut_core::log::last_path(path)

@@ -397,8 +397,10 @@ fn ops() -> Vec<Tool> {
         ),
         tool(
             "set_track",
-            "Rename, mute or lock a track; null removes a field. A locked track refuses every \
-             other change. Example: {\"id\": \"t_music\", \"muted\": true}",
+            "Rename, mute or lock a track, or set a subtitle track's language and style; null \
+             removes a field. A field is replaced whole: to change one style field, send the \
+             whole style. A locked track refuses every other change. Example: {\"id\": \
+             \"t_music\", \"muted\": true}",
             Schema::new()
                 .id("track")
                 .fields::<Track>(TRACK_FIELDS)

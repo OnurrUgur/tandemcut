@@ -1272,3 +1272,42 @@ fn a_crash_while_logging_a_hand_edit_logs_it_once() {
     assert_eq!(ops, ["external_edit"]);
     assert_eq!(read_file(&path).unwrap().rev, 1);
 }
+
+/// #66: without `.last`, a stale buffer saved over a finished change must not make recovery
+/// cancel that change. It is a conflict; taking the hand edit back lets recovery add the change.
+#[test]
+fn a_stale_save_without_a_last_copy_never_cancels_the_logged_change() {
+    let dir = Scratch::new("stale-no-last");
+    let path = dir.example();
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
+            )],
+            0,
+        )
+        .unwrap();
+    std::fs::remove_file(log::last_path(&path)).unwrap();
+    let saved = buffer.replace("\"#000000\"", "\"#112233\"");
+    std::fs::write(&path, &saved).unwrap();
+
+    let Err(ApplyError::Conflict(conflict)) = Session::open(&path, Actor::Cli) else {
+        panic!("expected a conflict");
+    };
+    assert_eq!(conflict.op, log::EXTERNAL_EDIT);
+    assert_eq!(conflict.mismatches[0].path, "rev");
+    assert_eq!(conflict.mismatches[0].expected, json!(0));
+    assert_eq!(conflict.mismatches[0].found, json!(1));
+    assert_eq!(conflict.theirs.len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    assert_eq!(records(&path).len(), 1, "nothing is logged or cancelled");
+
+    // The person takes the hand edit back: the file is revision 0 again, and the change returns.
+    std::fs::write(&path, &buffer).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().rev, 1);
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    assert_eq!(records(&path).len(), 1);
+}

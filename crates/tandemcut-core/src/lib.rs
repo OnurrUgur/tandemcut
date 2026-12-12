@@ -3,6 +3,7 @@
 //! produce the same kind of file. See docs/project-format.md and decisions D7 and D8.
 
 pub mod canonical;
+pub mod caption;
 pub mod history;
 pub mod load;
 pub mod log;
@@ -20,7 +21,7 @@ pub use load::{LoadError, find_project, parse, read_file, write_file, write_new_
 pub use log::{Actor, Record};
 pub use model::*;
 pub use ops::{Op, OpError};
-pub use session::{Applied, ApplyError, Conflict, Mismatch, Session};
+pub use session::{Applied, ApplyError, Conflict, HandEdit, Mismatch, Session, unlogged_edit};
 pub use validate::{Issue, validate};
 
 /// The JSON Schema of the project format, generated from the types in [`model`].

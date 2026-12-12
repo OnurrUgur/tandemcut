@@ -45,16 +45,19 @@ mkdir -p "$WORK/src"
 tar -xJf "$TARBALL" -C "$WORK/src" --strip-components 1
 cd "$WORK/src"
 
-# Only what TandemCut reads and writes. Media files: mov/mp4, matroska/webm, mp3, wav, aac, flac,
-# ogg, png and jpeg in; mp4/mov and png out. H.264 and HEVC are encoded with VideoToolbox.
+# Only what TandemCut reads and writes. Media files: mov/mp4, matroska/webm, mp3, wav, aiff, caf,
+# aac, flac, ogg, and png, jpeg, bmp, webp, tiff and gif pictures in; mp4/mov and png out. H.264 and
+# HEVC are encoded with VideoToolbox. The pictures must match IMAGE_CODECS in
+# crates/tandemcut-media/src/probe.rs; a test there checks it.
 PROTOCOLS="file pipe"
-DEMUXERS="mov matroska mp3 wav aac flac ogg image2 image_png_pipe image_jpeg_pipe"
+DEMUXERS="mov matroska mp3 wav aiff caf aac flac ogg gif image2 image_png_pipe image_jpeg_pipe
+    image_bmp_pipe image_webp_pipe image_tiff_pipe image_gif_pipe"
 MUXERS="mp4 mov wav image2"
-DECODERS="h264 hevc prores vp9 png mjpeg aac mp3 mp3float flac vorbis opus
-    pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_f32le pcm_f32be"
+DECODERS="h264 hevc prores vp9 png mjpeg bmp webp tiff gif aac alac mp3 mp3float flac vorbis opus
+    pcm_s16le pcm_s16be pcm_s24le pcm_s24be pcm_s32le pcm_s32be pcm_f32le pcm_f32be"
 HWACCELS="h264_videotoolbox hevc_videotoolbox prores_videotoolbox vp9_videotoolbox"
 ENCODERS="h264_videotoolbox hevc_videotoolbox aac aac_at png"
-PARSERS="h264 hevc vp9 aac mpegaudio flac vorbis opus png mjpeg"
+PARSERS="h264 hevc vp9 aac mpegaudio flac vorbis opus png mjpeg bmp webp gif"
 BSFS="h264_mp4toannexb hevc_mp4toannexb aac_adtstoasc"
 FILTERS="format aformat scale aresample null anull"
 

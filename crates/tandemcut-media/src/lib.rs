@@ -3,13 +3,20 @@
 //!
 //! Call [`init`] once before anything else. Calling it again is cheap.
 
+mod decode;
 mod log;
+mod probe;
 
 use std::sync::OnceLock;
 
+pub use decode::{
+    AudioBlock, AudioDecoder, Frames, PixelFormat, Plane, VideoDecoder, VideoFrame, VideoOptions,
+    default_threads,
+};
 /// The FFmpeg bindings, for the rest of this crate and for spikes. Other crates use this
 /// crate's own API, not FFmpeg directly.
 pub use ffmpeg_next as ffmpeg;
+pub use probe::{Kind, MediaInfo, Probed, cache_dir, probe, probe_cached, probe_cached_in};
 
 /// Everything that can go wrong in this crate.
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +28,12 @@ pub enum Error {
     /// Reading or writing a file failed outside FFmpeg.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// FFmpeg read the file, but it is not media TandemCut can use.
+    #[error("{0}")]
+    Media(String),
+    /// The file has no audio stream. Not a failure for a mixer: a silent video adds nothing.
+    #[error("{0} has no audio")]
+    NoAudio(String),
 }
 
 /// Sets FFmpeg up and sends its log lines to `tracing` (target `ffmpeg`) instead of stderr.
