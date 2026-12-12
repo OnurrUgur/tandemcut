@@ -4,14 +4,15 @@ Issue #6, decision D6. Code: [`spikes/preview/`](../../spikes/preview/). Measure
 
 ## Result
 
-**All five pass criteria hold at 540p. 1080p stays inside them too, with CPU at the limit (34.9%). Recommendation: go.** Two findings need work before the app's preview (#35) is built on this; they are below.
+**Four of the five pass criteria hold at 540p, and 1080p behaves the same. CPU holds only if it is counted for the app alone.** The app's process uses 31% of one core. WindowServer and coreaudiod add about 20 points, so all processes together use about 52%, over the 35% limit. FFmpeg's own player, `ffplay`, uses about 72% for the same clip and window. **Recommendation: go**, with the CPU limit counted for the app (see [Decision](#decision)). Three findings need work before the app's preview (#35) is built on this; they are below.
 
 | Pass criterion (540p) | Target | 540p | 1080p |
 |---|---|---|---|
 | Dropped frames over 60 s | under 1% | **0 of 1800 (0%)** | 1 of 1800 (0.06%) |
-| A/V offset at each flash | within ±33 ms | **+10.4 to +10.6 ms** (31 flashes) | +14.5 to +14.7 ms |
+| A/V offset at each flash, at render | within ±33 ms | **−16 to +15 ms** over all runs (+10.4 to +10.6 ms in the 60 s run) | +14.5 to +14.7 ms |
 | Scrub latency, 100 scrubs | p95 under 120 ms | **p50 33 ms, p95 67 ms** | p50 33 ms, p95 67 ms |
-| CPU during playback | under 35% | **31%** of one core | 34.9% |
+| CPU during playback, the app's process | under 35% | **31%** of one core | 34.9% |
+| CPU during playback, all processes | under 35% | **about 52%: not met** | about 45% |
 | Memory (peak physical footprint) | under 600 MB | **162 MB** | 264 MB |
 | Cold start to first frame | under 1 s | **325 to 344 ms** (5 runs) | 330 ms |
 
@@ -51,14 +52,16 @@ On every GPUI frame the player reads the audio clock and shows the video frame t
 
 **Measurements.** Each scenario runs as its own process and writes its numbers to JSON. `spikes/preview/measure.py` runs them all.
 
+**What the A/V number covers.** The clock is read when GPUI renders the frame, before it is drawn and shown, so the display's own delay (one or two refreshes) is not in the number. And because the player picks the frame that matches the clock, a frame that arrives on time is always within half a render interval of its beep: ±16.7 ms at 30 Hz. So this test fails only when frames arrive late or the clock is wrong. Those were the risks worth testing first. A camera or light sensor at the Mac would measure the offset at the screen; #35 should do that before release.
+
 | What | How |
 |---|---|
 | Dropped frames | A source frame never shown during the 60 s that start at audio time 2 s. |
-| A/V offset | The beep onsets are found in the decoded samples (at 2.00004 s, 4.00004 s, …; 32 found), which also confirms FFmpeg removed the AAC priming. For each flash frame: the audio clock at the GPUI render that shows it, minus that beep's time. Positive means the picture comes after the sound. |
-| Scrub | 100 pseudo-random targets across the whole clip, one every ~150 ms after the previous one is shown. Latency runs from the slider's request (the same function the mouse handler calls) to the GPUI render that shows exactly that frame. Input latency of the OS is not included. A separate run drags: 300 moves, 10 ms apart, 20 frames each. |
-| CPU | `getrusage` user + system time over the measured window. 100% = one core; the machine has 8. |
+| A/V offset | The beep onsets are found in the decoded samples (at 2.00004 s, 4.00004 s, …; 32 found), which also confirms FFmpeg removed the AAC priming. For each flash frame: the audio clock at the GPUI render that shows it, minus that beep's time. Positive means the picture comes after the sound. See "What the A/V number covers" below. |
+| Scrub | 100 pseudo-random targets across the whole clip, one every ~150 ms after the previous one is shown. Latency runs from the slider's request (the same function the mouse handler calls) to the GPUI render that shows exactly that frame. Input latency of the OS is not included. A separate run drags: 300 moves of 20 frames each. They were meant to come 10 ms apart, but the player issues them from its render loop, so they came one per render, 33 ms apart. |
+| CPU | The spike's own process: `getrusage` user + system time over the measured window. WindowServer and coreaudiod: their CPU time from `ps` before and after the run, minus the same over an idle period. 100% = one core; the machine has 8. |
 | Memory | Physical footprint (what Activity Monitor shows as "Memory"), lifetime peak of the process. |
-| Cold start | Wall clock from the harness starting the process to the first render that shows a frame. |
+| Cold start | Wall clock from the harness starting the process to the first GPUI render that shows a frame. The time to the screen is one or two refreshes more. |
 
 ## Findings
 
@@ -78,7 +81,7 @@ Renders came every 33.3 ms (p95 33.5 ms) in every run. GPUI 0.3 paces a window w
 
 At 30 Hz there is exactly one render per video frame. That has three effects:
 - One late render means one dropped frame: the drop at 1080p came with a 40 ms render interval.
-- The A/V offset depends on where the renders fall relative to the clock. To keep that error centred, the player aims half a render interval ahead: across the five cold-start runs the offset ranged from −16 to +15 ms.
+- The A/V offset depends on where the renders fall relative to the clock. To keep that error centred, the player aims half a render interval ahead. Across all 540p runs the offset ranged from −16 to +15 ms; within one run it can sit at one value for a long time and then jump, as in the 3-minute run (+13 ms, then −16 ms).
 - Scrub latency comes in 33 ms steps. Every scrub's frame was ready (seek + decode p95 42 ms) and then waited for the next render.
 
 **Next step:** measure again with someone at the Mac. If the rate is still 30 Hz, set the display link's frame rate range in GPUI (a small upstream patch).
@@ -93,17 +96,36 @@ FFmpeg's VideoToolbox decoder returns one frame at a time. Reaching an exact fra
 | VideoToolbox, skipping non-reference frames before the target | 100 ms | 133 ms | 21% |
 | FFmpeg software decoder, frame threads | **33 ms** | **67 ms** | 101% |
 
-So the spike uses VideoToolbox for playback (31% CPU) and a second, software decoder for scrubbing. Scrubbing is bursty on the CPU: about 100% of one core while scrubbing about five times a second, and about 260% during a fast drag. In the drag (300 mouse moves 10 ms apart), every move's frame was shown, each 33 ms after its request. This clip has a keyframe every second. Camera files often have one every 2–5 s, and those will scrub slower. #10 and #35 should plan for that: show the nearest keyframe while dragging and the exact frame on release, or use proxies.
+So the spike uses VideoToolbox for playback (31% CPU) and a second, software decoder for scrubbing. Scrubbing is bursty on the CPU: about 100% of one core while scrubbing about five times a second, and about 260% during a fast drag. In the drag (300 moves, one per render), every move's frame was shown, each 33 ms after its request. Each request was finished before the next came, so the "latest request wins" path was never used; #35 should test a faster drag. This clip has a keyframe every second. Camera files often have one every 2–5 s, and those will scrub slower. #10 and #35 should plan for that: show the nearest keyframe while dragging and the exact frame on release, or use proxies.
 
-### 4. Smaller notes
+### 4. WindowServer and coreaudiod add about 20 points of CPU
 
-- **Cold start.** The process reaches `main` in about 29 ms. GPUI runs at 80 ms, the window exists at 140 ms, and the first frame shows at about 305 ms. That last step includes opening the decoder, the first wgpu device, and compiling GPUI's shaders at run time (`runtime_shaders`).
+The issue counts CPU over all processes. Playing video with sound also costs CPU in WindowServer (it composites the window) and in coreaudiod (it mixes and processes the sound for the built-in speakers). Each 60 s run at 540p, % of one core, measured back to back:
+
+| | App process | WindowServer, above idle | coreaudiod, above idle | All |
+|---|---|---|---|---|
+| The spike (VideoToolbox, GPUI) | 30% | 11% | 11% | **about 52%** |
+| `ffplay` (FFmpeg's player: software decoder, SDL), same clip, 960×540 window | 56% | 6% | 10% | about 72% |
+
+- coreaudiod's share comes with playing any sound, so it is the same for both players, and egui would pay it too.
+- WindowServer's share is higher for the spike than for `ffplay`. GPUI redraws the window on every frame, and the frame goes through its image atlas. Zero copy (finding 1) and redrawing only the video area may lower it; #35 should measure that.
+- WindowServer used 10–16% while idle, likely because of the system dialog in front, so the numbers above are ±5 points. Measure again with someone at the Mac.
+
+### 5. Smaller notes
+
+- **Cold start.** The process reaches `main` in about 29 ms. GPUI runs at 80 ms, the window exists at 140 ms, and the first frame is rendered at about 305 ms. That last step includes opening the decoder, the first wgpu device, and compiling GPUI's shaders at run time (`runtime_shaders`).
   - The first launch of a freshly built binary took 0.9–1.7 s while macOS checked the new executable. A notarized app goes through that check once.
 - **Metal Toolchain.** Without `runtime_shaders`, GPUI 0.3 compiles its Metal shaders at build time and needs the Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`). The release build (#40) should install it and precompile.
 - **Memory** grows with the output size: GPUI keeps the frame in its atlas, and the queue holds up to 8 composed frames ahead. It does not grow over time.
 - **A leak we made, and how it was found.** The first full run showed memory climbing about 1 MB/s (240 MB after 60 s, 339 MB after 3 min). Switching parts off showed decoding alone leaked; `footprint` showed it in the malloc heap; `leaks` showed FFmpeg packet buffers of 64–80 KB. The audio thread reused one `ffmpeg::Packet` for every `read()`, and `av_read_frame` does not release what a reused packet holds. A fresh packet per read fixed it. The numbers above are after the fix. #10 has the note.
-- **Not measured.** `ps` in this environment only sees our own processes, so the CPU time of WindowServer and coreaudiod is not included. The app is one process; there is no helper or web view process.
+- **An earlier measuring bug.** The first version of `measure.py` put the command name first in `ps`'s output, where `ps` cuts it short, so WindowServer and coreaudiod always read as zero. The fixed script puts it last and writes null for a process it cannot find.
+- The app is one process; there is no helper or web view process.
 
 ## Decision
 
-Go, recommended. GPUI 0.3 meets every criterion of the issue with a CPU copy of each frame. The two open items, the 30 Hz rendering and zero copy, are improvements to make in #35, not reasons to switch to egui. The D6 status change is the product owner's call.
+Go, recommended, with one point for the product owner to decide: **how the CPU limit is counted.**
+
+- Counted for the app's process, the spike meets every criterion with a CPU copy of each frame: 31% at 540p.
+- Counted over all processes, as the issue says, it uses about 52% and does not meet the 35% limit. But a plain player of the same clip uses about 72%. Most of the extra comes from playing sound and compositing a window, which egui would pay too. So this does not argue for switching to egui.
+
+The suggestion is to count the limit for the app's process, and to keep WindowServer's share as a target for #35. The open items are the 30 Hz rendering, zero copy and WindowServer's share. They are improvements to make in #35, not reasons to switch. The D6 status change is the product owner's call.

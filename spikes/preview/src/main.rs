@@ -424,7 +424,7 @@ impl Player {
             "footprint_mb_peak_sampled": self.peak_footprint as f64 / 1048576.0,
             "footprint_mb_peak_lifetime": life_peak as f64 / 1048576.0,
             "cold_start_ms": cold_ms,
-            "first_frame_after_main_ms": first_in_process_ms,
+            "first_frame_after_player_created_ms": first_in_process_ms,
             "startup_ms": MILESTONES.lock().unwrap().iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
             "spawn_to_main_ms": self.spawned_ns.map(|s| (wall_ns() - s) as f64 / 1e6 - MAIN.get().unwrap().elapsed().as_secs_f64() * 1000.0),
             "footprint_mb_every_5s": self.footprint_series.iter().map(|(t, m)| json!([t.round(), (m * 10.0).round() / 10.0])).collect::<Vec<_>>(),
