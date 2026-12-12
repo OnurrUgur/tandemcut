@@ -30,6 +30,9 @@ pub struct Applied {
     pub rev: u64,
     /// IDs of everything the operations created, in order, including IDs filled in for the caller.
     pub created_ids: Vec<String>,
+    /// How many operations changed something. An edit that sets what is already there is not
+    /// logged (#59); when none changed anything, nothing is written and `rev` stays.
+    pub changed: usize,
 }
 
 /// An operation found the file changed under it: something it depends on is not what it was at
@@ -387,8 +390,14 @@ impl Session {
                     theirs,
                 }));
             }
+            // An edit that sets what is already there changes nothing: it gets no record, so it
+            // is no undo step of its own (#59). Undo and redo always log what they took back.
+            let before = undoes.is_none().then(|| state.clone());
             let inverse = ops::apply(&mut state, op, Checks::default())
                 .map_err(|e| rejected(i, &op.name(), e))?;
+            if before.is_some_and(|b| ops::same_value(&b, &state)) {
+                continue;
+            }
             rev += 1;
             let mut record = self.record(rev, base, &at, &batch, &op.name(), op.args());
             record.pre = pre;
@@ -409,7 +418,14 @@ impl Session {
         }
 
         next.rev = rev;
-        let applied = Applied { rev, created_ids };
+        let applied = Applied {
+            rev,
+            created_ids,
+            changed: records.len(),
+        };
+        if records.is_empty() && !mode.dry {
+            return Ok((applied, current));
+        }
         if mode.dry {
             next.head = Some(content_hash(&next));
             return Ok((applied, next));

@@ -222,7 +222,7 @@ fn every_command_prints_json_with_json() {
         assert!(out.status.success(), "{args:?}: {}", stdout(&out));
         assert_eq!(
             json_out(&out),
-            json!({"ok": true, "rev": rev, "created_ids": ids, "warnings": []}),
+            json!({"ok": true, "rev": rev, "changed": true, "created_ids": ids, "warnings": []}),
             "{args:?}"
         );
     }
@@ -436,7 +436,7 @@ fn apply_takes_a_list_one_op_or_stdin_as_one_batch() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(
         json_out(&out),
-        json!({"ok": true, "rev": 6, "created_ids": ["c_1", "m_2"], "warnings": []})
+        json!({"ok": true, "rev": 6, "changed": true, "created_ids": ["c_1", "m_2"], "warnings": []})
     );
     let log = log_lines(&dir.0);
     let last_two = &log[log.len() - 2..];
@@ -519,6 +519,25 @@ fn every_help_shows_an_example() {
             help.contains("\n  tandemcut "),
             "{cmd:?} has no example:\n{help}"
         );
+        // Every option says what it does, on its line or the next (#59).
+        let mut short = cmd.to_vec();
+        short.push("-h");
+        let help = ok(&dir.0, &short);
+        let lines: Vec<&str> = help.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let flag = line.trim_start();
+            if !flag.starts_with('-') || line.len() == flag.len() {
+                continue;
+            }
+            let explained = flag.contains("  ")
+                || lines.get(i + 1).is_some_and(|next| {
+                    let text = next.trim_start();
+                    !text.is_empty()
+                        && !text.starts_with('-')
+                        && next.len() - text.len() > line.len() - flag.len()
+                });
+            assert!(explained, "{cmd:?}: {flag} has no help text:\n{help}");
+        }
     }
 }
 
@@ -582,7 +601,7 @@ fn srt_import_then_export_gives_the_same_file() {
     );
     assert_eq!(
         json_out(&out),
-        json!({"ok": true, "rev": 6, "created_ids": ["s_3", "s_4"], "warnings": []})
+        json!({"ok": true, "rev": 6, "changed": true, "created_ids": ["s_3", "s_4"], "warnings": []})
     );
     let project: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
@@ -755,4 +774,108 @@ fn a_save_from_an_older_revision_keeps_later_changes_or_says_what_clashed() {
     );
     assert!(err.contains("Reload the file in your editor"), "{err}");
     assert_eq!(log_lines(&dir.0).len(), before);
+}
+
+#[test]
+fn setting_what_is_already_there_logs_nothing() {
+    let dir = Scratch::project("noop");
+    assert_eq!(
+        ok(&dir.0, &["settings", "--fps", "25"]),
+        "Updated settings: 25 fps (rev 4).\n"
+    );
+    let logged = log_lines(&dir.0).len();
+    assert_eq!(
+        ok(&dir.0, &["settings", "--fps", "25"]),
+        "Nothing changed: it is already that way. Nothing was logged (rev 4).\n"
+    );
+    ok(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--out", "5",
+        ],
+    );
+    ok(&dir.0, &["clip", "set", "c_1", "--volume", "0.3"]);
+    let again = json_out(&tandemcut(
+        &dir.0,
+        &["clip", "set", "c_1", "--volume", "0.3", "--json"],
+    ));
+    assert_eq!(
+        again,
+        json!({"ok": true, "rev": 6, "changed": false, "created_ids": [], "warnings": []})
+    );
+    assert_eq!(log_lines(&dir.0).len(), logged + 2);
+    // So undo takes back the real change, not an empty step.
+    assert_eq!(
+        ok(&dir.0, &["undo"]),
+        "Undid #6: changed c_1 (volume 0.3 → none). Now at rev 7.\n"
+    );
+}
+
+#[test]
+fn subtitles_can_be_shifted_earlier() {
+    let dir = Scratch::project("subs-offset");
+    std::fs::write(
+        dir.0.join("talk.srt"),
+        "1\n00:00:02,000 --> 00:00:03,500\nHello\n\n2\n00:00:05,000 --> 00:00:06,000\nAgain\n",
+    )
+    .unwrap();
+    ok(&dir.0, &["subs", "import", "talk.srt", "--offset", "-1.5"]);
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    let starts: Vec<f64> = file["tracks"][1]["captions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["start"].as_f64().unwrap())
+        .collect();
+    assert_eq!(starts, [0.5, 3.5]);
+
+    let out = tandemcut(&dir.0, &["subs", "import", "talk.srt", "--offset", "-2.5"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: --offset -0:02.500 would move cue 1 (at 0:02.000) before the start of the timeline\n"
+    );
+}
+
+#[test]
+fn image_and_text_clips_are_trimmed_with_duration() {
+    let dir = Scratch::project("trim-image");
+    std::fs::write(
+        dir.0.join("logo.json"),
+        r#"[{"op": "add_asset", "args": {"asset": {"id": "a_logo", "kind": "image", "path": "media/logo.png"}}}]"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "logo.json"]);
+    ok(
+        &dir.0,
+        &[
+            "clip",
+            "add",
+            "--track",
+            "t_1",
+            "--asset",
+            "a_logo",
+            "--duration",
+            "3",
+        ],
+    );
+    let out = tandemcut(&dir.0, &["clip", "trim", "c_1", "--out", "2"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: c_1 is an image clip: it has no --in or --out; give --duration\n"
+    );
+    ok(&dir.0, &["clip", "trim", "c_1", "--duration", "2"]);
+}
+
+#[test]
+fn the_schema_lists_the_framings() {
+    let schema: Value = serde_json::from_str(&ok(Path::new("."), &["schema"])).unwrap();
+    let text = schema.to_string();
+    assert!(
+        text.contains(r#""enum":["fill","fit",null]"#),
+        "framing is not an enum"
+    );
 }

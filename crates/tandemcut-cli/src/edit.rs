@@ -36,7 +36,7 @@ pub struct EditOpts {
     /// exits with 3 and shows the other change. Default: the file's current revision.
     #[arg(long, global = true, value_name = "REV")]
     pub base: Option<u64>,
-    /// Print the result as JSON: {"ok", "rev", "created_ids", "warnings"} or {"ok": false, "error"}.
+    /// Print the result as JSON: {"ok", "rev", "changed", "created_ids", "warnings"} or {"ok": false, "error"}. `changed` is false when the edit set what was already there: nothing was logged.
     #[arg(long, global = true)]
     pub json: bool,
     /// Print the change as a JSON Patch (RFC 6902) and write nothing.
@@ -82,10 +82,13 @@ pub enum ClipCmd {
     Trim {
         /// The clip ID.
         id: String,
+        /// Where the clip begins on the timeline.
         #[arg(long, value_parser = time_arg)]
         start: Option<f64>,
+        /// Video and audio clips: start of the used part of the source.
         #[arg(long = "in", value_parser = time_arg)]
         source_in: Option<f64>,
+        /// Video and audio clips: end of the used part of the source.
         #[arg(long = "out", value_parser = time_arg)]
         source_out: Option<f64>,
         /// Text and image clips: length on the timeline.
@@ -109,6 +112,7 @@ pub enum ClipCmd {
     Move {
         /// The clip ID.
         id: String,
+        /// The new start on the timeline.
         #[arg(long, value_parser = time_arg)]
         start: Option<f64>,
         /// The track to move to (same kind as the clip's track).
@@ -134,8 +138,10 @@ pub enum ClipCmd {
         /// 0 to 1.
         #[arg(long)]
         opacity: Option<f64>,
+        /// How long the clip takes to fade in from its start; 0 for none.
         #[arg(long, value_parser = time_arg)]
         fade_in: Option<f64>,
+        /// How long the clip takes to fade out before its end; 0 for none.
         #[arg(long, value_parser = time_arg)]
         fade_out: Option<f64>,
         /// Text clips: the text shown.
@@ -155,8 +161,10 @@ pub enum TrackCmd {
     /// Add an empty track.
     #[command(after_help = "Example:\n  tandemcut track add --kind video --name \"B-roll\"")]
     Add {
+        /// What the track holds; clips on it must be of this kind.
         #[arg(long, value_enum)]
         kind: KindArg,
+        /// A name to show in the app. Default: none.
         #[arg(long)]
         name: Option<String>,
         /// The new track's ID. Default: the next free t_<n>.
@@ -179,10 +187,13 @@ pub enum TrackCmd {
     Set {
         /// The track ID.
         id: String,
+        /// The new name.
         #[arg(long)]
         name: Option<String>,
+        /// Silence the track (--muted, or --muted false to hear it again).
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         muted: Option<bool>,
+        /// Refuse every other change to the track (--locked, or --locked false to allow them).
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         locked: Option<bool>,
     },
@@ -193,8 +204,10 @@ pub enum MarkerCmd {
     /// Add a marker on the timeline.
     #[command(after_help = "Example:\n  tandemcut marker add --at 1:12.5 --label \"cut here\"")]
     Add {
+        /// Where on the timeline.
         #[arg(long, value_parser = time_arg)]
         at: f64,
+        /// A note shown with the marker.
         #[arg(long)]
         label: Option<String>,
         /// The new marker's ID. Default: the next free m_<n>.
@@ -221,8 +234,8 @@ pub enum SubsCmd {
         /// The subtitle track to fill.
         #[arg(long)]
         into: Option<String>,
-        /// Shift every cue later by this much.
-        #[arg(long, value_parser = time_arg)]
+        /// Shift every cue later by this much, or earlier when negative (`--offset -1.5`).
+        #[arg(long, value_parser = signed_time_arg, allow_negative_numbers = true)]
         offset: Option<f64>,
     },
     /// Write a subtitle track's captions to a .srt file.
@@ -373,9 +386,15 @@ fn try_run(
         print_json(&json!({
             "ok": true,
             "rev": applied.rev,
+            "changed": applied.changed > 0,
             "created_ids": applied.created_ids,
             "warnings": warnings,
         }));
+    } else if applied.changed == 0 {
+        println!(
+            "Nothing changed: it is already that way. Nothing was logged (rev {}).",
+            applied.rev
+        );
     } else {
         println!(
             "{} (rev {}).",
@@ -527,6 +546,23 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             if fields.is_empty() {
                 bail!("give at least one of --start, --in, --out, --duration");
             }
+            // Image and text clips are timed with --duration only, as in `clip add` (#59).
+            let clip = project
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter().flatten())
+                .find(|c| c.id == id);
+            if let Some(clip) = clip
+                && (source_in.is_some() || source_out.is_some())
+            {
+                match clip.asset.as_deref() {
+                    Some(asset) if is_image(project, asset) => {
+                        bail!("{id} is an image clip: it has no --in or --out; give --duration")
+                    }
+                    None => bail!("{id} is a text clip: it has no --in or --out; give --duration"),
+                    Some(_) => {}
+                }
+            }
             let summary = summarize(&fields);
             Plan {
                 ops: vec![Op::TrimClip(SetArgs {
@@ -662,7 +698,7 @@ fn plan_settings(cmd: SettingsCmd) -> Result<Plan> {
     if let (Some(w), Some(h)) = (fields.get("width"), fields.get("height")) {
         parts.push(format!("{w}x{h}"));
     }
-    if let Some(fps) = fields.get("fps") {
+    if let Some(fps) = cmd.fps {
         parts.push(format!("{fps} fps"));
     }
     if let Some(bg) = fields.get("background").and_then(Value::as_str) {
@@ -833,6 +869,18 @@ fn plan_subs_import(
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
     let cues = srt::parse(&text)
         .with_context(|| format!("{} is not a valid .srt file", file.display()))?;
+    if let Some((i, c)) = cues
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.start + offset < 0.0)
+    {
+        bail!(
+            "--offset -{} would move cue {} (at {}) before the start of the timeline",
+            format_time(offset.abs()),
+            i + 1,
+            format_time(c.start)
+        );
+    }
     let captions: Vec<Value> = cues
         .iter()
         .map(|c| json!({"start": c.start + offset, "end": c.end + offset, "text": c.text}))
@@ -996,6 +1044,14 @@ fn time_arg(s: &str) -> Result<f64, String> {
     parse_time(s).map_err(|e| e.to_string())
 }
 
+/// A time that may be negative, such as `--offset -1.5` or `--offset -0:02`.
+fn signed_time_arg(s: &str) -> Result<f64, String> {
+    match s.trim().strip_prefix('-') {
+        Some(rest) => time_arg(rest).map(|t| -t),
+        None => time_arg(s),
+    }
+}
+
 fn field_arg(s: &str) -> Result<(String, Value), String> {
     let (key, value) = s
         .split_once('=')
@@ -1020,6 +1076,13 @@ pub(crate) enum Failure {
     Apply(ApplyError),
     /// An undo or redo found that a later change touched the same things.
     UndoConflict(tandemcut_core::Conflict),
+    /// An undo or redo that content added since still depends on, such as removing an asset a
+    /// later clip uses. Like any other undo conflict it exits with 3 (#59).
+    UndoBlocked {
+        op_index: usize,
+        op: String,
+        error: tandemcut_core::OpError,
+    },
 }
 
 impl Failure {
@@ -1191,6 +1254,25 @@ impl Failure {
                     vec![error.message.clone()],
                 )
             }
+            Failure::UndoBlocked {
+                op_index,
+                op,
+                error,
+            } => (
+                EXIT_CONFLICT,
+                json!({
+                    "code": "CONFLICT",
+                    "message": error.message,
+                    "reason": error.code,
+                    "op_index": op_index,
+                    "op": op,
+                }),
+                vec![
+                    format!("conflict: {}", error.message),
+                    "Nothing was changed. Remove or undo what depends on it first, or keep both."
+                        .to_owned(),
+                ],
+            ),
             Failure::Apply(ApplyError::NothingToUndo(message)) => (
                 EXIT_INVALID_INPUT,
                 json!({"code": "NOTHING_TO_UNDO", "message": message}),

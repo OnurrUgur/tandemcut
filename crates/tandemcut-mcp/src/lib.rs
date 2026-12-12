@@ -346,12 +346,20 @@ impl State {
             )
         })?;
         let path = session.path().to_owned();
-        let Applied { rev, created_ids } = session
+        let Applied {
+            rev,
+            created_ids,
+            changed,
+        } = session
             .apply(ops, base)
             .map_err(|e| apply_failure(e, Some((&path, false))))?;
         let warnings = tandemcut_core::validate(session.project());
         self.advance_seen(base, rev);
-        let mut text = format!("Done (rev {rev}).");
+        let mut text = if changed == 0 {
+            format!("Nothing changed: it is already that way, so nothing was logged (rev {rev}).")
+        } else {
+            format!("Done (rev {rev}).")
+        };
         if !created_ids.is_empty() {
             text.push_str(&format!(" Created {}.", created_ids.join(", ")));
         }
@@ -360,6 +368,7 @@ impl State {
         }
         Ok(Reply::new(text)
             .with("rev", json!(rev))
+            .with("changed", json!(changed > 0))
             .with("created_ids", json!(created_ids))
             .with("warnings", json!(warnings)))
     }

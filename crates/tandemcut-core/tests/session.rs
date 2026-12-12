@@ -113,6 +113,43 @@ fn apply_logs_one_record_per_operation() {
 }
 
 #[test]
+fn an_operation_that_changes_nothing_is_not_logged() {
+    let dir = Scratch::new("noop");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    let out = s.project().tracks[0].clips.as_ref().unwrap()[0].source_out;
+    let written = std::fs::read(&path).unwrap();
+
+    // Trimming to where the clip already ends: nothing logged, nothing written (#59).
+    let applied = s
+        .apply(
+            vec![op(
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": out}}),
+            )],
+            0,
+        )
+        .unwrap();
+    assert_eq!((applied.rev, applied.changed), (0, 0));
+    assert!(records(&path).is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+
+    // In a batch, only the operations that change something are logged.
+    let applied = s
+        .apply(
+            vec![
+                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": out}})),
+                op(json!({"op": "add_marker", "args": {"marker": {"time": 2}}})),
+            ],
+            0,
+        )
+        .unwrap();
+    assert_eq!((applied.rev, applied.changed), (1, 1));
+    let log = records(&path);
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].op, "add_marker");
+}
+
+#[test]
 fn same_field_is_a_conflict_other_fields_merge() {
     let dir = Scratch::new("conflict");
     let path = dir.example();
@@ -689,6 +726,8 @@ fn worker(path: &Path, name: &str, time: Duration) {
         }
         let seen = ops::read_path(&serde_json::to_value(s.project()).unwrap(), depends_on);
         match s.apply(vec![self::op(op)], base) {
+            // Setting what is already there logs nothing (#59): no change, no reading.
+            Ok(done) if done.changed == 0 => {}
             Ok(done) => {
                 applied += 1;
                 reads.push_str(&format!("read {} {depends_on} {seen}\n", done.rev));

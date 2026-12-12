@@ -345,3 +345,107 @@ fn help_shows_examples() {
         assert!(stdout(&out).contains("Example"), "{cmd}: {}", stdout(&out));
     }
 }
+
+fn session_of(dir: &Path, rev: u64) -> String {
+    let log = json_out(&tandemcut(dir, &["log", "--json"]));
+    log.as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["rev"] == rev)
+        .and_then(|c| c["session"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn by_is_a_check_with_rev_batch_and_session() {
+    let dir = Scratch::project("by-check");
+    tandemcut_env(&dir.0, &["marker", "add", "--at", "1"], Some("agent:x"));
+    ok(&dir.0, &["marker", "add", "--at", "2"]);
+
+    let out = tandemcut(&dir.0, &["undo", "--by", "agent", "--rev", "5"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: #5 was made by cli, not the author --by names; nothing was changed\n"
+    );
+    let session = session_of(&dir.0, 5);
+    let out = tandemcut(&dir.0, &["undo", "--by", "agent", "--session", &session]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let log = json_out(&tandemcut(&dir.0, &["log", "--json"]));
+    let batch = log[log.as_array().unwrap().len() - 1]["batch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let out = tandemcut(&dir.0, &["undo", "--by", "agent", "--batch", &batch]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    assert_eq!(
+        ok(&dir.0, &["undo", "--by", "agent", "--rev", "4"]),
+        "Undid #4: removed marker m_1. Now at rev 6.\n"
+    );
+}
+
+#[test]
+fn a_session_undo_that_conflicts_names_the_later_change() {
+    let dir = Scratch::project("session-conflict");
+    tandemcut_env(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--out", "5",
+        ],
+        Some("agent:x"),
+    );
+    ok(&dir.0, &["clip", "set", "c_1", "--volume", "0.5"]);
+    let session = session_of(&dir.0, 4);
+    let out = tandemcut(&dir.0, &["undo", "--session", &session]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        stderr(&out).ends_with("Nothing was changed. Undo #5 first, or keep both.\n"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn an_undo_that_later_content_depends_on_exits_with_3() {
+    let dir = Scratch::project("depends");
+    ok(
+        &dir.0,
+        &["track", "add", "--kind", "audio", "--name", "Music"],
+    );
+    ok(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_2", "--asset", "a_music", "--out", "3",
+        ],
+    );
+    let out = tandemcut(&dir.0, &["undo", "--rev", "3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stderr(&out),
+        "error: conflict: asset a_music is still used by clip c_1\n\
+         Nothing was changed. Remove or undo what depends on it first, or keep both.\n"
+    );
+}
+
+#[test]
+fn log_last_0_prints_nothing_and_settings_show_their_values() {
+    let dir = Scratch::project("log-last");
+    assert_eq!(ok(&dir.0, &["log", "--last", "0"]), "");
+    assert_eq!(
+        ok(&dir.0, &["log", "--by", "agent"]),
+        "No changes by that author.\n"
+    );
+    ok(
+        &dir.0,
+        &["settings", "--fps", "25", "--background", "#101010"],
+    );
+    let last = ok(&dir.0, &["log", "--last", "1"]);
+    assert!(
+        last.ends_with(
+            "cli changed settings (fps 30 → 25, background \"#000000\" → \"#101010\")\n"
+        ),
+        "{last}"
+    );
+}

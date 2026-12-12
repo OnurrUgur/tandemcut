@@ -395,7 +395,11 @@ fn describe(record: &Record) -> String {
         .pre
         .iter()
         .filter_map(|(path, old)| {
-            let field = path.splitn(3, '.').nth(2)?;
+            // `clips.c_1.volume`, or `settings.fps`.
+            let field = match path.strip_prefix("settings.") {
+                Some(field) => field,
+                None => path.splitn(3, '.').nth(2)?,
+            };
             let new = args.get(field)?;
             (is_plain(old) && is_plain(new))
                 .then(|| format!("{field} {} → {}", short(old), short(new)))

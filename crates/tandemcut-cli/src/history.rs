@@ -34,7 +34,9 @@ pub struct UndoArgs {
     #[arg(long, value_name = "FILE")]
     pub project: Option<PathBuf>,
     /// Undo the newest change by `agent`, `human`, or one author such as `agent:claude-code`.
-    #[arg(long, value_name = "WHO", group = "which")]
+    /// With --batch, --rev or --session it is a check instead: the undo only goes ahead when
+    /// that author made the change.
+    #[arg(long, value_name = "WHO")]
     pub by: Option<ActorFilter>,
     /// Undo one batch (one command), by the ID `tandemcut log --json` shows.
     #[arg(long, value_name = "ID", group = "which")]
@@ -76,6 +78,7 @@ pub fn log(args: LogArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
         Ok(changes) => changes,
         Err(e) => return Failure::input(e.into()).report(args.json),
     };
+    let logged_any = !changes.is_empty();
     let mut shown: Vec<Change> = changes
         .into_iter()
         .filter(|c| args.by.as_ref().is_none_or(|f| f.matches(&c.by)))
@@ -84,6 +87,10 @@ pub fn log(args: LogArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
     shown.drain(..skip);
     if args.json {
         print_json(&json!(shown));
+    } else if args.last == 0 {
+        // Asked for none: print none (#59).
+    } else if shown.is_empty() && args.by.is_some() && logged_any {
+        println!("No changes by that author.");
     } else if shown.is_empty() {
         println!("No changes logged yet.");
     } else {
@@ -99,9 +106,34 @@ pub fn undo(args: UndoArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
         (Some(batch), _, _) => Selector::Batch(batch),
         (_, Some(rev), _) => Selector::Rev(rev),
         (_, _, Some(session)) => Selector::Session(session),
-        _ => Selector::Last(args.by),
+        _ => Selector::Last(args.by.clone()),
     };
-    take_back(args.project, args.json, find, "Undid", "undone", |s| {
+    let project = match args.project.map_or_else(&find, Ok) {
+        Ok(path) => path,
+        Err(e) => return Failure::input(e).report(args.json),
+    };
+    // `--by` with another selector: every change it names must be by that author (#59).
+    if let (Some(filter), false) = (&args.by, matches!(selector, Selector::Last(_))) {
+        let changes = match history::read(&project) {
+            Ok(changes) => changes,
+            Err(e) => return Failure::input(e.into()).report(args.json),
+        };
+        let named = changes.iter().filter(|c| match &selector {
+            Selector::Batch(id) => c.batch.as_deref() == Some(id.as_str()),
+            Selector::Rev(rev) => c.rev == *rev,
+            Selector::Session(id) => c.session.as_deref() == Some(id.as_str()),
+            Selector::Last(_) => false,
+        });
+        if let Some(other) = named.into_iter().find(|c| !filter.matches(&c.by)) {
+            return Failure::input(anyhow!(
+                "#{} was made by {}, not the author --by names; nothing was changed",
+                other.rev,
+                other.by
+            ))
+            .report(args.json);
+        }
+    }
+    take_back(Some(project), args.json, find, "Undid", "undone", |s| {
         s.undo(selector)
     })
 }
@@ -132,6 +164,15 @@ fn take_back(
         let before = session.project().rev;
         let applied = run(&mut session).map_err(|e| match e {
             ApplyError::Conflict(c) => Failure::UndoConflict(c),
+            ApplyError::Rejected {
+                op_index,
+                op,
+                error,
+            } if error.code != "TRACK_LOCKED" => Failure::UndoBlocked {
+                op_index,
+                op,
+                error,
+            },
             e => Failure::apply(e),
         })?;
         let log = tandemcut_core::log::read(&tandemcut_core::log::log_path(&path))
