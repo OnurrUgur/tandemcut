@@ -10,6 +10,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tandemcut_core::{Issue, Preset, Project};
 
 mod edit;
+mod history;
 mod time;
 
 use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, SubsCmd, TrackCmd};
@@ -54,6 +55,20 @@ enum Command {
     /// Print the JSON Schema of the project format.
     #[command(after_help = "Example:\n  tandemcut schema > tandemcut.schema.json")]
     Schema,
+    /// List the logged changes, newest last: who changed what, and what was undone.
+    #[command(
+        after_help = "Examples:\n  tandemcut log\n  tandemcut log --by agent --last 5\n  tandemcut log --json\n\nTimes are UTC."
+    )]
+    Log(history::LogArgs),
+    /// Take back a change: the newest one, the newest by an author, one batch, one change, or a
+    /// whole session. If a later change touched the same things, nothing changes (exit 3).
+    #[command(
+        after_help = "Examples:\n  tandemcut undo\n  tandemcut undo --by agent\n  tandemcut undo --rev 18\n  tandemcut undo --session s3f9c2a7b1d04e6a8\n\nUndo is itself a logged change, so it shows in tandemcut log and can be redone."
+    )]
+    Undo(history::UndoArgs),
+    /// Take back the newest undo, as long as nothing but undo and redo happened since.
+    #[command(after_help = "Example:\n  tandemcut redo")]
+    Redo(history::RedoArgs),
     /// Print a shell completion script for bash, zsh, fish, elvish or PowerShell.
     #[command(after_help = COMPLETIONS_HELP)]
     Completions {
@@ -165,7 +180,14 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
         Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
+        Command::Log(args) => Ok(history::log(args, here)),
+        Command::Undo(args) => Ok(history::undo(args, here)),
+        Command::Redo(args) => Ok(history::redo(args, here)),
     }
+}
+
+fn here() -> Result<PathBuf> {
+    find_project(Path::new("."))
 }
 
 fn edit_run(edit: Edit, opts: &EditOpts) -> ExitCode {

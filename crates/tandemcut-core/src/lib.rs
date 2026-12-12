@@ -3,6 +3,7 @@
 //! produce the same kind of file. See docs/project-format.md and decisions D7 and D8.
 
 pub mod canonical;
+pub mod history;
 pub mod load;
 pub mod log;
 pub mod model;
@@ -12,6 +13,7 @@ pub mod srt;
 pub mod validate;
 
 pub use canonical::{content_hash, to_canonical_string};
+pub use history::{ActorFilter, Change, Selector};
 pub use load::{LoadError, parse, read_file, write_file};
 pub use log::{Actor, Record};
 pub use model::*;

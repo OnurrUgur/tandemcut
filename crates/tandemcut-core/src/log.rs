@@ -81,6 +81,10 @@ pub struct Record {
     /// The operation that undoes this one, `{"op", "args"}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inv: Option<Value>,
+    /// Set on a record written by undo: the revision it takes back. A redo is an undo of such a
+    /// record (D8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<u64>,
 }
 
 /// The log file next to a project: `film.tandem.json` → `film.tandem.log.jsonl`.

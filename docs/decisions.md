@@ -136,6 +136,8 @@ Rules:
 
 **Why.** The agent's edits come from separate CLI processes. An in-memory undo stack inside the app cannot undo them.
 
+**How it is logged (#24).** An undo record is an ordinary record of the inverse operation (`op` is `trim_clip`, not `undo`) with one extra field, `undoes: <rev>`. Recovery, conflict checks and rebuilding older revisions then work on it with no special case. Its `pre` is what the original change produced, read at that change's revision, so a later change to the same field is a conflict and nothing is written. A redo is the undo of an undo record, so the log is never rewritten. A change is in effect unless a live record undoes it. A batch or a whole session is undone as one batch, all or nothing; a session's undo of its own change is skipped together with that change. Redo is allowed only while nothing but undo and redo happened since. A direct edit of the file cannot be undone until it stores a patch (#25).
+
 ## D9. Agent interface: CLI and MCP
 
 **Decision.**

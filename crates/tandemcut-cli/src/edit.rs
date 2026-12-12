@@ -343,7 +343,7 @@ fn try_run(
 }
 
 /// The author recorded in the log: `TANDEMCUT_ACTOR`, or `cli`.
-fn actor() -> Result<Actor> {
+pub(crate) fn actor() -> Result<Actor> {
     match std::env::var("TANDEMCUT_ACTOR") {
         Ok(s) if !s.is_empty() => s
             .parse()
@@ -898,7 +898,7 @@ fn field_arg(s: &str) -> Result<(String, Value), String> {
     Ok((key.to_owned(), value))
 }
 
-fn print_json(value: &Value) {
+pub(crate) fn print_json(value: &Value) {
     println!("{}", pretty(value));
 }
 
@@ -907,21 +907,23 @@ fn pretty(value: &Value) -> String {
 }
 
 /// Why an edit command failed, with the exit code that says so.
-enum Failure {
+pub(crate) enum Failure {
     Input(anyhow::Error),
     Apply(ApplyError),
+    /// An undo or redo found that a later change touched the same things.
+    UndoConflict(tandemcut_core::Conflict),
 }
 
 impl Failure {
-    fn input(e: anyhow::Error) -> Failure {
+    pub(crate) fn input(e: anyhow::Error) -> Failure {
         Failure::Input(e)
     }
 
-    fn apply(e: ApplyError) -> Failure {
+    pub(crate) fn apply(e: ApplyError) -> Failure {
         Failure::Apply(e)
     }
 
-    fn report(self, json: bool) -> ExitCode {
+    pub(crate) fn report(self, json: bool) -> ExitCode {
         let (code, error, lines): (u8, Value, Vec<String>) = match self {
             Failure::Input(e) => (
                 EXIT_INVALID_INPUT,
@@ -932,13 +934,6 @@ impl Failure {
                 let mut lines =
                     vec!["conflict: what this edit touches changed since your revision".to_owned()];
                 for m in &c.mismatches {
-                    let shown = |v: &Value| {
-                        if v.is_null() {
-                            "nothing".to_owned()
-                        } else {
-                            v.to_string()
-                        }
-                    };
                     lines.push(format!(
                         "  {}: you read {}, the file now has {}",
                         m.path,
@@ -950,6 +945,49 @@ impl Failure {
                     lines.push(format!("  changed by {}", describe_record(r)));
                 }
                 lines.push("Read the project again and retry with --base <its rev>.".to_owned());
+                (
+                    EXIT_CONFLICT,
+                    json!({
+                        "code": "CONFLICT",
+                        "message": ApplyError::Conflict(c.clone()).to_string(),
+                        "conflict": c,
+                    }),
+                    lines,
+                )
+            }
+            Failure::UndoConflict(c) => {
+                let mut lines = if c.external_edit {
+                    vec!["conflict: the file was edited directly since that change, and a direct edit cannot be undone yet (#25)".to_owned()]
+                } else {
+                    vec!["conflict: a later change touched the same things".to_owned()]
+                };
+                for m in &c.mismatches {
+                    lines.push(format!(
+                        "  {}: undo expects {}, the file now has {}",
+                        m.path,
+                        shown(&m.expected),
+                        shown(&m.found)
+                    ));
+                }
+                for r in c
+                    .theirs
+                    .iter()
+                    .filter(|r| !c.external_edit || r.op != tandemcut_core::log::EXTERNAL_EDIT)
+                {
+                    lines.push(format!("  changed by {}", describe_record(r)));
+                }
+                if !c.external_edit {
+                    let revs: Vec<String> =
+                        c.theirs.iter().map(|r| format!("#{}", r.rev)).collect();
+                    lines.push(format!(
+                        "Nothing was changed. Undo {} first, or keep both.",
+                        if revs.is_empty() {
+                            "the later change".to_owned()
+                        } else {
+                            revs.join(", ")
+                        }
+                    ));
+                }
                 (
                     EXIT_CONFLICT,
                     json!({
@@ -999,6 +1037,11 @@ impl Failure {
                     vec![error.message.clone()],
                 )
             }
+            Failure::Apply(ApplyError::NothingToUndo(message)) => (
+                EXIT_INVALID_INPUT,
+                json!({"code": "NOTHING_TO_UNDO", "message": message}),
+                vec![message],
+            ),
             Failure::Apply(e @ ApplyError::LockTimeout) => (
                 EXIT_INVALID_INPUT,
                 json!({"code": "LOCK_TIMEOUT", "message": e.to_string()}),
@@ -1022,6 +1065,14 @@ impl Failure {
             }
         }
         ExitCode::from(code)
+    }
+}
+
+fn shown(v: &Value) -> String {
+    if v.is_null() {
+        "nothing".to_owned()
+    } else {
+        v.to_string()
     }
 }
 
