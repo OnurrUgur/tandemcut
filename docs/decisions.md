@@ -113,6 +113,7 @@ The product rule: **nobody's work is silently overwritten; a conflict is visible
 | `film.tandem.json` | Current state. People and agents read it. Holds `rev` and a content hash of the last logged state. |
 | `film.tandem.log.jsonl` | Append-only history, one operation per line. Written in the same step as the JSON. |
 | `.film.tandem.lock` | OS lock held during one read-check-write. |
+| `.film.tandem.last` | Copy of the last logged state, written with every change. A direct edit is diffed against it (#25). |
 
 One operation in the log:
 
@@ -136,7 +137,7 @@ Rules:
 
 **Why.** The agent's edits come from separate CLI processes. An in-memory undo stack inside the app cannot undo them.
 
-**How it is logged (#24).** An undo record is an ordinary record of the inverse operation (`op` is `trim_clip`, not `undo`) with one extra field, `undoes: <rev>`. Recovery, conflict checks and rebuilding older revisions then work on it with no special case. Its `pre` is what the original change produced, read at that change's revision, so a later change to the same field is a conflict and nothing is written. A redo is the undo of an undo record, so the log is never rewritten. A change is in effect unless a live record undoes it. A batch or a whole session is undone as one batch, all or nothing; a session's undo of its own change is skipped together with that change. Redo is allowed only while nothing but undo and redo happened since. A direct edit of the file cannot be undone until it stores a patch (#25).
+**How it is logged (#24).** An undo record is an ordinary record of the inverse operation (`op` is `trim_clip`, not `undo`) with one extra field, `undoes: <rev>`. Recovery, conflict checks and rebuilding older revisions then work on it with no special case. Its `pre` is what the original change produced, read at that change's revision, so a later change to the same field is a conflict and nothing is written. A redo is the undo of an undo record, so the log is never rewritten. A change is in effect unless a live record undoes it. A batch or a whole session is undone as one batch, all or nothing; a session's undo of its own change is skipped together with that change. Redo is allowed only while nothing but undo and redo happened since. A direct edit of the file is logged with its patch and inverse (#25), so it is undone like any change; only one logged without a copy of the last state (`.film.tandem.last` missing) cannot be undone.
 
 ## D9. Agent interface: CLI and MCP
 
@@ -181,7 +182,7 @@ Rules:
 
 ## D16. Canonical file layout
 
-**Decision (proposed 2026-12-12, issue #4).** Every tool writes the project file in one layout: known fields in declared order, then unknown fields in their original order; two-space indent and a trailing newline; an object or list holding only plain values goes on one line when it fits in 100 columns; numbers in shortest form, whole numbers without `.0`. The example in `project-format.md` is in this layout and a test checks that it round-trips byte for byte. `head` is the SHA-256 of this layout without `head` (first 16 hex characters).
+**Decision (proposed 2026-12-12, issue #4).** Every tool writes the project file in one layout: known fields in declared order, then unknown fields in their original order; two-space indent and a trailing newline; an object or list holding only plain values goes on one line when it fits in 100 characters (counting the indent, key and trailing comma; characters, not bytes, since #53); numbers in shortest form, whole numbers without `.0`. The example in `project-format.md` is in this layout and a test checks that it round-trips byte for byte. `head` is the SHA-256 of this layout without `head` (first 16 hex characters).
 
 **Why.** The same project must give the same bytes, or `head` cannot detect direct edits and every save makes noisy git diffs. Plain pretty-printed JSON would put each caption word on four lines, which makes long subtitle tracks hard to read and review; one line per word, clip or asset keeps them readable.
 

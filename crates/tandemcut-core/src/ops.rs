@@ -18,6 +18,7 @@ pub const CLIP_FIELDS: &[&str] = &[
     "volume",
     "opacity",
     "transform",
+    "framing",
     "fade_in",
     "fade_out",
     "transition_in",
@@ -156,6 +157,11 @@ pub enum Op {
     Batch {
         ops: Vec<Op>,
     },
+    /// A JSON Patch (RFC 6902) on the whole file, outside `rev` and `head`. Only the inverse of a
+    /// direct edit (`external_edit`) uses it, to undo and redo that edit; callers cannot send one.
+    Patch {
+        patch: Vec<Value>,
+    },
 }
 
 impl Op {
@@ -194,7 +200,7 @@ pub struct OpError {
 }
 
 impl OpError {
-    fn new(code: &'static str, message: impl Into<String>) -> OpError {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> OpError {
         OpError {
             code,
             message: message.into(),
@@ -553,7 +559,48 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
             inverses.reverse();
             Ok(Op::Batch { ops: inverses })
         }
+        Op::Patch { patch } => apply_patch(root, patch, checks),
     }
+}
+
+/// Applies a JSON Patch and returns the patch that takes it back. With `checks.locks`, refuses
+/// to change a track that is locked before and after.
+fn apply_patch(root: &mut Value, patch: &[Value], checks: Checks) -> R<Op> {
+    let parsed: json_patch::Patch = serde_json::from_value(Value::Array(patch.to_vec()))
+        .map_err(|e| OpError::new("BAD_ARGS", format!("not a JSON Patch: {e}")))?;
+    let mut after = root.clone();
+    json_patch::patch(&mut after, &parsed)
+        .map_err(|e| OpError::new("BAD_ARGS", format!("the patch does not apply: {e}")))?;
+    if checks.locks {
+        let tracks = |v: &Value| -> Vec<Value> {
+            v.get("tracks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let (old, new) = (tracks(root), tracks(&after));
+        for track in &old {
+            let id = track.get("id");
+            let locked = |t: &Value| t.get("locked") == Some(&Value::Bool(true));
+            let now = new.iter().find(|t| t.get("id") == id);
+            if locked(track) && now.is_none_or(|n| locked(n) && n != track) {
+                return Err(OpError::new(
+                    "TRACK_LOCKED",
+                    format!(
+                        "track {} is locked; unlock it to change it",
+                        id.and_then(Value::as_str).unwrap_or("?")
+                    ),
+                ));
+            }
+        }
+    }
+    let inverse = json_patch::diff(&after, root);
+    *root = after;
+    let inverse =
+        serde_json::to_value(inverse).map_err(|e| OpError::new("BAD_ARGS", e.to_string()))?;
+    Ok(Op::Patch {
+        patch: inverse.as_array().cloned().unwrap_or_default(),
+    })
 }
 
 /// The values an operation depends on, read from the project before it is applied, as
@@ -613,6 +660,18 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
         Op::SetSettings(a) => a.fields.keys().for_each(|k| put(format!("settings.{k}"))),
         Op::AddMarker { marker, .. } => put(format!("markers.{}", str_id(marker))),
         Op::RemoveMarker { id, .. } => put(format!("markers.{id}")),
+        // Every place the patch writes or reads, by JSON Pointer: undoing a direct edit expects
+        // the values that edit left there. The patch names array elements by index, so it also
+        // expects each element to be the one it was (see [`patch_guards`]).
+        Op::Patch { patch } => {
+            for step in patch {
+                for key in ["path", "from"] {
+                    if let Some(pointer) = step.get(key).and_then(Value::as_str) {
+                        patch_guards(root, pointer).into_iter().for_each(&mut put);
+                    }
+                }
+            }
+        }
         Op::Batch { ops } => {
             // Each step depends on the state the earlier steps leave behind.
             let mut state = root.clone();
@@ -629,8 +688,97 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
     out
 }
 
+/// The `pre` paths that make a JSON Patch step at `pointer` safe to apply later.
+///
+/// A patch names array elements by index (`/tracks/0/clips/1/start`), and a later change can
+/// shift or rewrite the element at that index. So every array element on the way is pinned:
+/// by its `id` when it has one, and whole when it has none. The element the step lands in is
+/// pinned whole when the step changes its `id`: then the patch turns one thing into another (a
+/// removed clip comes back by rewriting the clip that took its place), and any later change to
+/// that element would end up on the wrong thing (#57). A step that adds, removes or replaces the
+/// element itself shifts everything after it, and the steps after it name places in the shifted
+/// list (`remove /clips/2` twice removes two clips), so it pins every element from there to the
+/// end of the list, and the place just past the end, so the list must still be as long.
+/// Otherwise the step's own path is enough.
+fn patch_guards(root: &Value, pointer: &str) -> Vec<String> {
+    let segments: Vec<String> = pointer
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
+    /// An array element on the pointer's way.
+    struct Element<'a> {
+        /// The pointer to the element.
+        path: String,
+        /// The element as it is now, if it exists.
+        value: Option<&'a Value>,
+        /// The pointer to the array that holds it, its index and the array's length.
+        array: String,
+        index: usize,
+        len: usize,
+        /// How many segments come before the ones after the element.
+        depth: usize,
+    }
+    let mut elements: Vec<Element> = Vec::new();
+    let mut prefix = String::new();
+    let mut node = Some(root);
+    for (i, segment) in segments.iter().enumerate() {
+        let array = prefix.clone();
+        let len = node.and_then(Value::as_array).map(Vec::len);
+        let index = segment.parse::<usize>().ok();
+        node = node.and_then(|n| match n {
+            Value::Array(items) => index.and_then(|k| items.get(k)),
+            Value::Object(map) => map.get(segment.as_str()),
+            _ => None,
+        });
+        prefix.push('/');
+        prefix.push_str(&escape(segment));
+        if let (Some(len), Some(index)) = (len, index) {
+            elements.push(Element {
+                path: prefix.clone(),
+                value: node,
+                array,
+                index,
+                len,
+                depth: i + 1,
+            });
+        }
+    }
+    let Some((inner, outer)) = elements.split_last() else {
+        return vec![pointer.to_owned()];
+    };
+    let has_id = |v: Option<&Value>| v.is_some_and(|v| v.get("id").is_some());
+    let mut out: Vec<String> = outer
+        .iter()
+        .map(|e| {
+            if has_id(e.value) {
+                format!("{}/id", e.path)
+            } else {
+                e.path.clone()
+            }
+        })
+        .collect();
+    let rest = &segments[inner.depth..];
+    if rest.is_empty() {
+        // The step adds, removes or replaces the element: pin the rest of the list and its end.
+        let from = inner.index.min(inner.len);
+        out.extend((from..=inner.len).map(|k| format!("{}/{k}", inner.array)));
+    } else if rest[0] == "id" || !has_id(inner.value) {
+        out.push(inner.path.clone());
+    } else {
+        out.push(format!("{}/id", inner.path));
+        out.push(pointer.to_owned());
+    }
+    out
+}
+
 /// Reads a `pre` path; `null` when the thing or field does not exist.
 pub fn read_path(root: &Value, path: &str) -> Value {
+    // A JSON Pointer, from a patch.
+    if path.starts_with('/') {
+        return root.pointer(path).cloned().unwrap_or(Value::Null);
+    }
     let mut parts = path.splitn(3, '.');
     let (kind, id, field) = (parts.next().unwrap_or(""), parts.next(), parts.next());
     let Some(doc) = root.as_object() else {

@@ -215,6 +215,113 @@ fn undo_a_whole_agent_session() {
     );
 }
 
+/// A hand edit of the JSON is logged by the next command as one direct edit, and `undo` puts the
+/// file back exactly (#25).
+#[test]
+fn a_hand_edit_is_logged_and_can_be_undone() {
+    let dir = Scratch::project("hand-edit");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, before.replace("\"Main\"", "\"Interview\"")).unwrap();
+
+    // Any command that opens the project logs the edit first; `undo` then takes it back.
+    assert_eq!(
+        ok(&dir.0, &["undo"]),
+        "Undid #4: edited the file directly (1 change). Now at rev 5.\n"
+    );
+    assert_eq!(
+        log_without_times(&dir.0)[3..],
+        [
+            "#4 external edited the file directly (1 change)  (undone)",
+            "#5 cli undid #4: edited the file directly (1 change)",
+        ]
+    );
+    let after = std::fs::read_to_string(&file).unwrap();
+    let rev = |text: &str| -> Value {
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        v.as_object_mut().unwrap().remove("rev");
+        v.as_object_mut().unwrap().remove("head");
+        v
+    };
+    assert_eq!(rev(&after), rev(&before));
+    assert!(after.contains("\"name\": \"Main\""), "{after}");
+}
+
+/// A hand edit that breaks the project is reported with its problems and exit code 2; nothing is
+/// logged or written until it is fixed.
+#[test]
+fn an_invalid_hand_edit_exits_with_2() {
+    let dir = Scratch::project("hand-edit-invalid");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let broken = before.replace("\"fps\": 30", "\"fps\": -1");
+    assert_ne!(broken, before);
+    std::fs::write(&file, &broken).unwrap();
+
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).starts_with(
+            "error: the file was edited directly and is now invalid; fix it, then try again:\n"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("fps"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+    let json = json_out(&tandemcut(
+        &dir.0,
+        &["marker", "add", "--at", "1", "--label", "intro", "--json"],
+    ));
+    assert_eq!(json["error"]["code"], "EDITED_INVALID");
+
+    std::fs::write(&file, &before).unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+}
+
+/// A hand edit that gives a field the wrong type is an invalid hand edit too: exit 2, not 1.
+#[test]
+fn a_hand_edit_with_a_wrong_type_exits_with_2() {
+    let dir = Scratch::project("hand-edit-type");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let broken = before.replace("\"fps\": 30", "\"fps\": \"thirty\"");
+    assert_ne!(broken, before);
+    std::fs::write(&file, &broken).unwrap();
+
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "1", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["error"]["code"], "EDITED_INVALID");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+}
+
+/// Undoing the session that noticed a hand edit keeps the hand edit (#57 review).
+#[test]
+fn undo_session_keeps_a_hand_edit() {
+    let dir = Scratch::project("hand-edit-session");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, before.replace("\"Main\"", "\"Edited by hand\"")).unwrap();
+    let out = json_out(&tandemcut(
+        &dir.0,
+        &["marker", "add", "--at", "1", "--json"],
+    ));
+    assert_eq!(out["ok"], true, "{out}");
+    let session = log_session_of_last(&dir.0);
+
+    ok(&dir.0, &["undo", "--session", &session]);
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.contains("\"Edited by hand\""), "{after}");
+    assert!(!after.contains("\"markers\""), "{after}");
+}
+
+/// The session of the newest record in the log.
+fn log_session_of_last(dir: &Path) -> String {
+    let text = std::fs::read_to_string(dir.join("film.tandem.log.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    last["session"].as_str().unwrap().to_owned()
+}
+
 #[test]
 fn nothing_to_undo_or_redo_exits_with_1() {
     let dir = Scratch::new("nothing");

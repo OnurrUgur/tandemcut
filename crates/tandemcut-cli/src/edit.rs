@@ -12,8 +12,10 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
-use tandemcut_core::ops::{CLIP_FIELDS, SetArgs, TEXT_FIELDS};
-use tandemcut_core::{Actor, ApplyError, Issue, Op, Project, Record, Session, TrackKind, srt};
+use tandemcut_core::ops::{CLIP_FIELDS, SetArgs, SettingsArgs, TEXT_FIELDS};
+use tandemcut_core::{
+    Actor, ApplyError, Issue, Op, Preset, Project, Record, Session, TrackKind, srt,
+};
 
 use crate::time::{format_time, parse_time};
 
@@ -45,7 +47,7 @@ pub struct EditOpts {
 pub enum ClipCmd {
     /// Add a media clip (with --asset) or a text clip (with --text) to a track.
     #[command(
-        after_help = "Examples:\n  tandemcut clip add --track t_main --asset a_interview --in 12.5 --out 1:04.2\n  tandemcut clip add --track t_titles --text \"Day one\" --start 0 --duration 2.5"
+        after_help = "Examples:\n  tandemcut clip add --track t_main --asset a_interview --in 12.5 --out 1:04.2\n  tandemcut clip add --track t_titles --text \"Day one\" --start 0 --duration 2.5\n  tandemcut clip add --track t_main --asset a_logo --start 4 --duration 3"
     )]
     Add {
         /// The track to add to.
@@ -60,13 +62,14 @@ pub enum ClipCmd {
         /// Where the clip begins on the timeline. Default: the end of the track.
         #[arg(long, value_parser = time_arg)]
         start: Option<f64>,
-        /// Media clips: start of the used part of the source. Default: 0.
+        /// Video and audio clips: start of the used part of the source. Default: 0.
         #[arg(long = "in", value_parser = time_arg)]
         source_in: Option<f64>,
-        /// Media clips: end of the used part of the source (or give --duration).
+        /// Video and audio clips: end of the used part of the source (or give --duration).
         #[arg(long = "out", value_parser = time_arg, conflicts_with = "duration")]
         source_out: Option<f64>,
-        /// Length on the timeline. Media clips: the same as --out minus --in.
+        /// Length on the timeline. Needed for text and image clips; for video and audio clips,
+        /// the same as --out minus --in.
         #[arg(long, value_parser = time_arg)]
         duration: Option<f64>,
         /// The new clip's ID. Default: the next free c_<n>.
@@ -137,6 +140,9 @@ pub enum ClipCmd {
         /// Text clips: the text shown.
         #[arg(long)]
         text: Option<String>,
+        /// Video and image clips with another shape than the project: fill or fit.
+        #[arg(long, value_enum)]
+        framing: Option<FramingArg>,
         /// Any field as KEY=JSON, for example transform={"scale":1.2}. Repeat for several.
         #[arg(long = "set", value_name = "KEY=JSON", value_parser = field_arg)]
         fields: Vec<(String, Value)>,
@@ -248,6 +254,45 @@ impl From<KindArg> for TrackKind {
     }
 }
 
+/// Output size presets, for `tandemcut new` and `tandemcut settings`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PresetArg {
+    Vertical,
+    Horizontal,
+    Square,
+}
+
+impl From<PresetArg> for Preset {
+    fn from(p: PresetArg) -> Preset {
+        match p {
+            PresetArg::Vertical => Preset::Vertical,
+            PresetArg::Horizontal => Preset::Horizontal,
+            PresetArg::Square => Preset::Square,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SettingsCmd {
+    /// Output size: vertical 1080x1920 (9:16), horizontal 1920x1080 (16:9), square 1080x1080.
+    #[arg(long, value_enum)]
+    pub preset: Option<PresetArg>,
+    /// Frames per second.
+    #[arg(long)]
+    pub fps: Option<f64>,
+    /// Background color as #RRGGBB, shown where no clip covers the frame.
+    #[arg(long)]
+    pub background: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FramingArg {
+    /// Cover the frame and crop the edges (default for video).
+    Fill,
+    /// Show the whole picture, with bars in the background color (default for images).
+    Fit,
+}
+
 /// What to edit, as parsed from the command line.
 pub enum Edit {
     Clip(ClipCmd),
@@ -256,6 +301,7 @@ pub enum Edit {
     Subs(SubsCmd),
     /// A JSON file of operations, or `-` for standard input.
     Apply(PathBuf),
+    Settings(SettingsCmd),
 }
 
 /// Builds the human line from the IDs a change created.
@@ -362,7 +408,15 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         }
         Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
         Edit::Apply(file) => plan_apply(&file)?,
+        Edit::Settings(cmd) => plan_settings(cmd)?,
     })
+}
+
+/// Whether `asset` is an image, whose clips are timed with `--duration` (#52).
+fn is_image(project: &Project, asset: &str) -> bool {
+    project
+        .asset(asset)
+        .is_some_and(|a| a.kind == tandemcut_core::AssetKind::Image)
 }
 
 fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
@@ -382,6 +436,15 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
                 clip.insert("id".into(), json!(id));
             }
             let length = match (&asset, &text) {
+                (Some(asset), None) if is_image(project, asset) => {
+                    if source_in.is_some() || source_out.is_some() {
+                        bail!("an image has no --in or --out; give --duration");
+                    }
+                    let d = duration.context("image clips need --duration")?;
+                    clip.insert("asset".into(), json!(asset));
+                    clip.insert("duration".into(), json!(d));
+                    d
+                }
                 (Some(asset), None) => {
                     let source_in = source_in.unwrap_or(0.0);
                     let source_out = match (source_out, duration) {
@@ -523,6 +586,7 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             fade_in,
             fade_out,
             text,
+            framing,
             fields: extra,
         } => {
             let mut all = fields([
@@ -533,6 +597,13 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             ]);
             if let Some(t) = text {
                 all.insert("text".into(), json!(t));
+            }
+            if let Some(f) = framing {
+                let name = match f {
+                    FramingArg::Fill => "fill",
+                    FramingArg::Fit => "fit",
+                };
+                all.insert("framing".into(), json!(name));
             }
             for (k, v) in extra {
                 all.insert(k, v);
@@ -567,6 +638,39 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
                 describe: Box::new(move |_| format!("Updated clip {id}: {summary}")),
             }
         }
+    })
+}
+
+fn plan_settings(cmd: SettingsCmd) -> Result<Plan> {
+    let mut fields = Map::new();
+    if let Some(preset) = cmd.preset {
+        let (w, h) = Preset::from(preset).size();
+        fields.insert("width".into(), json!(w));
+        fields.insert("height".into(), json!(h));
+    }
+    if let Some(fps) = cmd.fps {
+        fields.insert("fps".into(), json!(fps));
+    }
+    if let Some(bg) = cmd.background {
+        fields.insert("background".into(), json!(bg));
+    }
+    if fields.is_empty() {
+        bail!("nothing to change; give --preset, --fps or --background");
+    }
+    let mut parts = Vec::new();
+    if let (Some(w), Some(h)) = (fields.get("width"), fields.get("height")) {
+        parts.push(format!("{w}x{h}"));
+    }
+    if let Some(fps) = fields.get("fps") {
+        parts.push(format!("{fps} fps"));
+    }
+    if let Some(bg) = fields.get("background").and_then(Value::as_str) {
+        parts.push(format!("background {bg}"));
+    }
+    let summary = parts.join(", ");
+    Ok(Plan {
+        ops: vec![Op::SetSettings(SettingsArgs { fields })],
+        describe: Box::new(move |_| format!("Updated settings: {summary}")),
     })
 }
 
@@ -679,7 +783,10 @@ fn plan_apply(file: &Path) -> Result<Plan> {
     } else {
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?
     };
-    let value: Value = serde_json::from_str(&text).context("the operations are not valid JSON")?;
+    let mut value: Value =
+        serde_json::from_str(&text).context("the operations are not valid JSON")?;
+    // Agents often write whole numbers as `2.0`; read them as `2` (#53).
+    tandemcut_core::canonical::normalize_numbers(&mut value);
     let list = match value {
         Value::Array(items) => items,
         Value::Object(mut map) if map.contains_key("ops") && !map.contains_key("op") => {
@@ -957,7 +1064,7 @@ impl Failure {
             }
             Failure::UndoConflict(c) => {
                 let mut lines = if c.external_edit {
-                    vec!["conflict: the file was edited directly since that change, and a direct edit cannot be undone yet (#25)".to_owned()]
+                    vec!["conflict: the file was edited directly since that change, when no copy of the last saved state was kept, so what the edit changed is unknown".to_owned()]
                 } else {
                     vec!["conflict: a later change touched the same things".to_owned()]
                 };
@@ -994,6 +1101,23 @@ impl Failure {
                         "code": "CONFLICT",
                         "message": ApplyError::Conflict(c.clone()).to_string(),
                         "conflict": c,
+                    }),
+                    lines,
+                )
+            }
+            Failure::Apply(ApplyError::EditedInvalid(issues)) => {
+                let mut lines = vec![
+                    "the file was edited directly and is now invalid; fix it, then try again:"
+                        .to_owned(),
+                ];
+                lines.extend(issues.iter().map(|i| format!("  {i}")));
+                lines.push("Nothing was logged or written.".to_owned());
+                (
+                    EXIT_VALIDATION,
+                    json!({
+                        "code": "EDITED_INVALID",
+                        "message": "the file was edited directly and is now invalid",
+                        "issues": issues,
                     }),
                     lines,
                 )

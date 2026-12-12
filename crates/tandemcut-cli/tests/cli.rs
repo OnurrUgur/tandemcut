@@ -65,10 +65,35 @@ fn new_then_validate() {
     assert!(out.status.success());
     assert_eq!(stdout(&out).trim(), "[]");
 
-    // Refuses to overwrite.
+    // Refuses to overwrite, and leaves the file and the folder as they were.
     let out = tandemcut(&dir.0, &["new", "film"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("already exists"));
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap(),
+        text
+    );
+    let names: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["film.tandem.json"], "no temporary file left behind");
+}
+
+#[test]
+fn new_refuses_paths() {
+    let dir = Scratch::new("new-paths");
+    for name in ["../film", "sub/film", "sub\\film", "..", "."] {
+        let out = tandemcut(&dir.0, &["new", name]);
+        assert!(!out.status.success(), "{name}");
+        assert!(
+            stderr(&out).contains("not a plain name"),
+            "{name}: {}",
+            stderr(&out)
+        );
+    }
+    assert!(!dir.0.parent().unwrap().join("film.tandem.json").exists());
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
 }
 
 #[test]

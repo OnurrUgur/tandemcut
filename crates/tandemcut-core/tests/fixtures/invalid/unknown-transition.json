@@ -38,7 +38,7 @@
         {
           "id": "c_2",
           "asset": "a_talk",
-          "start": 5,
+          "start": 4.8,
           "in": 10,
           "out": 12,
           "transition_in": {

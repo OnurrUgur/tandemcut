@@ -4,8 +4,9 @@
 //! - Known fields in their declared order, then unknown fields in their original order.
 //! - Two-space indent and a trailing newline.
 //! - An object or array that holds only plain values (no nested object or array) is written on one
-//!   line, `{ "x": 0.5, "y": 0.15 }`, when that line fits in [`LINE_WIDTH`] columns. Everything
-//!   else is one field or element per line.
+//!   line, `{ "x": 0.5, "y": 0.15 }`, when that line fits in [`LINE_WIDTH`] characters, counting
+//!   the indent, the key and a trailing comma. Characters, not bytes, so non-English text is not
+//!   broken earlier than English. Everything else is one field or element per line.
 //! - Numbers in their shortest form: a whole number is written without `.0` (`11`, not `11.0`).
 //!
 //! See decision D16 in `docs/decisions.md`.
@@ -26,20 +27,60 @@ pub fn to_canonical_string(project: &Project) -> String {
 
 /// Writes any JSON value in canonical form, with a trailing newline.
 pub fn value_to_canonical_string(value: &Value) -> String {
+    layout(value, Width::Current)
+}
+
+fn layout(value: &Value, width: Width) -> String {
     let mut out = String::new();
-    write_value(&mut out, value, 0, 0);
+    write_value(&mut out, value, width, 0, 0, 0);
     out.push('\n');
     out
+}
+
+/// How the width of a one-line object or array is counted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Width {
+    /// Characters, counting a trailing comma (#53).
+    Current,
+    /// Bytes, without the comma: the rule before #53. Only used to recognise `head` hashes that
+    /// files written by earlier builds carry.
+    Legacy,
 }
 
 /// The content hash stored in `head`: the first 16 hex characters of the SHA-256 of the canonical
 /// file without its `head` field.
 pub fn content_hash(project: &Project) -> String {
+    hash(project, Width::Current)
+}
+
+/// Whether the project's `head` names its content: hashed under the current layout, or under the
+/// layout before #53, which files written by earlier builds still carry until their next write.
+pub fn head_matches(project: &Project) -> bool {
+    head_names(project.head.as_deref(), project)
+}
+
+/// Whether `head` is the content hash of `project`, under either layout (see [`head_matches`]).
+pub fn head_names(head: Option<&str>, project: &Project) -> bool {
+    head.is_some_and(|head| head == content_hash(project) || head == hash(project, Width::Legacy))
+}
+
+/// Test hook: the file an earlier build (before #53) would have written for `project`, with its
+/// `head`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn legacy_file_for_tests(project: &Project) -> String {
+    let mut project = project.clone();
+    project.head = Some(hash(&project, Width::Legacy));
+    let value = serde_json::to_value(&project).expect("a project always serializes to JSON");
+    layout(&value, Width::Legacy)
+}
+
+fn hash(project: &Project, width: Width) -> String {
     let mut value = serde_json::to_value(project).expect("a project always serializes to JSON");
     if let Value::Object(map) = &mut value {
         map.shift_remove("head");
     }
-    let digest = Sha256::digest(value_to_canonical_string(&value).as_bytes());
+    let digest = Sha256::digest(layout(&value, width).as_bytes());
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -61,14 +102,30 @@ pub fn normalize_numbers(value: &mut Value) {
     }
 }
 
-/// `prefix` is the number of columns already used on the current line (indent and key).
-fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize) {
+/// `prefix` is the number of characters already on the current line (indent and key); `tail` is
+/// the number that will follow the value on the same line (1 for a comma).
+fn write_value(
+    out: &mut String,
+    value: &Value,
+    width: Width,
+    indent: usize,
+    prefix: usize,
+    tail: usize,
+) {
+    let fits = |line: &str| match width {
+        Width::Current => prefix + line.chars().count() + tail <= LINE_WIDTH,
+        Width::Legacy => prefix + line.len() <= LINE_WIDTH,
+    };
+    let len = |key: &str| match width {
+        Width::Current => key.chars().count(),
+        Width::Legacy => key.len(),
+    };
     match value {
         Value::Object(map) if map.is_empty() => out.push_str("{}"),
         Value::Array(items) if items.is_empty() => out.push_str("[]"),
         Value::Object(map) => {
             if let Some(line) = inline(value)
-                && prefix + line.len() <= LINE_WIDTH
+                && fits(&line)
             {
                 out.push_str(&line);
                 return;
@@ -80,7 +137,8 @@ fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize) {
                 let key = string(key);
                 out.push_str(&key);
                 out.push_str(": ");
-                write_value(out, item, inner, inner + key.len() + 2);
+                let comma = usize::from(i + 1 < map.len());
+                write_value(out, item, width, inner, inner + len(&key) + 2, comma);
                 if i + 1 < map.len() {
                     out.push(',');
                 }
@@ -91,7 +149,7 @@ fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize) {
         }
         Value::Array(items) => {
             if let Some(line) = inline(value)
-                && prefix + line.len() <= LINE_WIDTH
+                && fits(&line)
             {
                 out.push_str(&line);
                 return;
@@ -100,7 +158,8 @@ fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize) {
             let inner = indent + 2;
             for (i, item) in items.iter().enumerate() {
                 push_indent(out, inner);
-                write_value(out, item, inner, inner);
+                let comma = usize::from(i + 1 < items.len());
+                write_value(out, item, width, inner, inner, comma);
                 if i + 1 < items.len() {
                     out.push(',');
                 }
@@ -208,6 +267,33 @@ mod tests {
         let v = json!({ "a": { "text": long } });
         let out = value_to_canonical_string(&v);
         assert!(out.contains("\"a\": {\n    \"text\""), "{out}");
+    }
+
+    /// The width counts characters and the trailing comma (#53).
+    #[test]
+    fn width_counts_characters_and_the_comma() {
+        // `  "a": ` is 7 characters, so a 93-character value fills the line exactly.
+        let fill = |text: &str, pad: usize| {
+            let used = format!("{{ \"t\": \"{text}\" }}").chars().count();
+            format!("{text}{}", "x".repeat(pad - used))
+        };
+        let last = fill("Şöğüç", 93);
+        let v = json!({ "a": { "t": last } });
+        assert!(
+            value_to_canonical_string(&v).contains("\"a\": { \"t\""),
+            "fits: Turkish counts as characters"
+        );
+        let v = json!({ "a": { "t": last }, "b": 1 });
+        assert!(
+            value_to_canonical_string(&v).contains("\"a\": {\n"),
+            "one more for the comma breaks it"
+        );
+        let shorter = fill("Şöğüç", 92);
+        let v = json!({ "a": { "t": shorter }, "b": 1 });
+        assert!(
+            value_to_canonical_string(&v).contains("\"a\": { \"t\""),
+            "with the comma it fits"
+        );
     }
 
     #[test]

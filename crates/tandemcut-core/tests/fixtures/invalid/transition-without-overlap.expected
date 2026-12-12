@@ -1,0 +1,1 @@
+$.tracks[0].clips[1].transition_in: clip c_2 has a transition_in but does not overlap clip c_1, so there is nothing to blend; start it 1.5 s earlier, at 4.5

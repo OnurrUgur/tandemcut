@@ -1,0 +1,1 @@
+$.tracks[0].clips[2].in: clip c_5 shows an image, which has no source time; remove "in" and "out" and give "duration"

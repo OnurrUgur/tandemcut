@@ -97,7 +97,7 @@ fn undo_an_agent_change_after_an_unrelated_human_change() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
@@ -129,14 +129,14 @@ fn undo_an_agent_change_after_an_unrelated_human_change() {
     assert_eq!(undo.args, json!({"id": "c_1", "out": 11}));
     assert_eq!(
         Value::Object(undo.pre.clone()),
-        json!({"clips.c_1.out": 9.4})
+        json!({"clips.c_1.out": 10.9})
     );
     assert_eq!(
         summaries(&path),
         [
-            "#1 trimmed c_1 (out 11 → 9.4) [undone]",
+            "#1 trimmed c_1 (out 11 → 10.9) [undone]",
             "#2 changed c_3 (opacity 1 → 0.5)",
-            "#3 undid #1: trimmed c_1 (out 9.4 → 11)",
+            "#3 undid #1: trimmed c_1 (out 10.9 → 11)",
         ]
     );
 }
@@ -150,14 +150,14 @@ fn undo_after_the_human_changed_the_same_field_is_a_conflict() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
         .unwrap();
     app.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.8}}),
         )],
         1,
     )
@@ -173,8 +173,8 @@ fn undo_after_the_human_changed_the_same_field_is_a_conflict() {
         panic!("expected a conflict, got {err}");
     };
     assert_eq!(conflict.mismatches[0].path, "clips.c_1.out");
-    assert_eq!(conflict.mismatches[0].expected, json!(9.4));
-    assert_eq!(conflict.mismatches[0].found, json!(10));
+    assert_eq!(conflict.mismatches[0].expected, json!(10.9));
+    assert_eq!(conflict.mismatches[0].found, json!(10.8));
     assert_eq!(conflict.theirs.len(), 1);
     assert_eq!(conflict.theirs[0].by, "human:app");
 
@@ -196,7 +196,7 @@ fn undo_a_whole_agent_session_in_one_step() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
@@ -220,7 +220,7 @@ fn undo_a_whole_agent_session_in_one_step() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.75}}),
             )],
             4,
         )
@@ -263,7 +263,7 @@ fn a_session_that_undid_its_own_change_is_undone_as_a_whole() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
@@ -295,7 +295,7 @@ fn undo_steps_back_and_redo_steps_forward() {
     let mut s = Session::open(&path, Actor::Cli).unwrap();
     s.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
         )],
         0,
     )
@@ -314,7 +314,7 @@ fn undo_steps_back_and_redo_steps_forward() {
     assert_eq!(clip_field(&path, "c_3", "opacity"), json!(1));
 
     s.redo().unwrap(); // the trim again
-    assert_eq!(clip_field(&path, "c_1", "out"), json!(9.4));
+    assert_eq!(clip_field(&path, "c_1", "out"), json!(10.9));
     assert_eq!(clip_field(&path, "c_3", "opacity"), json!(1));
     s.redo().unwrap(); // then the opacity
     assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.5));
@@ -327,11 +327,11 @@ fn undo_steps_back_and_redo_steps_forward() {
     assert_eq!(
         summaries(&path),
         [
-            "#1 trimmed c_1 (out 11 → 9.4)",
+            "#1 trimmed c_1 (out 11 → 10.9)",
             "#2 changed c_3 (opacity 1 → 0.5) [undone]",
             "#3 undid #2: changed c_3 (opacity 0.5 → 1)",
-            "#4 undid #1: trimmed c_1 (out 9.4 → 11) [undone]",
-            "#5 redid #1: trimmed c_1 (out 11 → 9.4)",
+            "#4 undid #1: trimmed c_1 (out 10.9 → 11) [undone]",
+            "#5 redid #1: trimmed c_1 (out 11 → 10.9)",
             "#6 redid #2: changed c_3 (opacity 1 → 0.5) [undone]",
             "#7 undid #2: changed c_3 (opacity 0.5 → 1)",
         ]
@@ -345,7 +345,7 @@ fn redo_only_while_nothing_else_changed() {
     let mut s = Session::open(&path, Actor::Cli).unwrap();
     s.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
         )],
         0,
     )
@@ -373,7 +373,7 @@ fn a_batch_is_undone_whole_or_not_at_all() {
     claude
         .apply(
             vec![
-                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}})),
+                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}})),
                 op(json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}})),
             ],
             0,
@@ -429,36 +429,311 @@ fn removed_clips_come_back_under_their_own_id() {
     assert_eq!(clip_field(&path, "c_3", "opacity"), Value::Null);
 }
 
+/// A direct edit is logged with its patch, so undo takes it back and redo puts it again, and it
+/// no longer blocks undoing older changes that touch other things (#25).
 #[test]
-fn a_direct_edit_cannot_be_undone_and_blocks_older_undos() {
+fn a_direct_edit_is_undone_and_redone() {
     let dir = Scratch::new("external");
     let path = dir.example();
     let mut s = Session::open(&path, agent()).unwrap();
     s.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
         )],
         0,
     )
     .unwrap();
+    let before = read_file(&path).unwrap();
     let text = std::fs::read_to_string(&path)
         .unwrap()
         .replace("\"opacity\": 1", "\"opacity\": 0.9");
     std::fs::write(&path, text).unwrap();
 
     let mut cli = Session::open(&path, Actor::Cli).unwrap();
-    // Opening logs the direct edit as #2.
+    // Opening logs the direct edit as #2; undo takes it back exactly.
+    assert_eq!(records(&path)[1].op, "external_edit");
+    let undone = cli.undo(Selector::Last(None)).unwrap();
+    assert_eq!(undone.rev, 3);
+    assert_eq!(
+        without_rev(read_file(&path).unwrap()),
+        without_rev(before.clone())
+    );
+    let log = records(&path);
+    assert_eq!((log[2].op.as_str(), log[2].undoes), ("patch", Some(2)));
+
+    // Redo puts the edit back, by the same patch.
+    cli.redo().unwrap();
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.9));
+
+    // The agent's older trim touches something else, so it can still be undone.
+    cli.undo(by_agent()).unwrap();
+    assert_eq!(clip_field(&path, "c_1", "out"), json!(11));
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.9));
+}
+
+/// Undoing a direct edit expects the values it left; if something changed them since, the undo
+/// is a conflict and nothing is written.
+#[test]
+fn undoing_a_direct_edit_conflicts_with_later_changes_to_the_same_values() {
+    let dir = Scratch::new("external-conflict");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"opacity\": 1", "\"opacity\": 0.9");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+
+    let err = s.undo(Selector::Rev(1)).unwrap_err();
+    let ApplyError::Conflict(c) = &err else {
+        panic!("expected a conflict, got {err}");
+    };
+    assert_eq!(c.mismatches[0].path, "/tracks/1/clips/0/opacity");
+    assert_eq!(c.mismatches[0].expected, json!(0.9));
+    assert_eq!(c.mismatches[0].found, json!(0.5));
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.5));
+}
+
+/// Without the copy of the last logged state, a direct edit is logged without a patch: it
+/// cannot be undone, and it blocks undoing anything older that it may have touched.
+#[test]
+fn a_direct_edit_without_a_copy_cannot_be_undone() {
+    let dir = Scratch::new("external-no-copy");
+    let path = dir.example();
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
+        )],
+        0,
+    )
+    .unwrap();
+    std::fs::remove_file(log::last_path(&path)).unwrap();
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"opacity\": 1", "\"opacity\": 0.9");
+    std::fs::write(&path, text).unwrap();
+
+    let mut cli = Session::open(&path, Actor::Cli).unwrap();
     let err = cli.undo(Selector::Last(None)).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "the newest change (#2) is a direct edit of the file, which cannot be undone yet (#25)"
+        "the newest change (#2) is a direct edit of the file made when no copy of the last saved state was kept, so it cannot be undone"
     );
     let err = cli.undo(by_agent()).unwrap_err();
     assert!(
         matches!(&err, ApplyError::Conflict(c) if c.external_edit),
         "{err}"
     );
-    assert_eq!(clip_field(&path, "c_1", "out"), json!(9.4));
+    assert_eq!(clip_field(&path, "c_1", "out"), json!(10.9));
+}
+
+/// Writes `edit` applied to the file's JSON, as a person editing it by hand would.
+fn hand_edit(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    edit(&mut value);
+    std::fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+}
+
+/// A direct edit names clips by their place in the list. Removing `c_1` by hand rewrites the
+/// first clip into `c_2`; undoing that edit after a later change to `c_2` must not move the change
+/// onto the clip that comes back (#57 review).
+#[test]
+fn undoing_a_direct_removal_does_not_move_a_later_change_to_another_clip() {
+    let dir = Scratch::new("external-shift");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.remove(0);
+        clips[0].as_object_mut().unwrap().remove("transition_in");
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_2", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let err = s.undo(Selector::Rev(1)).unwrap_err();
+    assert!(matches!(err, ApplyError::Conflict(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(clip_field(&path, "c_2", "volume"), json!(0.5));
+}
+
+/// The same direct removal can still be undone when later changes are elsewhere; `c_1` comes back
+/// as it was and `c_2` keeps what happened to it.
+#[test]
+fn undoing_a_direct_removal_after_an_unrelated_change() {
+    let dir = Scratch::new("external-shift-ok");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    let c1 = clip_field(&path, "c_1", "out");
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.remove(0);
+        clips[0].as_object_mut().unwrap().remove("transition_in");
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    s.undo(Selector::Rev(1)).unwrap();
+    assert_eq!(clip_field(&path, "c_1", "out"), c1);
+    assert_eq!(clip_field(&path, "c_2", "start"), json!(7.5));
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.5));
+}
+
+/// Undoes the direct edit logged as #1 and checks it is a conflict that writes nothing.
+fn undo_of_the_edit_conflicts(s: &mut Session, path: &Path) {
+    let before = std::fs::read_to_string(path).unwrap();
+    let err = s.undo(Selector::Rev(1)).unwrap_err();
+    assert!(matches!(err, ApplyError::Conflict(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+}
+
+/// A copy of clip `c_1` under another ID, later on the timeline.
+fn talk_clip(id: &str, start: f64) -> Value {
+    json!({"id": id, "asset": "a_talk", "start": start, "in": 3.2, "out": 11})
+}
+
+/// Two clips added at the end by hand: the patch's undo removes the same place twice, so the
+/// second clip must be pinned too (#57 re-review).
+#[test]
+fn undoing_two_appended_clips_conflicts_with_a_later_change_to_the_second() {
+    let dir = Scratch::new("external-append");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.push(talk_clip("n_1", 30.0));
+        clips.push(talk_clip("n_2", 40.0));
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "n_2", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    undo_of_the_edit_conflicts(&mut s, &path);
+    assert_eq!(clip_field(&path, "n_2", "volume"), json!(0.5));
+}
+
+/// The same two appended clips can be undone when later changes are elsewhere.
+#[test]
+fn undoing_two_appended_clips_after_an_unrelated_change() {
+    let dir = Scratch::new("external-append-ok");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.push(talk_clip("n_1", 30.0));
+        clips.push(talk_clip("n_2", 40.0));
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    s.undo(Selector::Rev(1)).unwrap();
+    assert_eq!(clip_field(&path, "n_1", "start"), Value::Null);
+    assert_eq!(clip_field(&path, "n_2", "start"), Value::Null);
+    assert_eq!(clip_field(&path, "c_5", "volume"), json!(0.5));
+}
+
+/// Two clips put in front of a clip by hand shift it; a later change to it must not be lost.
+#[test]
+fn undoing_two_clips_inserted_in_front_conflicts_with_a_later_change_to_a_shifted_clip() {
+    let dir = Scratch::new("external-front");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][4]["clips"].as_array_mut().unwrap();
+        for (k, id) in ["n_1", "n_2"].into_iter().enumerate() {
+            let mut clip = clips[0].clone();
+            clip["id"] = json!(id);
+            clip["start"] = json!(30.0 + 20.0 * k as f64);
+            clips.insert(k, clip);
+        }
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    undo_of_the_edit_conflicts(&mut s, &path);
+    assert_eq!(clip_field(&path, "c_5", "volume"), json!(0.5));
+}
+
+/// Two markers added by hand, one of them removed since: the undo is a conflict, not a patch
+/// that fails to apply.
+#[test]
+fn undoing_two_added_markers_after_one_was_removed_is_a_conflict() {
+    let dir = Scratch::new("external-markers");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let markers = v["markers"].as_array_mut().unwrap();
+        markers.push(json!({"id": "m_8", "time": 3}));
+        markers.push(json!({"id": "m_9", "time": 5}));
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(json!({"op": "remove_marker", "args": {"id": "m_9"}}))],
+        1,
+    )
+    .unwrap();
+    undo_of_the_edit_conflicts(&mut s, &path);
+}
+
+/// A direct edit belongs to no session, so undoing the session that noticed it keeps it.
+#[test]
+fn undoing_a_session_keeps_a_direct_edit_it_noticed() {
+    let dir = Scratch::new("external-session");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| v["tracks"][0]["name"] = json!("Edited by hand"));
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "add_marker", "args": {"marker": {"time": 1}}}),
+        )],
+        1,
+    )
+    .unwrap();
+    let log = records(&path);
+    assert_eq!(
+        (log[0].op.as_str(), log[0].session.as_deref()),
+        ("external_edit", None)
+    );
+
+    let id = s.id().to_owned();
+    s.undo(Selector::Session(id)).unwrap();
+    let project = read_file(&path).unwrap();
+    assert_eq!(project.tracks[0].name.as_deref(), Some("Edited by hand"));
+    assert!(project.markers.iter().flatten().all(|m| m.time != 1.0));
 }
 
 #[test]

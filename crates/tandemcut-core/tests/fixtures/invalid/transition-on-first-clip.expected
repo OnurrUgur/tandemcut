@@ -1,0 +1,1 @@
+$.tracks[0].clips[0].transition_in: clip c_1 is the first clip on track t_main, so its transition_in has nothing to blend with; remove it or use fade_in

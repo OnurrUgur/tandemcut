@@ -10,11 +10,12 @@ pub mod model;
 pub mod ops;
 pub mod session;
 pub mod srt;
+pub mod summary;
 pub mod validate;
 
 pub use canonical::{content_hash, to_canonical_string};
 pub use history::{ActorFilter, Change, Selector};
-pub use load::{LoadError, parse, read_file, write_file};
+pub use load::{LoadError, parse, read_file, write_file, write_new_file};
 pub use log::{Actor, Record};
 pub use model::*;
 pub use ops::{Op, OpError};

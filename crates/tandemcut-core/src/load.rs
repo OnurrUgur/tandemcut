@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::canonical::to_canonical_string;
+use crate::canonical::{normalize_numbers, to_canonical_string};
 use crate::model::{FORMAT_VERSION, Project};
 use crate::validate::Issue;
 
@@ -44,10 +44,14 @@ impl LoadError {
 
 /// Parses a project from JSON text: checks the format version, migrates older formats, then reads
 /// the typed project. Errors carry the JSON path of the field that failed.
+///
+/// A whole number written as a float (`"rev": 17.0`, `"width": 1080.0`) is read as the whole
+/// number, because agents often write `.0`; the canonical writer then drops the `.0`.
 pub fn parse(text: &str) -> Result<Project, LoadError> {
-    let value: Value = serde_json::from_str(text).map_err(|e| {
+    let mut value: Value = serde_json::from_str(text).map_err(|e| {
         LoadError::Invalid(Issue::new("$", "NOT_JSON", format!("not valid JSON: {e}")))
     })?;
+    normalize_numbers(&mut value);
     let value = migrate(check_version(value)?);
     serde_path_to_error::deserialize(value).map_err(|e| {
         let path = json_path(&e.path().to_string());
@@ -71,8 +75,52 @@ pub fn write_file(path: &Path, project: &Project) -> std::io::Result<()> {
     write_atomic(path, to_canonical_string(project).as_bytes())
 }
 
+/// Writes a new project file and fails with [`std::io::ErrorKind::AlreadyExists`] if `path`
+/// exists, even when another process creates it at the same moment. The file appears whole.
+pub fn write_new_file(path: &Path, project: &Project) -> std::io::Result<()> {
+    let bytes = to_canonical_string(project);
+    let (dir, tmp) = temp_path(path)?;
+    let result = (|| {
+        write_synced(&tmp, bytes.as_bytes())?;
+        // A hard link never replaces an existing file, unlike a rename, so there is no window
+        // between "does it exist?" and "write it" in which another file could be overwritten.
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            // Some file systems have no hard links; create the file exclusively instead.
+            Err(_) => {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)?;
+                file.write_all(bytes.as_bytes())?;
+                file.sync_all()?;
+            }
+        }
+        sync_dir(dir);
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
 /// Writes bytes to `path` through a temporary file and a rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (dir, tmp) = temp_path(path)?;
+    let result = (|| {
+        write_synced(&tmp, bytes)?;
+        fs::rename(&tmp, path)?;
+        sync_dir(dir);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The folder of `path` and a temporary file name next to it.
+fn temp_path(path: &Path) -> std::io::Result<(&Path, PathBuf)> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -85,24 +133,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         name.to_string_lossy(),
         std::process::id()
     ));
-    let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        // Make the rename itself durable where the platform allows syncing a folder.
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    Ok((dir, tmp))
 }
 
-/// Accepts format `0.x`; a newer major version is refused with a clear message.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Makes a rename or link durable where the platform allows syncing a folder.
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Accepts format `0.x`. A newer version, written `"1.0"` or just `"1"`, is refused with a message
+/// that says to update TandemCut.
 fn check_version(value: Value) -> Result<Value, LoadError> {
     let version = match value.get("tandemcut") {
         Some(Value::String(v)) => v.clone(),
@@ -128,11 +176,18 @@ fn check_version(value: Value) -> Result<Value, LoadError> {
             )));
         }
     };
-    let major = version
-        .split('.')
-        .next()
+    let parts: Vec<&str> = version.split('.').collect();
+    let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let major = parts
+        .first()
+        .filter(|m| number(m))
         .and_then(|m| m.parse::<u64>().ok())
-        .filter(|_| version.split('.').count() == 2)
+        // `"0.1"`, or a newer major alone such as `"1"` (`"0"` alone is not a version).
+        .filter(|&m| match parts.len() {
+            2 => number(parts[1]),
+            1 => m > 0,
+            _ => false,
+        })
         .ok_or_else(|| {
             LoadError::Invalid(Issue::new(
                 "$.tandemcut",

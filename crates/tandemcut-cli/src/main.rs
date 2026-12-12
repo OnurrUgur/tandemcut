@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand};
 use tandemcut_core::{Issue, Preset, Project};
 
 mod edit;
 mod history;
+mod summary;
 mod time;
 
-use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, SubsCmd, TrackCmd};
+use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
 
 /// TandemCut: a video editor where you and your AI agent edit the same project.
 ///
@@ -60,6 +61,12 @@ enum Command {
         after_help = "Examples:\n  tandemcut log\n  tandemcut log --by agent --last 5\n  tandemcut log --json\n\nTimes are UTC."
     )]
     Log(history::LogArgs),
+    /// Show what is in the project: each track's clips with their times and files, captions,
+    /// gaps and overlaps, markers and the last changes. Changes nothing.
+    #[command(
+        after_help = "Examples:\n  tandemcut summary\n  tandemcut summary --json\n\nTimes are m:ss.mmm on the timeline; \"at\" is the part of the source file used. A long track shows its first and last clips; --json lists every clip, with times in seconds."
+    )]
+    Summary(summary::SummaryArgs),
     /// Take back a change: the newest one, the newest by an author, one batch, one change, or a
     /// whole session. If a later change touched the same things, nothing changes (exit 3).
     #[command(
@@ -103,6 +110,16 @@ enum Command {
         #[command(flatten)]
         opts: EditOpts,
     },
+    /// Change the output size, frame rate or background color.
+    #[command(
+        after_help = "Examples:\n  tandemcut settings --preset horizontal\n  tandemcut settings --fps 25 --background \"#101010\"\n\nChanging the size keeps every clip on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it."
+    )]
+    Settings {
+        #[command(flatten)]
+        cmd: SettingsCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
     /// Apply a list of operations from a JSON file as one change (one undo step).
     #[command(
         after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
@@ -113,23 +130,6 @@ enum Command {
         #[command(flatten)]
         opts: EditOpts,
     },
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum PresetArg {
-    Vertical,
-    Horizontal,
-    Square,
-}
-
-impl From<PresetArg> for Preset {
-    fn from(p: PresetArg) -> Preset {
-        match p {
-            PresetArg::Vertical => Preset::Vertical,
-            PresetArg::Horizontal => Preset::Horizontal,
-            PresetArg::Square => Preset::Square,
-        }
-    }
 }
 
 const COMPLETIONS_HELP: &str = "\
@@ -179,7 +179,9 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Track { cmd, opts } => Ok(edit_run(Edit::Track(cmd), &opts)),
         Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
         Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
+        Command::Settings { cmd, opts } => Ok(edit_run(Edit::Settings(cmd), &opts)),
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
+        Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
@@ -199,17 +201,27 @@ fn new(name: &str, preset: Preset, fps: f64) -> Result<ExitCode> {
     if name.is_empty() {
         bail!("the project name cannot be empty");
     }
-    let path = PathBuf::from(format!("{name}.tandem.json"));
-    if path.exists() {
-        bail!("{} already exists; pick another name", path.display());
+    // A project is created in the current folder; `cd` there first. This keeps `new ../x` from
+    // writing somewhere unexpected and keeps asset paths relative to where the agent works.
+    if name.contains(['/', '\\']) || name == "." || name == ".." {
+        bail!(
+            "{name:?} is not a plain name: projects are created in the current folder. \
+             `cd` to the folder first, then run `tandemcut new <name>`"
+        );
     }
+    let path = PathBuf::from(format!("{name}.tandem.json"));
     let project = Project::new(preset, fps);
     let issues = tandemcut_core::validate(&project);
     if let Some(issue) = issues.first() {
         bail!("{issue}");
     }
-    tandemcut_core::write_file(&path, &project)
-        .with_context(|| format!("cannot write {}", path.display()))?;
+    match tandemcut_core::write_new_file(&path, &project) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} already exists; pick another name", path.display());
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot write {}", path.display())),
+    }
     let (w, h) = preset.size();
     println!("Created {} ({w}x{h}, {fps} fps).", path.display());
     Ok(ExitCode::SUCCESS)

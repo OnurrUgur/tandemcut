@@ -153,12 +153,10 @@ impl<'a> View<'a> {
         self.depth(record) % 2 == 1
     }
 
-    /// Can be taken back: live, and has a stored inverse.
+    /// Can be taken back: live, and has a stored inverse. A direct edit has one when it was
+    /// logged with its patch (#25).
     fn undoable(&self, record: &Record) -> bool {
-        record.inv.is_some()
-            && record.op != EXTERNAL_EDIT
-            && record.op != ABORTED
-            && !self.cancelled.contains(&record.rev)
+        record.inv.is_some() && record.op != ABORTED && !self.cancelled.contains(&record.rev)
     }
 
     /// Batches, newest first, each with its records newest first.
@@ -200,9 +198,12 @@ impl<'a> View<'a> {
                         None => "nothing to undo".to_owned(),
                     });
                 };
-                if batch.iter().any(|r| r.op == EXTERNAL_EDIT) {
+                if batch
+                    .iter()
+                    .any(|r| r.op == EXTERNAL_EDIT && r.inv.is_none())
+                {
                     return Err(format!(
-                        "the newest change (#{}) is a direct edit of the file, which cannot be undone yet (#25)",
+                        "the newest change (#{}) is a direct edit of the file made when no copy of the last saved state was kept, so it cannot be undone",
                         batch[0].rev
                     ));
                 }
@@ -224,9 +225,9 @@ impl<'a> View<'a> {
                 let Some(&record) = self.by_rev.get(rev) else {
                     return Err(format!("no change #{rev} in the log"));
                 };
-                if record.op == EXTERNAL_EDIT {
+                if record.op == EXTERNAL_EDIT && record.inv.is_none() {
                     return Err(format!(
-                        "#{rev} is a direct edit of the file, which cannot be undone yet (#25)"
+                        "#{rev} is a direct edit of the file made when no copy of the last saved state was kept, so it cannot be undone"
                     ));
                 }
                 if self.undoable(record) {
@@ -308,7 +309,14 @@ impl<'a> View<'a> {
 fn describe(record: &Record) -> String {
     let args = &record.args;
     let verb = match record.op.as_str() {
-        EXTERNAL_EDIT => return "edited the file directly".to_owned(),
+        // A direct edit, or the patch that undoes or redoes one.
+        EXTERNAL_EDIT | "patch" => {
+            return match args["patch"].as_array().map(Vec::len) {
+                Some(1) => "edited the file directly (1 change)".to_owned(),
+                Some(n) => format!("edited the file directly ({n} changes)"),
+                None => "edited the file directly".to_owned(),
+            };
+        }
         ABORTED => {
             let revs: Vec<String> = args["revs"]
                 .as_array()
