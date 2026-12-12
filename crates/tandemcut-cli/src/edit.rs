@@ -17,7 +17,7 @@ use tandemcut_core::{
     Actor, ApplyError, Issue, Op, Preset, Project, Record, Session, TrackKind, srt,
 };
 
-use crate::time::{format_time, parse_time};
+use tandemcut_core::time::{format_time, parse_time};
 
 pub const EXIT_INVALID_INPUT: u8 = 1;
 pub const EXIT_VALIDATION: u8 = 2;

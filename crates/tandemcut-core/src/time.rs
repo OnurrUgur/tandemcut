@@ -1,4 +1,4 @@
-//! Times on the command line: `62.5`, `1:02.5` and `1:01:02.5` are all accepted, and times are
+//! Times for people and agents: `62.5`, `1:02.5` and `1:01:02.5` are all accepted, and times are
 //! printed as `m:ss.mmm` (with hours only when needed), which people and agents read faster than
 //! plain seconds. The project file itself always stores seconds as numbers.
 

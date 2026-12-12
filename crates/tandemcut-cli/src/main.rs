@@ -12,7 +12,6 @@ use tandemcut_core::{Issue, Preset, Project};
 mod edit;
 mod history;
 mod summary;
-mod time;
 
 use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
 
@@ -67,6 +66,15 @@ enum Command {
         after_help = "Examples:\n  tandemcut summary\n  tandemcut summary --json\n\nTimes are m:ss.mmm on the timeline; \"at\" is the part of the source file used. A long track shows its first and last clips; --json lists every clip, with times in seconds."
     )]
     Summary(summary::SummaryArgs),
+    /// Serve every edit as a tool to an MCP client, such as Claude Code, over stdin and stdout.
+    #[command(
+        after_help = "Example (Claude Code):\n  claude mcp add tandemcut -- tandemcut mcp\n\nThe server works on --project, or on the only *.tandem.json in the folder it starts in; the agent can also call open_project or new_project. Changes are logged as agent:<client name>, or TANDEMCUT_ACTOR when set."
+    )]
+    Mcp {
+        /// The project file. Default: the only *.tandem.json in the current folder.
+        #[arg(long, value_name = "FILE")]
+        project: Option<PathBuf>,
+    },
     /// Take back a change: the newest one, the newest by an author, one batch, one change, or a
     /// whole session. If a later change touched the same things, nothing changes (exit 3).
     #[command(
@@ -183,9 +191,29 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),
+        Command::Mcp { project } => mcp(project),
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
     }
+}
+
+/// `tandemcut mcp`: stdout carries the protocol, so nothing else may print there.
+fn mcp(project: Option<PathBuf>) -> Result<ExitCode> {
+    let actor = match std::env::var("TANDEMCUT_ACTOR") {
+        Ok(s) if !s.is_empty() => Some(
+            s.parse()
+                .map_err(|e: String| anyhow::anyhow!("TANDEMCUT_ACTOR: {e}"))?,
+        ),
+        _ => None,
+    };
+    let dir = std::env::current_dir().context("cannot read the current folder")?;
+    let project = project.map(|p| dir.join(p));
+    tandemcut_mcp::run_stdio(tandemcut_mcp::Options {
+        dir,
+        project,
+        actor,
+    })?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn here() -> Result<PathBuf> {
@@ -263,32 +291,5 @@ fn validate(file: Option<PathBuf>, json: bool) -> Result<ExitCode> {
 
 /// The single `*.tandem.json` in `dir`, or a clear error when there are none or several.
 fn find_project(dir: &Path) -> Result<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| format!("cannot list {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .map(|p| p.strip_prefix("./").map(Path::to_path_buf).unwrap_or(p))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".tandem.json"))
-        })
-        .collect();
-    found.sort();
-    match found.len() {
-        0 => bail!(
-            "no *.tandem.json file in this folder. Give the file, or create one with `tandemcut new <name>`"
-        ),
-        1 => Ok(found.remove(0)),
-        _ => {
-            let names: Vec<String> = found
-                .iter()
-                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .collect();
-            bail!(
-                "several project files in this folder ({}); give the one to use",
-                names.join(", ")
-            )
-        }
-    }
+    tandemcut_core::find_project(dir).map_err(anyhow::Error::msg)
 }
