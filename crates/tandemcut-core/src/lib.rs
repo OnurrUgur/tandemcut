@@ -10,6 +10,7 @@ pub mod model;
 pub mod ops;
 pub mod session;
 pub mod srt;
+pub mod summary;
 pub mod validate;
 
 pub use canonical::{content_hash, to_canonical_string};

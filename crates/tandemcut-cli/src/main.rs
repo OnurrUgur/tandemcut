@@ -11,6 +11,7 @@ use tandemcut_core::{Issue, Preset, Project};
 
 mod edit;
 mod history;
+mod summary;
 mod time;
 
 use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, SubsCmd, TrackCmd};
@@ -60,6 +61,12 @@ enum Command {
         after_help = "Examples:\n  tandemcut log\n  tandemcut log --by agent --last 5\n  tandemcut log --json\n\nTimes are UTC."
     )]
     Log(history::LogArgs),
+    /// Show what is in the project: each track's clips with their times and files, captions,
+    /// gaps and overlaps, markers and the last changes. Changes nothing.
+    #[command(
+        after_help = "Examples:\n  tandemcut summary\n  tandemcut summary --json\n\nTimes are m:ss.mmm on the timeline; \"at\" is the part of the source file used. A long track shows its first and last clips; --json lists every clip, with times in seconds."
+    )]
+    Summary(summary::SummaryArgs),
     /// Take back a change: the newest one, the newest by an author, one batch, one change, or a
     /// whole session. If a later change touched the same things, nothing changes (exit 3).
     #[command(
@@ -180,6 +187,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
         Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
+        Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
