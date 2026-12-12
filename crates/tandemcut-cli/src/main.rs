@@ -149,6 +149,7 @@ fn find_project(dir: &Path) -> Result<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("cannot list {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
+        .map(|p| p.strip_prefix("./").map(Path::to_path_buf).unwrap_or(p))
         .filter(|p| {
             p.is_file()
                 && p.file_name()
