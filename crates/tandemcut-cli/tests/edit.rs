@@ -795,6 +795,8 @@ fn a_save_from_an_older_revision_keeps_later_changes_or_says_what_clashed() {
         "{err}"
     );
     assert!(err.contains("Reload the file in your editor"), "{err}");
+    assert!(err.contains("kept next to it as .film."), "{err}");
+    assert!(!err.contains("<name>"), "{err}");
     assert_eq!(log_lines(&dir.0).len(), before);
 }
 
@@ -859,6 +861,13 @@ fn subtitles_can_be_shifted_earlier() {
         stderr(&out),
         "error: --offset -0:02.500 would move cue 1 (at 0:02.000) before the start of the timeline\n"
     );
+
+    // A negative offset in minutes and seconds, without `=`.
+    ok(&dir.0, &["subs", "import", "talk.srt", "--offset", "-0:02"]);
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(file["tracks"][1]["captions"][0]["start"], json!(0));
 }
 
 #[test]

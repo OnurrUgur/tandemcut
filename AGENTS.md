@@ -55,7 +55,10 @@ libx265 or OpenH264.
 - Sign your changes: `export TANDEMCUT_ACTOR=agent:<your name>`. Unsigned changes are logged as
   `cli`, which `--by agent` and `--by human` both leave out.
 - Group your work: `export TANDEMCUT_SESSION=<an ID per task>`. Every command then logs into that
-  session, and `tandemcut undo --session <ID>` takes the whole task back in one step.
+  session, and `tandemcut undo --session <ID>` takes the whole task back in one step. The ID is
+  used as given (1 to 64 characters, no spaces), so pick a name of your own, such as
+  `claude-trim-intro`: an ID another editor already logs under (the app's, or an MCP
+  connection's) joins its session, and an undo by session then takes back both.
 - Editing the JSON with your own file tools is fine: the next command logs it as a direct edit by
   `external` and builds on it. Run `tandemcut validate` afterwards.
 - The author name is not authenticated. Any program on the computer can write `human:app` or

@@ -496,4 +496,6 @@ async fn a_save_from_an_older_revision_that_clashes_tells_the_agent_to_ask_the_p
         said.contains("tell the person to reload the file"),
         "{said}"
     );
+    assert!(said.contains("next to the file as .film."), "{said}");
+    assert!(!said.contains("<name>"), "{said}");
 }

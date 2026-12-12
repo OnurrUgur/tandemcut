@@ -805,7 +805,15 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
         .collect();
     let message = ApplyError::Conflict(c.clone()).to_string();
     let stale_save = c.op == tandemcut_core::log::EXTERNAL_EDIT;
-    let mut lines = vec![if stale_save {
+    // Saved at a revision the log cannot rebuild: what the person changed is unknown.
+    let unknown_base = stale_save && matches!(c.mismatches.as_slice(), [m] if m.path == "rev");
+    let mut lines = vec![if unknown_base {
+        format!(
+            "CONFLICT: the person saved the file from revision {}, which the log cannot rebuild, \
+             and the project changed since.",
+            shown(&c.mismatches[0].expected)
+        )
+    } else if stale_save {
         "CONFLICT: the person saved the file from an older revision, and their hand edit changes \
          what was changed since."
             .to_owned()
@@ -818,7 +826,7 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     } else {
         "CONFLICT: what this edit touches changed since your revision.".to_owned()
     }];
-    for m in &c.mismatches {
+    for m in c.mismatches.iter().filter(|_| !unknown_base) {
         lines.push(format!(
             "  {}: {} {}, the file now has {}",
             m.path,
@@ -837,9 +845,20 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
         lines.push(format!("  changed by {}", change_line(ch)));
     }
     lines.push(if stale_save {
-        "Nothing was changed. Their hand edit was not logged; tell the person to reload the file \
-         and make it again. The newest version is kept next to the file as .<name>.last."
-            .to_owned()
+        let copy = log
+            .and_then(|(path, _)| {
+                tandemcut_core::log::last_path(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .map_or_else(
+                || "in a hidden file ending in .last".to_owned(),
+                |name| format!("as {name}"),
+            );
+        format!(
+            "Nothing was changed. Their hand edit was not logged; tell the person to reload the \
+             file and make it again. The newest version is kept next to the file {copy}."
+        )
     } else if undo && !c.external_edit {
         let revs: Vec<String> = theirs.iter().map(|ch| format!("#{}", ch.rev)).collect();
         format!(

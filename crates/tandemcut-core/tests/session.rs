@@ -529,7 +529,8 @@ fn ids_from_direct_edits_are_never_reused() {
     std::fs::write(&path, text.replace("\"c_5\"", "\"c_42\"")).unwrap();
     s.reload().unwrap();
     Session::open(&path, Actor::Cli).unwrap();
-    std::fs::write(&path, &text).unwrap();
+    let renamed = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, renamed.replace("\"c_42\"", "\"c_5\"")).unwrap();
     Session::open(&path, Actor::Cli).unwrap();
     assert_eq!(records(&path).len(), 2);
 
@@ -1060,20 +1061,124 @@ fn theirs_lists_changes_to_the_track_that_holds_the_thing() {
 /// A person opens the file in a text editor, the agent changes it, then the person saves their
 /// older buffer (#58).
 fn stale_buffer_save(name: &str, edit: impl FnOnce(String) -> String) -> (Scratch, PathBuf) {
+    stale_save_after(
+        name,
+        json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
+        edit,
+    )
+}
+
+/// [`stale_buffer_save`], with the agent's change `agent_op`.
+fn stale_save_after(
+    name: &str,
+    agent_op: Value,
+    edit: impl FnOnce(String) -> String,
+) -> (Scratch, PathBuf) {
     let dir = Scratch::new(name);
     let path = dir.example();
     let buffer = std::fs::read_to_string(&path).unwrap();
     let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
-    agent
-        .apply(
-            vec![op(
-                json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
-            )],
-            0,
-        )
-        .unwrap();
+    agent.apply(vec![op(agent_op)], 0).unwrap();
     std::fs::write(&path, edit(buffer)).unwrap();
     (dir, path)
+}
+
+/// The buffer as an editor's format-on-save would write it: same content, other layout.
+fn reformatted(text: &str) -> String {
+    let value: Value = serde_json::from_str(text).unwrap();
+    serde_json::to_string(&value).unwrap()
+}
+
+#[test]
+fn a_stale_buffer_that_was_only_reformatted_keeps_the_newest_state() {
+    let (_dir, path) = stale_buffer_save("stale-reformatted", |text| reformatted(&text));
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    assert_eq!(s.project().rev, 1);
+    assert_eq!(records(&path).len(), 1, "nothing is logged");
+}
+
+#[test]
+fn a_stale_buffer_without_head_is_merged_from_its_rev() {
+    let (_dir, path) = stale_buffer_save("stale-no-head", |text| {
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("head");
+        serde_json::to_string(&value)
+            .unwrap()
+            .replace("\"Main\"", "\"Talking head\"")
+    });
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+}
+
+#[test]
+fn a_stale_buffer_whose_starting_state_is_unknown_is_a_conflict() {
+    let (_dir, path) = stale_buffer_save("stale-unknown-head", |text| {
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["head"] = json!("0000000000000000");
+        serde_json::to_string(&value).unwrap()
+    });
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let Err(ApplyError::Conflict(conflict)) = Session::open(&path, Actor::Cli) else {
+        panic!("expected a conflict");
+    };
+    assert_eq!(conflict.mismatches[0].path, "rev");
+    assert_eq!(conflict.mismatches[0].expected, json!(0));
+    assert_eq!(conflict.mismatches[0].found, json!(1));
+    assert_eq!(conflict.theirs.len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    assert_eq!(records(&path).len(), 1);
+}
+
+/// The log keeps `1.0` where the file has `1`; that is no change.
+#[test]
+fn whole_numbers_in_the_log_do_not_make_a_false_conflict() {
+    let (_dir, path) = stale_save_after(
+        "stale-whole-numbers",
+        json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.8}}),
+        |text| text.replace("\"#000000\"", "\"#101010\""),
+    );
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().settings.background.as_deref(), Some("#101010"));
+    assert_eq!(s.project().tracks[1].clips()[0].opacity, Some(0.8));
+}
+
+#[test]
+fn a_second_save_of_the_same_stale_buffer_keeps_the_first_edit() {
+    let (_dir, path) = stale_buffer_save("stale-twice", |text| {
+        text.replace("\"#000000\"", "\"#101010\"")
+    });
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    Session::open(&path, Actor::Cli).unwrap();
+    std::fs::write(&path, buffer.replace("\"fps\": 30", "\"fps\": 25")).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().settings.background.as_deref(), Some("#101010"));
+    assert_eq!(s.project().settings.fps, 25.0);
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    let log = records(&path);
+    assert_eq!(log.len(), 3);
+    assert_eq!(
+        log[2].args,
+        json!({"patch": [{"op": "replace", "path": "/settings/fps", "value": 25}]})
+    );
+}
+
+/// Removing c_2 changes the list that holds c_1; the conflict names c_1 and the removal.
+#[test]
+fn a_stale_edit_in_a_list_that_changed_names_the_clip() {
+    let (_dir, path) = stale_save_after(
+        "stale-shifted",
+        json!({"op": "remove_clip", "args": {"id": "c_2"}}),
+        |text| text.replace("\"in\": 3.2", "\"in\": 3.5"),
+    );
+    let Err(ApplyError::Conflict(conflict)) = Session::open(&path, Actor::Cli) else {
+        panic!("expected a conflict");
+    };
+    assert_eq!(conflict.mismatches[0].path, "clips.c_1.in");
+    assert_eq!(conflict.mismatches[0].expected, json!(3.2));
+    assert_eq!(conflict.theirs.len(), 1);
+    assert_eq!(conflict.theirs[0].op, "remove_clip");
 }
 
 #[test]

@@ -125,8 +125,13 @@ pub fn undo(args: UndoArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
             Selector::Last(_) => false,
         });
         if let Some(other) = named.into_iter().find(|c| !filter.matches(&c.by)) {
+            let wanted = match filter {
+                ActorFilter::Agent => "agent",
+                ActorFilter::Human => "human",
+                ActorFilter::Exact(who) => who.as_str(),
+            };
             return Failure::input(anyhow!(
-                "#{} was made by {}, not the author --by names; nothing was changed",
+                "rev {} is by {}, not {wanted}; nothing was undone",
                 other.rev,
                 other.by
             ))

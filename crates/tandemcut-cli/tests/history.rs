@@ -367,7 +367,7 @@ fn by_is_a_check_with_rev_batch_and_session() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         stderr(&out),
-        "error: #5 was made by cli, not the author --by names; nothing was changed\n"
+        "error: rev 5 is by cli, not agent; nothing was undone\n"
     );
     let session = session_of(&dir.0, 5);
     let out = tandemcut(&dir.0, &["undo", "--by", "agent", "--session", &session]);

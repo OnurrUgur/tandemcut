@@ -234,8 +234,8 @@ pub enum SubsCmd {
         /// The subtitle track to fill.
         #[arg(long)]
         into: Option<String>,
-        /// Shift every cue later by this much, or earlier when negative (`--offset -1.5`).
-        #[arg(long, value_parser = signed_time_arg, allow_negative_numbers = true)]
+        /// Shift every cue later by this much, or earlier when negative (`--offset -1.5`, `--offset -0:02`).
+        #[arg(long, value_parser = signed_time_arg, allow_hyphen_values = true)]
         offset: Option<f64>,
         /// Accept a file with no cues, which removes every caption from the track.
         #[arg(long)]
@@ -415,12 +415,25 @@ fn try_run(
 /// names, if set (#55).
 pub(crate) fn open_session(path: &Path) -> Result<Session, Failure> {
     let mut session =
-        Session::open(path, actor().map_err(Failure::input)?).map_err(Failure::apply)?;
+        Session::open(path, actor().map_err(Failure::input)?).map_err(|e| match e {
+            ApplyError::Conflict(conflict) if conflict.op == EXTERNAL_EDIT => Failure::StaleSave {
+                conflict,
+                last_file: tandemcut_core::log::last_path(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+            },
+            e => Failure::apply(e),
+        })?;
     match std::env::var("TANDEMCUT_SESSION") {
-        Ok(id) if !id.is_empty() => session
+        Ok(id) if id.is_empty() => {
+            return Err(Failure::input(anyhow!(
+                "TANDEMCUT_SESSION is set but empty: give a session name, or unset it to make this command a session of its own"
+            )));
+        }
+        Ok(id) => session
             .set_id(&id)
             .map_err(|e| Failure::input(anyhow!("TANDEMCUT_SESSION: {e}")))?,
-        _ => {}
+        Err(_) => {}
     }
     Ok(session)
 }
@@ -1120,6 +1133,12 @@ pub(crate) enum Failure {
         op: String,
         error: tandemcut_core::OpError,
     },
+    /// The file was saved from an editor buffer opened at an older revision, and the save cannot
+    /// be merged with what changed since (#58). `last_file` is the copy of the newest state.
+    StaleSave {
+        conflict: tandemcut_core::Conflict,
+        last_file: Option<String>,
+    },
 }
 
 impl Failure {
@@ -1139,24 +1158,51 @@ impl Failure {
                 vec![format!("{e:#}")],
             ),
             Failure::Apply(ApplyError::Conflict(c)) if c.op == EXTERNAL_EDIT => {
-                let mut lines = vec![
-                    "conflict: the file was saved from an older revision and changes what was changed since".to_owned(),
-                ];
-                for m in &c.mismatches {
-                    lines.push(format!(
-                        "  {}: {} in the revision it was opened at, {} now",
-                        m.path,
-                        shown(&m.expected),
-                        shown(&m.found)
-                    ));
+                return Failure::StaleSave {
+                    conflict: c,
+                    last_file: None,
                 }
-                for r in &c.theirs {
+                .report(json);
+            }
+            Failure::StaleSave {
+                conflict: c,
+                last_file,
+            } => {
+                // Saved at a revision whose state the log cannot rebuild: what the person
+                // changed is unknown, so nothing is merged.
+                let unknown_base = matches!(c.mismatches.as_slice(), [m] if m.path == "rev");
+                let mut lines = vec![if unknown_base {
+                    format!(
+                        "conflict: the file was saved from revision {}, which the log cannot rebuild, and the project changed since",
+                        shown(&c.mismatches[0].expected)
+                    )
+                } else {
+                    "conflict: the file was saved from an older revision and changes what was changed since".to_owned()
+                }];
+                if !unknown_base {
+                    for m in &c.mismatches {
+                        lines.push(format!(
+                            "  {}: {} in the revision it was opened at, {} now",
+                            m.path,
+                            shown(&m.expected),
+                            shown(&m.found)
+                        ));
+                    }
+                }
+                const SHOWN: usize = 10;
+                for r in c.theirs.iter().take(SHOWN) {
                     lines.push(format!("  changed by {}", describe_record(r)));
                 }
-                lines.push(
-                    "Nothing was logged. Reload the file in your editor (the newest version is kept next to it as .<name>.last) and make your edit again."
-                        .to_owned(),
-                );
+                if c.theirs.len() > SHOWN {
+                    lines.push(format!("  and {} more changes", c.theirs.len() - SHOWN));
+                }
+                let copy = match &last_file {
+                    Some(name) => format!("as {name}"),
+                    None => "in a hidden file ending in .last".to_owned(),
+                };
+                lines.push(format!(
+                    "Nothing was logged. Reload the file in your editor (the newest version is kept next to it {copy}) and make your edit again."
+                ));
                 (
                     EXIT_CONFLICT,
                     json!({
