@@ -1,0 +1,178 @@
+# TandemCut project format (draft v0.1)
+
+> **Draft.** This will change before v0.1. Comments are very welcome: open an issue with the label `format`.
+
+A TandemCut project is a single JSON file, usually named `<name>.tandem.json`, next to (or above) the media it uses. It is the **source of truth**: the timeline app, the CLI, the MCP server and the renderer all read and write this file, and nothing else.
+
+## Design goals
+
+1. **Readable by people and agents.** Plain JSON, seconds as numbers, short readable IDs, no binary blobs.
+2. **One way to say each thing.** Fewer choices mean fewer agent mistakes and smaller diffs.
+3. **Safe to edit from two sides.** A revision counter and stable IDs let the app and an agent edit the same file without overwriting each other.
+4. **Forward compatible.** Tools keep fields they don't understand.
+
+## Example
+
+A 20-second talking-head clip with music, a title, and generated subtitles.
+
+```json
+{
+  "tandemcut": "0.1",
+  "rev": 17,
+  "settings": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "sample_rate": 48000,
+    "background": "#000000"
+  },
+  "assets": [
+    { "id": "a_talk", "kind": "video", "path": "media/talk.mov" },
+    { "id": "a_broll", "kind": "video", "path": "media/desk.mp4" },
+    { "id": "a_music", "kind": "audio", "path": "media/lofi.mp3" },
+    { "id": "a_font", "kind": "font", "path": "fonts/Inter-Bold.ttf" }
+  ],
+  "tracks": [
+    {
+      "id": "t_main",
+      "kind": "video",
+      "name": "Main",
+      "clips": [
+        { "id": "c_1", "asset": "a_talk", "start": 0, "in": 3.2, "out": 11.0 },
+        { "id": "c_2", "asset": "a_talk", "start": 7.5, "in": 14.5, "out": 26.7,
+          "transition_in": { "type": "fade", "duration": 0.3 } }
+      ]
+    },
+    {
+      "id": "t_overlay",
+      "kind": "video",
+      "name": "B-roll",
+      "clips": [
+        { "id": "c_3", "asset": "a_broll", "start": 4.0, "in": 0, "out": 2.5,
+          "transform": { "scale": 0.4, "x": 0.7, "y": 0.25 }, "opacity": 1 }
+      ]
+    },
+    {
+      "id": "t_text",
+      "kind": "text",
+      "name": "Titles",
+      "clips": [
+        { "id": "c_4", "start": 0.5, "duration": 2.5,
+          "text": "3 tips for faster edits",
+          "style": { "font": "a_font", "size": 72, "color": "#FFFFFF", "outline": 4 },
+          "position": { "x": 0.5, "y": 0.15 },
+          "animation": { "in": "slide_up", "out": "fade" } }
+      ]
+    },
+    {
+      "id": "t_subs",
+      "kind": "subtitle",
+      "name": "Subtitles",
+      "style": { "font": "a_font", "size": 54, "color": "#FFFFFF", "highlight": "#FFD400", "y": 0.78 },
+      "captions": [
+        { "id": "s_1", "start": 0.4, "end": 2.1, "text": "Here's how I cut videos",
+          "words": [
+            { "text": "Here's", "start": 0.4, "end": 0.7 },
+            { "text": "how", "start": 0.7, "end": 0.9 },
+            { "text": "I", "start": 0.9, "end": 1.0 },
+            { "text": "cut", "start": 1.0, "end": 1.4 },
+            { "text": "videos", "start": 1.4, "end": 2.1 }
+          ] }
+      ]
+    },
+    {
+      "id": "t_music",
+      "kind": "audio",
+      "name": "Music",
+      "clips": [
+        { "id": "c_5", "asset": "a_music", "start": 0, "in": 0, "out": 19.7,
+          "volume": 0.25, "fade_in": 1.0, "fade_out": 2.0 }
+      ]
+    }
+  ],
+  "markers": [
+    { "id": "m_1", "time": 7.5, "label": "second point" }
+  ]
+}
+```
+
+## Concepts
+
+### Time
+
+- All times are **seconds as numbers** (`7.8`). The renderer snaps them to the nearest frame of `settings.fps`.
+- `start`: where a clip begins on the timeline.
+- `in` / `out`: the part of the source asset that is used. The clip's length on the timeline is `out - in`.
+- Text clips and captions have no source, so they use `start` + `duration` (text) or `start` + `end` (captions).
+
+Why seconds and not frames: agents and people both think in seconds, and the project stays valid if the frame rate changes.
+
+### Assets
+
+Every media file the project uses, listed once.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | Unique ID, referenced by clips. |
+| `kind` | yes | `video`, `audio`, `image`, `font` |
+| `path` | yes | Relative to the project file. Absolute paths are allowed but make projects non-portable. |
+
+Probe data (duration, size, codecs) is not stored here; tools read it from the file and cache it outside the project.
+
+### Tracks
+
+Tracks are drawn in order: the first video track is at the bottom, later tracks are on top. Audio from all tracks is mixed.
+
+| `kind` | Contains | Notes |
+|---|---|---|
+| `video` | video and image clips | Clips may carry audio; `volume: 0` mutes it. |
+| `audio` | audio clips | |
+| `text` | text clips | Titles, lower thirds, labels. |
+| `subtitle` | `captions` instead of `clips` | One style for the whole track. |
+
+Common track fields: `id`, `kind`, `name`, `muted` (default `false`), `locked` (default `false`; tools must not change a locked track).
+
+Clips on the same track must not overlap, except during a transition (see below).
+
+### Clips
+
+| Field | On | Meaning |
+|---|---|---|
+| `id` | all | Unique in the project. |
+| `asset` | video, audio | Asset ID. |
+| `start`, `in`, `out` | video, audio | See Time. |
+| `start`, `duration` | text | See Time. |
+| `volume` | video, audio | 0 to 2, default 1. |
+| `fade_in`, `fade_out` | video, audio | Seconds, default 0. |
+| `transform` | video, text | `{ "scale", "x", "y", "rotation" }`. `x` and `y` are the clip's center, from 0 (left/top) to 1 (right/bottom). Default: full frame, centered. |
+| `opacity` | video, text | 0 to 1, default 1. |
+| `transition_in` | video | `{ "type", "duration" }`. The clip starts `duration` seconds before the previous clip on the same track ends, and the two are blended. |
+| `text`, `style`, `position`, `animation` | text | `animation.in` / `animation.out`: `none`, `fade`, `slide_up`, `slide_down`, `pop`. |
+
+### Captions
+
+`start`, `end`, `text`, optional `words` with per-word times (used for highlight-the-current-word styles). Generated by `tandemcut transcribe` or imported from `.srt` / `.ass`.
+
+## Editing rules for humans and agents
+
+These rules make it safe for the app and an agent to work on the same file.
+
+1. **Go through the tools when possible.** `tandemcut` CLI commands and MCP tools validate every change. Agents may edit the JSON directly, but should run `tandemcut validate` afterwards.
+2. **Every write increments `rev`.** A writer reads the file, applies its change, and writes only if `rev` on disk is still the value it read. If not, it re-reads and re-applies the change. The CLI and MCP server do this for you.
+3. **IDs are stable and never reused.** Refer to clips by ID, never by position. A deleted ID is not given to a new clip.
+4. **Keep unknown fields.** If a tool doesn't understand a field, it writes it back unchanged.
+5. **Respect `locked`.** Nothing changes clips on a locked track. This is how a person says "agent, don't touch my intro".
+6. **Write atomically.** Write to a temporary file, then rename, so a reader never sees half a file.
+
+The app watches the file. When another writer changes it, the app reloads and highlights the clips whose IDs changed.
+
+## Open questions
+
+- **JSON vs JSONC.** Comments would let people leave notes for the agent ("keep this cut tight"). Plain JSON is safer for every tool. A `notes` field on clips and tracks may be enough.
+- **Seconds as floats.** Fine for editing; we may need to store rational times (`"1001/30000"`) if precision problems appear.
+- **One file vs a folder.** A single file is simple. Very long projects with thousands of captions might want captions in a separate file.
+- **Effects.** Out of v1. Likely an `effects: []` list on clips, so adding them later doesn't break the format.
+
+## Versioning
+
+`tandemcut` holds the format version. Minor versions only add optional fields. A major change comes with a migration in `tandemcut migrate`.
