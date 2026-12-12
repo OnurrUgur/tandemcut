@@ -185,6 +185,34 @@ async fn edits_are_logged_under_the_client_name_and_show_in_the_summary() {
     client.cancel().await.unwrap();
 }
 
+/// A hand edit of the file that no change has logged yet is named in the summary, as the CLI
+/// names it, and reading the summary logs nothing (#18).
+#[tokio::test]
+async fn the_summary_names_a_hand_edit_not_logged_yet() {
+    let scratch = Scratch::new("summary-hand-edit");
+    let client = connect(&scratch.0).await;
+    let rev = talk(&client).await;
+    let clean = text(&call(&client, "summary", json!({})).await);
+    assert!(!clean.contains("by hand"), "{clean}");
+
+    let path = scratch.path("film.tandem.json");
+    let file = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, file.replace("\"Main\"", "\"Talk\"")).unwrap();
+    let log = scratch.path("film.tandem.log.jsonl");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let summary = text(&call(&client, "summary", json!({})).await);
+    assert_eq!(
+        summary.lines().nth(1),
+        Some(
+            format!("Edited by hand since rev {rev}, not logged yet: the next change logs it.")
+                .as_str()
+        ),
+        "{summary}"
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), logged);
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_stale_edit_is_a_conflict_that_shows_the_other_change() {
     let scratch = Scratch::new("conflict");

@@ -973,7 +973,6 @@ fn merge_stale_edit(
     Ok(merged)
 }
 
-/// Problems in `next` that `before` did not have. Old problems do not block edits.
 /// An edit of the file made outside TandemCut that is not in the log yet (#18).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HandEdit {
@@ -1011,6 +1010,7 @@ pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<H
     }))
 }
 
+/// Problems in `next` that `before` did not have. Old problems do not block edits.
 fn new_issues(before: &Project, next: &Project) -> Vec<Issue> {
     let known: HashSet<(&str, String)> = validate(before)
         .into_iter()

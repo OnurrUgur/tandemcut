@@ -536,7 +536,11 @@ impl State {
             .map_err(|e| apply_failure(e, Some((&path, false))))?;
         let changes = history::read(&path)
             .map_err(|e| Failure::new("ERROR", format!("cannot read the change log: {e}")))?;
-        let summary = summarize(session.project(), &changes);
+        let mut summary = summarize(session.project(), &changes);
+        // Reloading logs nothing, so the project is still the file as it is on disk; a hand edit
+        // in it is named the way the CLI names it (#18).
+        summary.hand_edit = tandemcut_core::unlogged_edit(&path, session.project())
+            .map_err(|e| Failure::new("ERROR", format!("cannot read the change log: {e}")))?;
         let text = tandemcut_core::summary::text(&file_name(&path), &summary, "get_project");
         let rev = session.project().rev;
         self.seen_rev = Some(rev);
