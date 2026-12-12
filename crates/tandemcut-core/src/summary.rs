@@ -1,17 +1,18 @@
 //! A short overview of a project for agents: what is on each track, where, from which file, what
-//! looks wrong (gaps, overlaps) and who changed it last (#18). It reads the file as it is, valid
-//! or not, and changes nothing.
+//! looks wrong (gaps, overlaps), who changed it last and whether it was edited by hand since
+//! (#18). It reads the file as it is, valid or not, and changes nothing.
 
 use serde::Serialize;
 
 use crate::history::Change;
 use crate::model::{AssetKind, Clip, Project, Track, TrackKind};
+use crate::session::HandEdit;
 use crate::time::format_time;
 
 /// Two times closer than this are the same time (float noise, not a gap).
 const EPSILON: f64 = 1e-6;
 
-/// How many logged changes the summary lists.
+/// How many undo steps (commands) the summary lists.
 pub const LAST_CHANGES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -26,8 +27,72 @@ pub struct Summary {
     pub tracks: Vec<TrackSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<MarkerSummary>,
-    /// The newest logged changes, oldest first.
-    pub last_changes: Vec<Change>,
+    /// The newest undo steps, oldest first: the changes of one command (one batch) are one step.
+    pub last_changes: Vec<Step>,
+    /// An edit of the file that is not logged yet. [`summarize`] leaves it empty; a caller that
+    /// reads the file without logging it fills it in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hand_edit: Option<HandEdit>,
+}
+
+/// One undo step: the logged changes of one command, which undo takes back together.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Step {
+    /// The newest revision in the step.
+    pub rev: u64,
+    /// The first revision, when the step holds more than one change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    /// When the last change of the step was logged.
+    pub at: String,
+    pub by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    /// The first change's operation.
+    pub op: String,
+    /// The first change, as `tandemcut log` words it.
+    pub summary: String,
+    /// How many changes the step holds.
+    pub changes: usize,
+    /// Every change in the step was taken back.
+    pub undone: bool,
+    /// Some changes in the step were taken back, not all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partly_undone: bool,
+}
+
+/// The changes grouped into undo steps, oldest first. Changes of one batch are written together,
+/// so they stand next to each other in the log.
+fn steps(changes: &[Change]) -> Vec<Step> {
+    let mut groups: Vec<Vec<&Change>> = Vec::new();
+    for c in changes {
+        match groups.last_mut() {
+            Some(group) if c.batch.is_some() && group[0].batch == c.batch => group.push(c),
+            _ => groups.push(vec![c]),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let (first, newest) = (group[0], group[group.len() - 1]);
+            let undone = group.iter().filter(|c| c.undone).count();
+            Step {
+                rev: newest.rev,
+                from: (group.len() > 1).then_some(first.rev),
+                at: newest.at.clone(),
+                by: first.by.clone(),
+                session: first.session.clone(),
+                batch: first.batch.clone(),
+                op: first.op.clone(),
+                summary: first.summary.clone(),
+                changes: group.len(),
+                undone: undone == group.len(),
+                partly_undone: undone > 0 && undone < group.len(),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -143,7 +208,11 @@ pub fn summarize(project: &Project, changes: &[Change]) -> Summary {
                 label: m.label.clone(),
             })
             .collect(),
-        last_changes: changes[changes.len().saturating_sub(LAST_CHANGES)..].to_vec(),
+        last_changes: {
+            let all = steps(changes);
+            all[all.len().saturating_sub(LAST_CHANGES)..].to_vec()
+        },
+        hand_edit: None,
     }
 }
 
@@ -272,6 +341,19 @@ pub fn text(file: &str, s: &Summary, all_clips: &str) -> String {
         s.assets,
         plural(s.assets)
     ));
+    if let Some(edit) = &s.hand_edit {
+        line(match &edit.problem {
+            None => format!(
+                "Edited by hand since rev {}, not logged yet: the next change logs it.",
+                edit.since
+            ),
+            Some(problem) => format!(
+                "Edited by hand since rev {} and invalid, so every change is refused until it is \
+                 fixed: {problem}",
+                edit.since
+            ),
+        });
+    }
     let clip_tracks = s.tracks.iter().filter(|t| !t.clips.is_empty()).count();
     let per_track = (CLIP_LINES / clip_tracks.max(1)).max(MIN_TRACK_LINES);
     if s.tracks.is_empty() {
@@ -296,8 +378,23 @@ pub fn text(file: &str, s: &Summary, all_clips: &str) -> String {
     } else {
         line("Last changes:".to_owned());
         for c in &s.last_changes {
-            let undone = if c.undone { "  (undone)" } else { "" };
-            line(format!("  #{} {} {}{undone}", c.rev, c.by, c.summary));
+            let undone = if c.undone {
+                "  (undone)"
+            } else if c.partly_undone {
+                "  (partly undone)"
+            } else {
+                ""
+            };
+            match c.from {
+                None => line(format!("  #{} {} {}{undone}", c.rev, c.by, c.summary)),
+                Some(from) => line(format!(
+                    "  #{from}–#{} {} {}, and {} more in the same command{undone}",
+                    c.rev,
+                    c.by,
+                    c.summary,
+                    c.changes - 1
+                )),
+            }
         }
     }
     out
