@@ -3,6 +3,10 @@
 
 use clap::Parser;
 
+// Shared by the edit commands (issue #14); only tested until then.
+#[allow(dead_code)]
+mod time;
+
 /// TandemCut: a video editor where you and your AI agent edit the same project.
 #[derive(Debug, Parser)]
 #[command(name = "tandemcut", version, about, long_about = None)]
