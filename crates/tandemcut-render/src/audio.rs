@@ -8,9 +8,14 @@
 //! - **Boundaries are sample positions**: a clip plays from sample `round(start × rate)` to
 //!   `round(end × rate)`, and timeline sample `n` is source time `in + (n − first) / rate`.
 //! - **Gain**: clip `volume` (0 to 2, linear), `fade_in` and `fade_out` on an equal-power curve
-//!   (`sin(π/2 · x)`). A music clip plays once; there is no automatic loop.
-//! - **Limiter**: the sum passes a soft limiter, so it never goes past full scale. It has no
-//!   memory, so a seek gives exactly the samples a straight run gives.
+//!   (`sin(π/2 · x)`). A fade in starts from 0 on the clip's first sample; a fade out reaches 0 at
+//!   the clip's end, one sample after its last, so a fade out and a fade in over the same samples
+//!   keep the power exactly. A music clip plays once; there is no automatic loop.
+//! - **Transitions**: a clip with `transition_in` starts while the previous clip on its track still
+//!   plays. Over that overlap the two crossfade on the same curve, as their pictures blend.
+//! - **Soft clipper**: the sum passes a soft clipper, so it never goes past full scale. It has no
+//!   memory, so a seek gives exactly the samples a straight run gives; above its knee it bends the
+//!   wave, which a look-ahead limiter would not (a later step).
 
 use std::collections::VecDeque;
 use std::f64::consts::FRAC_PI_2;
@@ -25,7 +30,7 @@ pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 /// Sample frames in each block [`Mixer::mix`] hands out.
 pub const BLOCK_FRAMES: usize = 1024;
 
-/// Where the limiter starts to bend the signal: below this level it changes nothing.
+/// Where the soft clipper starts to bend the signal: below this level it changes nothing.
 const KNEE: f32 = 0.9;
 
 /// Sums a project's audio. Built once from a project; build a new one after an edit.
@@ -74,7 +79,31 @@ impl Mixer {
             if !matches!(track.kind, TrackKind::Video | TrackKind::Audio) || track.is_muted() {
                 continue;
             }
-            for clip in track.clips() {
+            // This track's sources so far, by start, for the crossfade of a transition.
+            let first_of_track = sources.len();
+            let mut clips: Vec<_> = track.clips().iter().collect();
+            clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+            for clip in clips {
+                // A transition blends this clip with the previous one on the track: both
+                // crossfade over the samples they share.
+                let mut cross = clip
+                    .transition_in
+                    .as_ref()
+                    .map_or(0, |t| sample(t.duration.max(0.0)));
+                if cross > 0 {
+                    let first = sample(clip.start);
+                    let previous = sources[first_of_track..]
+                        .iter_mut()
+                        .filter(|s: &&mut Source| s.first < first && s.end > first)
+                        .max_by_key(|s| s.first);
+                    if let Some(previous) = previous {
+                        cross = cross.min(previous.end - first);
+                        previous.fade_out = previous
+                            .fade_out
+                            .max(cross)
+                            .min(previous.end - previous.first);
+                    }
+                }
                 let Some(asset) = clip.asset.as_deref().and_then(|id| project.asset(id)) else {
                     continue;
                 };
@@ -95,7 +124,9 @@ impl Mixer {
                     end,
                     source_in: clip.source_in.unwrap_or(0.0),
                     volume: clip.volume().clamp(0.0, 2.0) as f32,
-                    fade_in: sample(clip.fade_in.unwrap_or(0.0).max(0.0)).min(samples),
+                    fade_in: sample(clip.fade_in.unwrap_or(0.0).max(0.0))
+                        .max(cross)
+                        .min(samples),
                     fade_out: sample(clip.fade_out.unwrap_or(0.0).max(0.0)).min(samples),
                     decoder: None,
                     silent: false,
@@ -147,7 +178,7 @@ impl Mixer {
             source.add_to(&mut out[..frames * 2], from, self.rate)?;
         }
         for x in out.iter_mut() {
-            *x = limit(*x);
+            *x = soft_clip(*x);
         }
         self.position += frames as i64;
         Ok(())
@@ -235,8 +266,9 @@ impl Source {
         if n - self.first < self.fade_in {
             gain *= equal_power((n - self.first) as f64 / self.fade_in as f64);
         }
-        let left = self.end - 1 - n;
-        if left < self.fade_out {
+        // Counted to the clip's end, so it is 0 there and matches a fade in over the same samples.
+        let left = self.end - n;
+        if left <= self.fade_out {
             gain *= equal_power(left as f64 / self.fade_out as f64);
         }
         gain as f32
@@ -255,9 +287,9 @@ pub fn equal_power(x: f64) -> f64 {
     (x.clamp(0.0, 1.0) * FRAC_PI_2).sin()
 }
 
-/// The soft limiter: unchanged up to [`KNEE`], then bent smoothly towards full scale, which it
+/// The soft clipper: unchanged up to [`KNEE`], then bent smoothly towards full scale, which it
 /// never passes.
-pub fn limit(x: f32) -> f32 {
+pub fn soft_clip(x: f32) -> f32 {
     let size = x.abs();
     if size <= KNEE {
         return x;
@@ -271,15 +303,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_limiter_leaves_quiet_sound_alone_and_never_passes_full_scale() {
-        assert_eq!(limit(0.5), 0.5);
-        assert_eq!(limit(-0.9), -0.9);
+    fn the_soft_clipper_leaves_quiet_sound_alone_and_never_passes_full_scale() {
+        assert_eq!(soft_clip(0.5), 0.5);
+        assert_eq!(soft_clip(-0.9), -0.9);
         for x in [0.95_f32, 1.0, 1.5, 3.0, 100.0] {
-            assert!(limit(x) <= 1.0, "{x}");
-            assert!(limit(x) > KNEE);
-            assert_eq!(limit(-x), -limit(x));
+            assert!(soft_clip(x) <= 1.0, "{x}");
+            assert!(soft_clip(x) > KNEE);
+            assert_eq!(soft_clip(-x), -soft_clip(x));
         }
-        assert!(limit(1.2) > limit(1.0));
+        assert!(soft_clip(1.2) > soft_clip(1.0));
     }
 
     #[test]

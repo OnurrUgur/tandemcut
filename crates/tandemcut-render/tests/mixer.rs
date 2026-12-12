@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tandemcut_core::Project;
-use tandemcut_render::audio::{Mixer, equal_power, limit};
+use tandemcut_render::audio::{Mixer, equal_power, soft_clip};
 
 const RATE: f64 = 48_000.0;
 /// One step of the ramp.
@@ -145,9 +145,59 @@ fn fades_follow_the_equal_power_curve() {
     expect(12_000, equal_power(0.5));
     expect(24_000, 1.0);
     expect(47_999, 1.0);
-    // The fade out reaches 0 on the clip's last sample.
-    expect(95_999, 0.0);
-    expect(95_999 - 24_000, equal_power(0.5));
+    // The fade out reaches 0 at the clip's end, one sample after its last.
+    expect(95_999, equal_power(1.0 / 48_000.0));
+    expect(96_000 - 24_000, equal_power(0.5));
+}
+
+/// A transition blends two clips of one track: over the samples they share, the earlier one fades
+/// out and the later one fades in on the same curve, so the total power stays the same.
+#[test]
+fn a_transition_crossfades_the_sound_of_the_two_clips() {
+    let Some(dir) = fixtures() else { return };
+    let gain_at =
+        |out: &[f32], n: usize| f64::from(left(out, n)) / f64::from((n + 1) as f32 * STEP);
+    let expect = |got: f64, want: f64, what: &str| {
+        assert!((got - want).abs() < 1e-4, "{what}: {got} vs {want}");
+    };
+    // The ramp plays first; the silent video comes in with a 0.25 s transition at 0.75 s.
+    let p = project(json!([{"id": "t_1", "kind": "video", "clips": [
+        {"id": "c_1", "asset": "a_ramp", "start": 0, "in": 0, "out": 1},
+        {"id": "c_2", "asset": "a_silent", "start": 0.75, "in": 0, "out": 1,
+         "transition_in": {"type": "fade", "duration": 0.25}}
+    ]}]));
+    let out = mix(&mut Mixer::new(&p, dir), 0.0, 1.0);
+    expect(gain_at(&out, 35_999), 1.0, "before the transition");
+    for n in [36_000, 42_000, 47_999] {
+        let x = (48_000 - n) as f64 / 12_000.0;
+        expect(
+            gain_at(&out, n),
+            equal_power(x),
+            &format!("fade out at {n}"),
+        );
+    }
+
+    // The silent video first; the ramp comes in with the transition, from source sample 0.
+    let p = project(json!([{"id": "t_1", "kind": "video", "clips": [
+        {"id": "c_1", "asset": "a_silent", "start": 0, "in": 0, "out": 1},
+        {"id": "c_2", "asset": "a_ramp", "start": 0.75, "in": 0, "out": 1,
+         "transition_in": {"type": "fade", "duration": 0.25}}
+    ]}]));
+    let out = mix(&mut Mixer::new(&p, dir), 0.75, 1.75);
+    let gain = |k: usize| f64::from(left(&out, k)) / f64::from((k + 1) as f32 * STEP);
+    expect(gain(0), 0.0, "fade in starts at 0");
+    for k in [3_000, 6_000, 11_999] {
+        let x = k as f64 / 12_000.0;
+        expect(gain(k), equal_power(x), &format!("fade in at {k}"));
+        // Fade in and fade out over the same samples keep the power.
+        let out_x = (12_000 - k) as f64 / 12_000.0;
+        expect(
+            equal_power(x).powi(2) + equal_power(out_x).powi(2),
+            1.0,
+            "power",
+        );
+    }
+    expect(gain(12_000), 1.0, "after the transition");
 }
 
 #[test]
@@ -175,7 +225,7 @@ fn muted_tracks_silent_videos_and_gaps_add_nothing() {
 #[test]
 fn the_sum_never_passes_full_scale() {
     let Some(dir) = fixtures() else { return };
-    // Four sines at volume 2 peak at 2: far past full scale before the limiter.
+    // Four sines at volume 2 peak at 2: far past full scale before the soft clipper.
     let clips: Vec<Value> = (1..=4)
         .map(|i| {
             audio_track(
@@ -198,5 +248,8 @@ fn the_sum_never_passes_full_scale() {
     )]));
     let out = mix(&mut Mixer::new(&p, dir), 0.0, 1.0);
     let peak = out.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
-    assert!((peak - 0.25).abs() < 1e-4 && limit(peak) == peak, "{peak}");
+    assert!(
+        (peak - 0.25).abs() < 1e-4 && soft_clip(peak) == peak,
+        "{peak}"
+    );
 }
