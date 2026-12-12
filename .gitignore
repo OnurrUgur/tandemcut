@@ -1,0 +1,19 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Secrets and keys: never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+*.p12
+*.mobileprovision
+
+# Local tooling
+.claude/settings.local.json
+.DS_Store
+.idea/
+.vscode/
