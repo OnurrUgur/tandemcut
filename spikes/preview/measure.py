@@ -1,6 +1,7 @@
 """Runs every measurement of issue #6 and writes runs/summary.json.
 
-    python3 -I measure.py <clip.mp4>
+    python3 -I measure.py <clip.mp4>            # everything
+    python3 -I measure.py <clip.mp4> --system   # CPU of the whole system, and ffplay for comparison
 
 Each scenario is its own process: playback (60 s), 100 scrubs, a drag, at 540p and 1080p,
 then five cold starts at 540p. It also tries to sample the CPU time of WindowServer and coreaudiod
@@ -8,6 +9,7 @@ around each run; a process `ps` cannot see is reported as null, never as zero.
 """
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -85,5 +87,43 @@ def main():
         json.dump(summary, f, indent=2)
 
 
+def system(clip):
+    """CPU of the spike plus WindowServer and coreaudiod, then the same for ffplay.
+
+    Writes runs/syscpu.json (playback at 540p and 1080p) and runs/compare.json (ffplay on the
+    same clip in a 960x540 window, then the spike at 540p, back to back). Subtract the average of
+    the idle readings from the WindowServer and coreaudiod figures.
+    """
+    others = ["WindowServer", "coreaudiod"]
+    out = {"idle": idle_baseline(20)}
+    for res in ("540", "1080"):
+        r = run(clip, res, "play", "sys-play-" + res, 60)
+        out[res] = {k: r[k] for k in ("cpu_percent_of_one_core", "other_processes_cpu_percent_of_one_core",
+                                      "dropped_frames", "av_offset_ms_min", "av_offset_ms_max")}
+    out["idle_after"] = idle_baseline(20)
+    with open(os.path.join(RUNS, "syscpu.json"), "w") as f:
+        json.dump(out, f, indent=2)
+
+    out = {"idle": idle_baseline(20)}
+    before, t0 = cpu_seconds(others), time.time()
+    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    subprocess.run(["ffplay", "-autoexit", "-t", "60", "-x", "960", "-y", "540", "-loglevel", "error", clip],
+                   check=True, capture_output=True, timeout=120)
+    r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    after, t1 = cpu_seconds(others), time.time()
+    own = (r1.ru_utime + r1.ru_stime) - (r0.ru_utime + r0.ru_stime)
+    out["ffplay"] = {"own": own / (t1 - t0) * 100, "others": percent(before, after, t1 - t0)}
+    r = run(clip, "540", "play", "sys2-play-540", 60)
+    out["spike540"] = {"own": r["cpu_percent_of_one_core"],
+                       "others": r["other_processes_cpu_percent_of_one_core"], "dropped": r["dropped_frames"]}
+    out["idle_after"] = idle_baseline(20)
+    with open(os.path.join(RUNS, "compare.json"), "w") as f:
+        json.dump(out, f, indent=2)
+
+
 if __name__ == "__main__":
-    main()
+    if "--system" in sys.argv[2:]:
+        os.makedirs(RUNS, exist_ok=True)
+        system(os.path.abspath(sys.argv[1]))
+    else:
+        main()

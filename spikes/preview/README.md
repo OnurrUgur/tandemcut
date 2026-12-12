@@ -35,9 +35,10 @@ cargo build --release
 ./target/release/preview-spike clip/test-1080p30.mp4 540 scrub runs/scrub.json    # 100 scrubs
 ./target/release/preview-spike clip/test-1080p30.mp4 540 drag runs/drag.json      # a 3 s drag
 python3 -I measure.py clip/test-1080p30.mp4                                       # everything, both sizes
+python3 -I measure.py clip/test-1080p30.mp4 --system                              # whole-system CPU, and ffplay
 ```
 
-Each run opens a window, plays or scrubs on its own, writes its numbers to the JSON file and quits. `measure.py` runs every scenario at 540p and 1080p, then five cold starts, and writes `runs/summary.json` (`runs/` is gitignored).
+Each run opens a window, plays or scrubs on its own, writes its numbers to the JSON file and quits. `measure.py` runs every scenario at 540p and 1080p, then five cold starts, and writes `runs/summary.json` (`runs/` is gitignored). With `--system` it measures the CPU of WindowServer and coreaudiod during playback, and of FFmpeg's `ffplay` on the same clip for comparison (`runs/syscpu.json`, `runs/compare.json`).
 
 Switches, for comparisons: `SPIKE_SOFTWARE_DECODE=1` (playback in software), `SPIKE_SCRUB_HW=1` (scrub with VideoToolbox), `SPIKE_NO_SKIP=1` (don't skip non-reference frames while seeking), `SPIKE_NO_SHOW=1` and `SPIKE_NO_COMPOSE=1` (leave GPUI, or GPUI and wgpu, out of playback; used to find a memory leak), `SPIKE_SAVE_FRAME=<index>` (save that composed frame as a PNG next to the JSON).
 

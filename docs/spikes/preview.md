@@ -4,7 +4,7 @@ Issue #6, decision D6. Code: [`spikes/preview/`](../../spikes/preview/). Measure
 
 ## Result
 
-**Four of the five pass criteria hold at 540p, and 1080p behaves the same. CPU holds only if it is counted for the app alone.** The app's process uses 31% of one core. WindowServer and coreaudiod add about 20 points, so all processes together use about 52%, over the 35% limit. FFmpeg's own player, `ffplay`, uses about 72% for the same clip and window. **Recommendation: go**, with the CPU limit counted for the app (see [Decision](#decision)). Three findings need work before the app's preview (#35) is built on this; they are below.
+**Four of the five pass criteria hold at 540p, and 1080p behaves the same. CPU holds only if it is counted for the app alone.** The app's process uses 31% of one core. WindowServer and coreaudiod add about 20 points, so all processes together use about 52%, over the 35% limit. FFmpeg's own player, `ffplay`, uses about 72% for the same clip and window, mostly in its software decoder. **Recommendation: go**, with the CPU limit counted for the app (see [Decision](#decision)). Three findings need work before the app's preview (#35) is built on this; they are below.
 
 | Pass criterion (540p) | Target | 540p | 1080p |
 |---|---|---|---|
@@ -100,7 +100,7 @@ So the spike uses VideoToolbox for playback (31% CPU) and a second, software dec
 
 ### 4. WindowServer and coreaudiod add about 20 points of CPU
 
-The issue counts CPU over all processes. Playing video with sound also costs CPU in WindowServer (it composites the window) and in coreaudiod (it mixes and processes the sound for the built-in speakers). Each 60 s run at 540p, % of one core, measured back to back:
+The issue counts CPU over all processes. Playing video with sound also costs CPU in WindowServer (it composites the window) and in coreaudiod (it mixes and processes the sound for the built-in speakers). Each 60 s run at 540p, % of one core, measured back to back (`measure.py --system`; one run each):
 
 | | App process | WindowServer, above idle | coreaudiod, above idle | All |
 |---|---|---|---|---|
@@ -126,6 +126,6 @@ The issue counts CPU over all processes. Playing video with sound also costs CPU
 Go, recommended, with one point for the product owner to decide: **how the CPU limit is counted.**
 
 - Counted for the app's process, the spike meets every criterion with a CPU copy of each frame: 31% at 540p.
-- Counted over all processes, as the issue says, it uses about 52% and does not meet the 35% limit. But a plain player of the same clip uses about 72%. Most of the extra comes from playing sound and compositing a window, which egui would pay too. So this does not argue for switching to egui.
+- Counted over all processes, as the issue says, it uses about 52% and does not meet the 35% limit. coreaudiod's 11 points come with playing any sound, and egui would pay them too. WindowServer's 11 points are about twice `ffplay`'s, so part of that may be how GPUI draws; #35 should measure whether zero copy lowers it. `ffplay`'s 72% is mostly its software decoder, so it shows that the limit is strict for any player with sound, not that GPUI is light.
 
 The suggestion is to count the limit for the app's process, and to keep WindowServer's share as a target for #35. The open items are the 30 Hz rendering, zero copy and WindowServer's share. They are improvements to make in #35, not reasons to switch. The D6 status change is the product owner's call.
