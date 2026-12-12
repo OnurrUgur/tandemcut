@@ -569,3 +569,54 @@ fn an_unsigned_command_is_neither_human_nor_agent() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(ok(&dir.0, &["log", "--by", "cli"]).contains("cli added marker m_1"));
 }
+
+/// A change that stopped after its log write, then a save from an editor buffer opened before
+/// it: the next command keeps every logged change and the person's edit, and the edit is logged
+/// with a patch that undo can take back (#70).
+#[test]
+fn a_stale_save_after_a_crash_keeps_every_logged_change() {
+    let dir = Scratch::project("stale-after-crash");
+    let out = tandemcut_env(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--in", "0", "--out", "10",
+        ],
+        AGENT,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let file = dir.0.join("film.tandem.json");
+    let last = dir.0.join(".film.tandem.last");
+    let buffer = std::fs::read_to_string(&file).unwrap();
+    let out = tandemcut_env(&dir.0, &["clip", "set", "c_1", "--volume", "0.9"], AGENT);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (file_5, last_5) = (std::fs::read(&file).unwrap(), std::fs::read(&last).unwrap());
+    let out = tandemcut_env(&dir.0, &["clip", "set", "c_1", "--opacity", "0.8"], AGENT);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // As if rev 6 stopped after its log write, then the person saves the old buffer.
+    std::fs::write(&file, file_5).unwrap();
+    std::fs::write(&last, last_5).unwrap();
+    std::fs::write(&file, buffer.replace("\"Main\"", "\"Interview\"")).unwrap();
+
+    ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let clip = &project["tracks"][0]["clips"][0];
+    assert_eq!(project["tracks"][0]["name"], "Interview");
+    assert_eq!(clip["volume"], 0.9);
+    assert_eq!(clip["opacity"], 0.8);
+    assert_eq!(
+        log_without_times(&dir.0)[4..],
+        [
+            "#5 agent:claude-code changed c_1 (volume none → 0.9)",
+            "#6 agent:claude-code changed c_1 (opacity none → 0.8)",
+            "#7 external edited the file directly (1 change)",
+            "#8 cli added marker m_1",
+        ]
+    );
+
+    // Undo takes back the marker, then the hand edit, and keeps both logged changes.
+    ok(&dir.0, &["undo"]);
+    ok(&dir.0, &["undo"]);
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(project["tracks"][0]["name"], "Main");
+    assert_eq!(project["tracks"][0]["clips"][0]["opacity"], 0.8);
+}

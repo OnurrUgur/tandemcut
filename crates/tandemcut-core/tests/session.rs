@@ -1311,3 +1311,51 @@ fn a_stale_save_without_a_last_copy_never_cancels_the_logged_change() {
     assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
     assert_eq!(records(&path).len(), 1);
 }
+
+/// Two logged changes, a crash after the second was logged (the file and `.last` stay at the
+/// first), then the person saves an editor buffer opened before both. The next open keeps both
+/// logged changes and the person's edit, and logs the edit with a patch that undo can use (#70).
+#[test]
+fn a_stale_save_after_a_crash_keeps_every_logged_change() {
+    let dir = Scratch::new("stale-after-crash");
+    let path = dir.example();
+    let last_path = log::last_path(&path);
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
+            )],
+            0,
+        )
+        .unwrap();
+    let file_1 = std::fs::read(&path).unwrap();
+    let last_1 = std::fs::read(&last_path).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "fade_in": 0.5}}),
+            )],
+            1,
+        )
+        .unwrap();
+    drop(agent);
+    // As if the second change crashed after its log write.
+    std::fs::write(&path, &file_1).unwrap();
+    std::fs::write(&last_path, &last_1).unwrap();
+    std::fs::write(&path, buffer.replace("\"Main\"", "\"Talking head\"")).unwrap();
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    let clip = &s.project().tracks[4].clips()[0];
+    assert_eq!(clip.volume, Some(0.9));
+    assert_eq!(clip.fade_in, Some(0.5));
+    let log = records(&path);
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log[2].op, "external_edit");
+    assert_eq!(
+        log[2].args,
+        json!({"patch": [{"op": "replace", "path": "/tracks/0/name", "value": "Talking head"}]})
+    );
+}
