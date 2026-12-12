@@ -8,6 +8,17 @@ Thanks for your interest. TandemCut is pre-alpha, so the most useful things righ
 - **Report a bug** with the "Bug report" template once there is code to run.
 - **Send a pull request.** For anything bigger than a small fix, open an issue first so we can agree on the direction before you spend time on it.
 
+## Building
+
+TandemCut is developed on macOS first. You need Rust (the version in `rust-toolchain.toml`) and FFmpeg 9.1 with `pkg-config`:
+
+```sh
+brew install ffmpeg pkg-config
+cargo test
+```
+
+Homebrew's FFmpeg includes GPL parts. That is fine on your machine, but it is never shipped: releases use an LGPL-only build from `scripts/build-ffmpeg-lgpl.sh` (see [THIRD_PARTY/ffmpeg/BUILD.md](THIRD_PARTY/ffmpeg/BUILD.md)). [AGENTS.md](AGENTS.md) lists every check CI runs.
+
 ## Pull requests
 
 - Branch from `main`. All changes reach `main` through a pull request and are squash-merged.

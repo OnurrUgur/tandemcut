@@ -5,7 +5,10 @@ file. Read the README first, then the docs linked at the end of this file.
 
 ## Build and test
 
+macOS first. FFmpeg 9.1 comes from Homebrew for development:
+
 ```sh
+brew install ffmpeg pkg-config                     # once; Homebrew's FFmpeg is GPL: fine to develop with, never shipped
 cargo build                                        # all crates; the toolchain is pinned in rust-toolchain.toml
 cargo test                                         # all tests
 cargo fmt --all --check
@@ -15,6 +18,10 @@ cargo run -p tandemcut-cli -- --help               # the `tandemcut` binary
 ```
 
 CI runs the same commands; the macOS job must be green before a merge.
+
+Releases ship an LGPL-only FFmpeg built by `scripts/build-ffmpeg-lgpl.sh` (see
+[THIRD_PARTY/ffmpeg/BUILD.md](THIRD_PARTY/ffmpeg/BUILD.md)). Never add `--enable-gpl`, libx264,
+libx265 or OpenH264.
 
 ## Crates
 
