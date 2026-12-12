@@ -319,16 +319,18 @@ pub enum Edit {
     /// A JSON file of operations, or `-` for standard input.
     Apply(PathBuf),
     Settings(SettingsCmd),
+    /// Media files to add as assets, and as clips with `--to-track` (#9).
+    Add(crate::add::AddCmd),
 }
 
 /// Builds the human line from the IDs a change created.
 type Describe = Box<dyn Fn(&[String]) -> String>;
 
 /// Operations to apply and the line to print when they succeed.
-struct Plan {
-    ops: Vec<Op>,
+pub(crate) struct Plan {
+    pub(crate) ops: Vec<Op>,
     /// Builds the human line from the created IDs.
-    describe: Describe,
+    pub(crate) describe: Describe,
 }
 
 /// Runs an edit command and returns its exit code. Errors are printed here, as JSON with --json.
@@ -356,7 +358,13 @@ fn try_run(
     };
     let mut session = open_session(&path)?;
     let project = session.project().clone();
-    let plan = plan(edit, &project).map_err(Failure::input)?;
+    let plan = match edit {
+        Edit::Add(cmd) => {
+            let taken = session.taken_ids().map_err(Failure::apply)?;
+            crate::add::plan_add(cmd, &project, &path, &taken).map_err(Failure::input)?
+        }
+        edit => plan(edit, &project).map_err(Failure::input)?,
+    };
     let base = opts.base.unwrap_or(project.rev);
 
     if opts.dry_run {
@@ -472,6 +480,7 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
+        Edit::Add(_) => unreachable!("planned with the session's taken IDs"),
     })
 }
 
@@ -1043,7 +1052,7 @@ fn export_subs(
 }
 
 /// The end of the last clip on a track, or 0 for an empty track.
-fn track_end(project: &Project, track: &str) -> Result<f64> {
+pub(crate) fn track_end(project: &Project, track: &str) -> Result<f64> {
     let t = project
         .tracks
         .iter()
@@ -1091,7 +1100,7 @@ fn summarize(fields: &Map<String, Value>) -> String {
         .join(", ")
 }
 
-fn time_arg(s: &str) -> Result<f64, String> {
+pub(crate) fn time_arg(s: &str) -> Result<f64, String> {
     parse_time(s).map_err(|e| e.to_string())
 }
 

@@ -186,6 +186,14 @@ impl Session {
         &self.id
     }
 
+    /// Every ID the project uses or the log shows was ever used. IDs are never reused, so a
+    /// caller that picks its own IDs (`tandemcut add` names assets after their files) avoids all
+    /// of these.
+    pub fn taken_ids(&self) -> Result<HashSet<String>, ApplyError> {
+        let history = log::read(&log::log_path(&self.path))?;
+        Ok(used_ids(&self.project, &history))
+    }
+
     /// Reads the project from disk again.
     pub fn reload(&mut self) -> Result<&Project, ApplyError> {
         let _lock = self.lock()?;

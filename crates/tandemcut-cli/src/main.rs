@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use tandemcut_core::{Issue, Preset, Project};
 
+mod add;
 mod edit;
 mod history;
 mod summary;
@@ -130,6 +131,22 @@ enum Command {
         #[command(flatten)]
         opts: EditOpts,
     },
+    /// Read what a media file holds: kind, length, size, rotation, frame rate and codecs.
+    /// Changes nothing.
+    #[command(
+        after_help = "Examples:\n  tandemcut probe media/interview.mp4\n  tandemcut probe media/interview.mp4 --json\n\nResults are cached by path, size and modification time in the user cache folder (TANDEMCUT_CACHE_DIR to choose another)."
+    )]
+    Probe(add::ProbeArgs),
+    /// Add media files to the project as assets, and with --to-track as clips one after another.
+    #[command(
+        after_help = "Examples:\n  tandemcut add media/interview.mp4 media/music.mp3\n  tandemcut add media/broll-1.mp4 media/broll-2.mp4 --to-track t_1\n  tandemcut add logo.png --to-track t_1 --at 0:10\n\nKinds come from the file itself. Paths are stored relative to the project file. A clip covers the whole file; an image clip is 5 seconds. Everything is one change (one undo step)."
+    )]
+    Add {
+        #[command(flatten)]
+        cmd: add::AddCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
     /// Apply a list of operations from a JSON file as one change (one undo step).
     #[command(
         after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
@@ -191,6 +208,8 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
         Command::Settings { cmd, opts } => Ok(edit_run(Edit::Settings(cmd), &opts)),
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
+        Command::Probe(args) => Ok(add::probe(args)),
+        Command::Add { cmd, opts } => Ok(edit_run(Edit::Add(cmd), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),
         Command::Mcp { project } => mcp(project),
