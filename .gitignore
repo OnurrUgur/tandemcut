@@ -1,5 +1,8 @@
 # Rust
 target/
+
+# FFmpeg release build (scripts/build-ffmpeg-lgpl.sh)
+vendor/
 **/*.rs.bk
 
 # Secrets and keys: never commit these
