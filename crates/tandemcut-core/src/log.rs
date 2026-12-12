@@ -22,6 +22,31 @@ pub enum Actor {
     Cli,
 }
 
+impl std::str::FromStr for Actor {
+    type Err = String;
+
+    /// Parses the form written in the log: `cli`, `human:app` or `agent:<name>`.
+    fn from_str(s: &str) -> Result<Actor, String> {
+        match s {
+            "cli" => Ok(Actor::Cli),
+            "human:app" => Ok(Actor::App),
+            _ => match s.strip_prefix("agent:") {
+                Some(name)
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) =>
+                {
+                    Ok(Actor::Agent(name.to_owned()))
+                }
+                _ => Err(format!(
+                    "unknown author {s:?}; use `cli`, `human:app` or `agent:<name>` (letters, digits, - _ .)"
+                )),
+            },
+        }
+    }
+}
+
 impl std::fmt::Display for Actor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

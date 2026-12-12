@@ -8,13 +8,18 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use tandemcut_core::{Issue, Preset, Project};
 
-// Shared by the edit commands (issue #14); only tested until then.
-#[allow(dead_code)]
+mod edit;
 mod time;
 
+use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, TrackCmd};
+
 /// TandemCut: a video editor where you and your AI agent edit the same project.
+///
+/// Edit commands exit with 0 when the change was made, 1 for invalid input, 2 when the change
+/// would make the project invalid, 3 on a conflict with another change, and 4 when a track is
+/// locked. Set TANDEMCUT_ACTOR (for example agent:claude-code) to sign your changes in the log.
 #[derive(Debug, Parser)]
-#[command(name = "tandemcut", version, about, long_about = None)]
+#[command(name = "tandemcut", version, about, long_about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -48,6 +53,37 @@ enum Command {
     /// Print the JSON Schema of the project format.
     #[command(after_help = "Example:\n  tandemcut schema > tandemcut.schema.json")]
     Schema,
+    /// Add, trim, split, move, remove or change clips.
+    Clip {
+        #[command(subcommand)]
+        cmd: ClipCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Add, remove, rename, mute or lock tracks.
+    Track {
+        #[command(subcommand)]
+        cmd: TrackCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Add or remove timeline markers.
+    Marker {
+        #[command(subcommand)]
+        cmd: MarkerCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Apply a list of operations from a JSON file as one change (one undo step).
+    #[command(
+        after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
+    )]
+    Apply {
+        /// The JSON file of operations, or - for standard input.
+        file: PathBuf,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -68,7 +104,18 @@ impl From<PresetArg> for Preset {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // Usage errors exit with 1 (invalid input): 2 means "validation failed" for edit commands.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() {
+                ExitCode::from(edit::EXIT_INVALID_INPUT)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
     match run(cli.command) {
         Ok(code) => code,
         Err(e) => {
@@ -86,7 +133,15 @@ fn run(command: Command) -> Result<ExitCode> {
             print!("{}", tandemcut_core::schema_string());
             Ok(ExitCode::SUCCESS)
         }
+        Command::Clip { cmd, opts } => Ok(edit_run(Edit::Clip(cmd), &opts)),
+        Command::Track { cmd, opts } => Ok(edit_run(Edit::Track(cmd), &opts)),
+        Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
+        Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
     }
+}
+
+fn edit_run(edit: Edit, opts: &EditOpts) -> ExitCode {
+    edit::run(edit, opts, || find_project(Path::new(".")))
 }
 
 fn new(name: &str, preset: Preset, fps: f64) -> Result<ExitCode> {

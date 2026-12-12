@@ -86,6 +86,15 @@ fn conflict_reason(c: &Conflict) -> String {
     }
 }
 
+/// How [`Session::apply_with`] runs.
+#[derive(Debug, Clone, Copy, Default)]
+struct Mode {
+    /// Undo: operations may bring back IDs that existed before.
+    restoring: bool,
+    /// Write nothing; return what would be written.
+    dry: bool,
+}
+
 /// One editor's connection to a project file.
 pub struct Session {
     path: PathBuf,
@@ -140,7 +149,25 @@ impl Session {
     /// on is unchanged; otherwise the whole call fails with a [`Conflict`] and nothing is written.
     /// IDs the operations leave out are filled in (`c_7`, ...) and returned in `created_ids`.
     pub fn apply(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
-        self.apply_with(ops, base_rev, false)
+        self.apply_with(ops, base_rev, Mode::default())
+            .map(|(applied, _)| applied)
+    }
+
+    /// Runs [`apply`](Self::apply) without writing anything: returns what it would produce, or
+    /// the same error. For `--dry-run`.
+    pub fn preview(
+        &mut self,
+        ops: Vec<Op>,
+        base_rev: u64,
+    ) -> Result<(Applied, Project), ApplyError> {
+        self.apply_with(
+            ops,
+            base_rev,
+            Mode {
+                dry: true,
+                ..Mode::default()
+            },
+        )
     }
 
     /// Like [`apply`](Self::apply), for undo: operations may bring back IDs that existed before.
@@ -149,7 +176,15 @@ impl Session {
     /// `base_rev`: the inverse expects the state that record produced, so it conflicts if anyone
     /// changed the same things since (D8).
     pub fn apply_undo(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
-        self.apply_with(ops, base_rev, true)
+        self.apply_with(
+            ops,
+            base_rev,
+            Mode {
+                restoring: true,
+                ..Mode::default()
+            },
+        )
+        .map(|(applied, _)| applied)
     }
 
     /// Test hook: end the process right after the log is written, before the JSON is.
@@ -162,10 +197,14 @@ impl Session {
         &mut self,
         ops: Vec<Op>,
         base_rev: u64,
-        restoring: bool,
-    ) -> Result<Applied, ApplyError> {
+        mode: Mode,
+    ) -> Result<(Applied, Project), ApplyError> {
         let _lock = self.lock()?;
-        let mut current = self.recover()?;
+        let mut current = if mode.dry {
+            read_file(&self.path)?
+        } else {
+            self.recover()?
+        };
         let mut history = log::read(&log::log_path(&self.path))?;
         let mut records = Vec::new();
         let at = log::now();
@@ -176,12 +215,18 @@ impl Session {
         if current.head.as_deref() != Some(content_hash(&current).as_str()) {
             let rev = current.rev + 1;
             let record = self.record(rev, current.rev, &at, &batch, EXTERNAL_EDIT, json!({}));
-            log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+            if !mode.dry {
+                log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+            }
             history.push(record);
             current.rev = rev;
-            self.write(&mut current)?;
+            if !mode.dry {
+                self.write(&mut current)?;
+            }
         }
-        self.project = current.clone();
+        if !mode.dry {
+            self.project = current.clone();
+        }
 
         if base_rev > current.rev {
             return Err(rejected(
@@ -200,7 +245,7 @@ impl Session {
         // 2. Fill in missing IDs; refuse IDs that were ever used.
         let mut ops: Vec<Op> = ops.into_iter().flat_map(flatten).collect();
         let used = used_ids(&current, &history);
-        let created_ids = assign_ids(&mut ops, &used, restoring)?;
+        let created_ids = assign_ids(&mut ops, &used, mode.restoring)?;
 
         // 3. What each operation depended on, read at the caller's revision.
         let current_value = to_value(&current);
@@ -280,15 +325,21 @@ impl Session {
             return Err(ApplyError::Invalid(new_issues));
         }
 
+        next.rev = rev;
+        let applied = Applied { rev, created_ids };
+        if mode.dry {
+            next.head = Some(content_hash(&next));
+            return Ok((applied, next));
+        }
+
         // 6. Log first, then the JSON: a crash in between is repaired on the next open.
         log::append(&log::log_path(&self.path), &records)?;
         if self.crash_after_log {
             std::process::abort();
         }
-        next.rev = rev;
         self.write(&mut next)?;
-        self.project = next;
-        Ok(Applied { rev, created_ids })
+        self.project = next.clone();
+        Ok((applied, next))
     }
 
     /// Reads the JSON and finishes what a crashed writer left: log records past the file's

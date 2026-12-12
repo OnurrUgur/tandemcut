@@ -29,3 +29,18 @@ pub fn schema_string() -> String {
     text.push('\n');
     text
 }
+
+/// The change from `before` to `after` as an RFC 6902 JSON Patch (for `--dry-run` and, later,
+/// stored direct edits, #25). `rev` and `head` are bookkeeping and left out.
+pub fn json_patch(before: &Project, after: &Project) -> serde_json::Value {
+    let value = |p: &Project| {
+        let mut p = p.clone();
+        p.rev = 0;
+        p.head = None;
+        let mut v = serde_json::to_value(&p).expect("a project always serializes");
+        canonical::normalize_numbers(&mut v);
+        v
+    };
+    serde_json::to_value(json_patch::diff(&value(before), &value(after)))
+        .expect("a patch always serializes")
+}
