@@ -1,0 +1,592 @@
+//! The edit commands (#14), run as the real binary: exact human and `--json` output of every
+//! command, exit codes, conflicts between two writers, and the Demo 1 script end to end.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir =
+            std::env::temp_dir().join(format!("tandemcut-edit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    /// An empty horizontal project with two assets and one video track `t_1`, at rev 3.
+    fn project(name: &str) -> Scratch {
+        let dir = Scratch::new(name);
+        ok(&dir.0, &["new", "film", "--preset", "horizontal"]);
+        ok(
+            &dir.0,
+            &["track", "add", "--kind", "video", "--name", "Main"],
+        );
+        std::fs::write(dir.0.join("assets.json"), ASSETS).unwrap();
+        ok(&dir.0, &["apply", "assets.json"]);
+        dir
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const ASSETS: &str = r#"[
+  {"op": "add_asset", "args": {"asset": {"id": "a_talk", "kind": "video", "path": "media/talk.mp4"}}},
+  {"op": "add_asset", "args": {"asset": {"id": "a_music", "kind": "audio", "path": "media/music.mp3"}}}
+]"#;
+
+fn tandemcut_env(dir: &Path, args: &[&str], actor: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tandemcut"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env_remove("TANDEMCUT_ACTOR");
+    if let Some(a) = actor {
+        cmd.env("TANDEMCUT_ACTOR", a);
+    }
+    cmd.output().unwrap()
+}
+
+fn tandemcut(dir: &Path, args: &[&str]) -> Output {
+    tandemcut_env(dir, args, None)
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let out = tandemcut(dir, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    stdout(&out)
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn json_out(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}{}", stdout(o), stderr(o)))
+}
+
+fn log_lines(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("film.tandem.log.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Every command once, in an order that leaves something for the next. Each entry: arguments,
+/// the human line, and the IDs `--json` reports as created.
+const STEPS: &[(&[&str], &str, &[&str])] = &[
+    (
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--in", "2", "--out", "0:14.5",
+        ],
+        "Added clip c_1 on t_1 at 0:00.000, 0:12.500 long",
+        &["c_1"],
+    ),
+    (
+        &[
+            "clip",
+            "add",
+            "--track",
+            "t_1",
+            "--asset",
+            "a_talk",
+            "--in",
+            "20",
+            "--duration",
+            "5",
+        ],
+        "Added clip c_2 on t_1 at 0:12.500, 0:05.000 long",
+        &["c_2"],
+    ),
+    (
+        &["clip", "split", "c_1", "--at", "6"],
+        "Split clip c_1 at 0:06.000; the right part is c_3",
+        &["c_3"],
+    ),
+    (
+        &["clip", "trim", "c_3", "--out", "14"],
+        "Trimmed clip c_3: out 0:14.000",
+        &[],
+    ),
+    (
+        &["clip", "move", "c_2", "--start", "0:20"],
+        "Moved clip c_2 to 0:20.000",
+        &[],
+    ),
+    (
+        &[
+            "clip",
+            "set",
+            "c_2",
+            "--volume",
+            "0.5",
+            "--fade-out",
+            "0.25",
+        ],
+        "Updated clip c_2: volume 0.5, fade_out 0:00.250",
+        &[],
+    ),
+    (
+        &["track", "add", "--kind", "text", "--name", "Titles"],
+        "Added text track t_2",
+        &["t_2"],
+    ),
+    (
+        &[
+            "clip",
+            "add",
+            "--track",
+            "t_2",
+            "--text",
+            "Hello",
+            "--start",
+            "1",
+            "--duration",
+            "2",
+        ],
+        "Added text clip c_4 on t_2 at 0:01.000, 0:02.000 long",
+        &["c_4"],
+    ),
+    (
+        &["clip", "set", "c_4", "--text", "Hi", "--opacity", "0.8"],
+        "Updated clip c_4: opacity 0.8, text \"Hi\"",
+        &[],
+    ),
+    (
+        &["marker", "add", "--at", "1:00", "--label", "end"],
+        "Added marker m_1 at 1:00.000",
+        &["m_1"],
+    ),
+    (&["marker", "rm", "m_1"], "Removed marker m_1", &[]),
+    (&["clip", "rm", "c_4"], "Removed clip c_4", &[]),
+    (
+        &["track", "set", "t_2", "--name", "Words", "--locked"],
+        "Updated track t_2: name \"Words\", locked true",
+        &[],
+    ),
+    (
+        &["track", "set", "t_2", "--locked", "false"],
+        "Updated track t_2: locked false",
+        &[],
+    ),
+    (&["track", "rm", "t_2"], "Removed track t_2", &[]),
+];
+
+#[test]
+fn every_command_prints_one_human_line() {
+    let dir = Scratch::project("human");
+    let mut rev = 3;
+    for (args, line, _) in STEPS {
+        // A clip_set with two kinds of fields is two operations, so two revisions.
+        rev += if args.contains(&"--text") && args.contains(&"set") {
+            2
+        } else {
+            1
+        };
+        let out = ok(&dir.0, args);
+        assert_eq!(out, format!("{line} (rev {rev}).\n"), "{args:?}");
+    }
+    assert_eq!(ok(&dir.0, &["validate"]), "film.tandem.json is valid.\n");
+}
+
+#[test]
+fn every_command_prints_json_with_json() {
+    let dir = Scratch::project("json");
+    let mut rev = 3;
+    for (args, _, ids) in STEPS {
+        rev += if args.contains(&"--text") && args.contains(&"set") {
+            2
+        } else {
+            1
+        };
+        let mut args = args.to_vec();
+        args.push("--json");
+        let out = tandemcut(&dir.0, &args);
+        assert!(out.status.success(), "{args:?}: {}", stdout(&out));
+        assert_eq!(
+            json_out(&out),
+            json!({"ok": true, "rev": rev, "created_ids": ids, "warnings": []}),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn dry_run_prints_a_patch_and_writes_nothing() {
+    let dir = Scratch::project("dry");
+    ok(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--out", "5",
+        ],
+    );
+    let before = std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap();
+    let log_before = log_lines(&dir.0).len();
+
+    let out = ok(
+        &dir.0,
+        &["clip", "move", "c_1", "--start", "3", "--dry-run"],
+    );
+    assert_eq!(
+        out,
+        "Dry run, nothing written: Moved clip c_1 to 0:03.000 (would be rev 5).\n\
+         [\n  {\n    \"op\": \"replace\",\n    \"path\": \"/tracks/0/clips/0/start\",\n    \"value\": 3\n  }\n]\n"
+    );
+    let out = tandemcut(
+        &dir.0,
+        &[
+            "clip",
+            "set",
+            "c_1",
+            "--volume",
+            "0.5",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        json_out(&out),
+        json!({
+            "ok": true,
+            "dry_run": true,
+            "rev": 5,
+            "created_ids": [],
+            "patch": [{"op": "add", "path": "/tracks/0/clips/0/volume", "value": 0.5}],
+            "warnings": [],
+        })
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap(),
+        before
+    );
+    assert_eq!(log_lines(&dir.0).len(), log_before);
+}
+
+#[test]
+fn exit_codes_say_what_went_wrong() {
+    let dir = Scratch::project("codes");
+    ok(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--out", "5",
+        ],
+    );
+
+    // 1: invalid input, from clap, from our own checks and from the operation.
+    for args in [
+        &["clip", "trim"][..],
+        &["clip", "add", "--track", "t_1"],
+        &["clip", "trim", "c_99", "--out", "1"],
+        &["clip", "move", "c_1", "--start", "soon"],
+    ] {
+        let out = tandemcut(&dir.0, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+    }
+    let out = tandemcut(&dir.0, &["clip", "trim", "c_99", "--out", "1", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_out(&out)["error"]["code"], "NOT_FOUND");
+
+    // 2: the result would not validate.
+    let out = tandemcut(&dir.0, &["clip", "set", "c_1", "--volume", "5"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        stderr(&out),
+        "error: the change would make the project invalid:\n  \
+         $.tracks[0].clips[0].volume: volume must be between 0 and 2, got 5\n"
+    );
+
+    // 4: locked track.
+    ok(&dir.0, &["track", "set", "t_1", "--locked"]);
+    let out = tandemcut(&dir.0, &["clip", "rm", "c_1", "--json"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(
+        json_out(&out),
+        json!({"ok": false, "error": {
+            "code": "TRACK_LOCKED",
+            "message": "track t_1 is locked; unlock it first",
+            "op_index": 0,
+            "op": "remove_clip",
+        }})
+    );
+    // Nothing was written by any failure.
+    assert_eq!(ok(&dir.0, &["validate"]), "film.tandem.json is valid.\n");
+}
+
+#[test]
+fn a_parallel_edit_of_the_same_field_exits_with_3_and_shows_it() {
+    let dir = Scratch::project("conflict");
+    ok(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--out", "5",
+        ],
+    );
+    // The agent reads rev 4. Meanwhile a person changes the volume.
+    let read = ok(
+        &dir.0,
+        &["clip", "set", "c_1", "--opacity", "0.9", "--json"],
+    );
+    assert!(read.contains("\"rev\": 5"));
+    let person = tandemcut_env(
+        &dir.0,
+        &["clip", "set", "c_1", "--volume", "0.8"],
+        Some("human:app"),
+    );
+    assert!(person.status.success());
+
+    // A change to another field still applies on top of rev 5.
+    let out = tandemcut_env(
+        &dir.0,
+        &["clip", "set", "c_1", "--fade-in", "0.5", "--base", "5"],
+        Some("agent:claude-code"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // The same field conflicts, with the other side's change in the output.
+    let out = tandemcut_env(
+        &dir.0,
+        &[
+            "clip", "set", "c_1", "--volume", "0.2", "--base", "5", "--json",
+        ],
+        Some("agent:claude-code"),
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let v = json_out(&out);
+    assert_eq!(v["error"]["code"], "CONFLICT");
+    let c = &v["error"]["conflict"];
+    assert_eq!(c["op"], "set_clip");
+    assert_eq!(
+        c["mismatches"],
+        json!([{"path": "clips.c_1.volume", "expected": null, "found": 0.8}])
+    );
+    assert_eq!(c["theirs"][0]["by"], "human:app");
+    assert_eq!(c["theirs"][0]["args"], json!({"id": "c_1", "volume": 0.8}));
+
+    let out = tandemcut_env(
+        &dir.0,
+        &["clip", "set", "c_1", "--volume", "0.2", "--base", "5"],
+        Some("agent:claude-code"),
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let err = stderr(&out);
+    assert!(
+        err.starts_with(
+            "error: conflict: what this edit touches changed since your revision\n  \
+             clips.c_1.volume: you read nothing, the file now has 0.8\n  \
+             changed by human:app at rev 6: set_clip {\"id\":\"c_1\",\"volume\":0.8}\n"
+        ),
+        "{err}"
+    );
+
+    // The log names every author.
+    let by: Vec<String> = log_lines(&dir.0)
+        .iter()
+        .map(|r| r["by"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(by.last().unwrap(), "agent:claude-code");
+    assert!(by.contains(&"human:app".to_owned()));
+}
+
+#[test]
+fn apply_takes_a_list_one_op_or_stdin_as_one_batch() {
+    let dir = Scratch::project("apply");
+    std::fs::write(
+        dir.0.join("one.json"),
+        r#"{"op": "add_marker", "args": {"marker": {"time": 2}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ok(&dir.0, &["apply", "one.json"]),
+        "Applied 1 operation as one change (rev 4).\n"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tandemcut"))
+        .args(["apply", "-", "--json"])
+        .current_dir(&dir.0)
+        .env_remove("TANDEMCUT_ACTOR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        child.stdin.as_mut().unwrap(),
+        br#"{"ops": [
+            {"op": "add_clip", "args": {"track": "t_1", "clip": {"asset": "a_talk", "start": 0, "in": 0, "out": 4}}},
+            {"op": "add_marker", "args": {"marker": {"time": 4, "label": "end"}}}
+        ]}"#,
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        json_out(&out),
+        json!({"ok": true, "rev": 6, "created_ids": ["c_1", "m_2"], "warnings": []})
+    );
+    let log = log_lines(&dir.0);
+    let last_two = &log[log.len() - 2..];
+    assert_eq!(last_two[0]["batch"], last_two[1]["batch"], "one undo step");
+
+    // A bad operation is invalid input and changes nothing.
+    std::fs::write(dir.0.join("bad.json"), r#"[{"op": "explode"}]"#).unwrap();
+    let out = tandemcut(&dir.0, &["apply", "bad.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).starts_with("error: operation 0: "),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn project_option_and_actor_variable() {
+    let dir = Scratch::project("project-option");
+    let elsewhere = Scratch::new("elsewhere");
+    let file = dir.0.join("film.tandem.json");
+    let out = tandemcut_env(
+        &elsewhere.0,
+        &[
+            "marker",
+            "add",
+            "--at",
+            "3",
+            "--project",
+            file.to_str().unwrap(),
+        ],
+        Some("agent:claude-code"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(log_lines(&dir.0).last().unwrap()["by"], "agent:claude-code");
+
+    let out = tandemcut_env(&dir.0, &["marker", "add", "--at", "3"], Some("robot"));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("TANDEMCUT_ACTOR"));
+
+    let out = tandemcut(&elsewhere.0, &["marker", "add", "--at", "3", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_out(&out)["error"]["code"], "BAD_INPUT");
+}
+
+#[test]
+fn every_help_shows_an_example() {
+    let dir = Scratch::new("help");
+    for cmd in [
+        &["clip", "add"][..],
+        &["clip", "trim"],
+        &["clip", "split"],
+        &["clip", "move"],
+        &["clip", "rm"],
+        &["clip", "set"],
+        &["track", "add"],
+        &["track", "rm"],
+        &["track", "set"],
+        &["marker", "add"],
+        &["marker", "rm"],
+        &["subs", "import"],
+        &["subs", "export"],
+        &["apply"],
+    ] {
+        let mut args = cmd.to_vec();
+        args.push("--help");
+        let help = ok(&dir.0, &args);
+        assert!(
+            help.contains("\n  tandemcut "),
+            "{cmd:?} has no example:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn demo1_script_builds_a_project_from_scratch() {
+    let dir = Scratch::new("demo1");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/demo1-cli.sh");
+    let out = Command::new("sh")
+        .arg(script)
+        .arg(dir.0.join("demo"))
+        .env("TANDEMCUT", env!("CARGO_BIN_EXE_tandemcut"))
+        .env_remove("TANDEMCUT_ACTOR")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).ends_with("demo.tandem.json is valid.\n"));
+
+    let project: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.0.join("demo/demo.tandem.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        project["tracks"][0]["clips"],
+        json!([
+            {"id": "c_take", "asset": "a_talk", "start": 0, "in": 3, "out": 15.4},
+            {"id": "c_after", "asset": "a_talk", "start": 12.4, "in": 18, "out": 40}
+        ])
+    );
+    assert_eq!(project["tracks"][1]["locked"], true);
+    assert_eq!(project["tracks"][2]["clips"][0]["volume"], 0.3);
+    let log = std::fs::read_to_string(dir.0.join("demo/demo.tandem.log.jsonl")).unwrap();
+    assert!(
+        log.lines()
+            .all(|l| l.contains("\"by\":\"agent:demo-script\""))
+    );
+}
+
+#[test]
+fn srt_import_then_export_gives_the_same_file() {
+    let dir = Scratch::project("srt");
+    let clean = "1\n00:00:01,000 --> 00:00:02,500\nHello there\n\n\
+                 2\n00:00:03,000 --> 00:00:05,250\nTwo lines\nof text\n\n";
+    std::fs::write(dir.0.join("in.srt"), clean).unwrap();
+    assert_eq!(
+        ok(&dir.0, &["subs", "import", "in.srt"]),
+        "Imported 2 subtitles from in.srt into t_subs (rev 5).\n"
+    );
+    assert_eq!(
+        ok(&dir.0, &["subs", "export", "out.srt"]),
+        "Wrote 2 subtitles from t_subs to out.srt.\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("out.srt")).unwrap(),
+        clean
+    );
+
+    // Importing again replaces the captions, in one change, with the offset applied.
+    let out = tandemcut(
+        &dir.0,
+        &["subs", "import", "in.srt", "--offset", "1", "--json"],
+    );
+    assert_eq!(
+        json_out(&out),
+        json!({"ok": true, "rev": 6, "created_ids": ["s_3", "s_4"], "warnings": []})
+    );
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["captions"],
+        json!([
+            {"id": "s_3", "start": 2, "end": 3.5, "text": "Hello there"},
+            {"id": "s_4", "start": 4, "end": 6.25, "text": "Two lines\nof text"}
+        ])
+    );
+    assert!(project["tracks"][1]["captions"][0].get("words").is_none());
+
+    std::fs::write(dir.0.join("bad.srt"), "1\nsoon\nHi\n").unwrap();
+    let out = tandemcut(&dir.0, &["subs", "import", "bad.srt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("line 1"), "{}", stderr(&out));
+}

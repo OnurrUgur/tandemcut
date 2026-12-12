@@ -17,9 +17,10 @@ A 20-second talking-head clip with music, a title, and generated subtitles.
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/OnurrUgur/tandemcut/main/schema/tandemcut-0.1.schema.json",
   "tandemcut": "0.1",
   "rev": 17,
-  "head": "aa12cd078393fe15",
+  "head": "329cf64ec1ba328b",
   "settings": {
     "width": 1080,
     "height": 1920,
@@ -206,6 +207,18 @@ Tools always write the file the same way, so the same project gives the same byt
 
 You can write the file any way you like; the next tool that saves it puts it back in this layout.
 
+## Completion in your editor
+
+`tandemcut new` puts a `$schema` link at the top of the file, pointing at [schema/tandemcut-0.1.schema.json](../schema/tandemcut-0.1.schema.json) on GitHub. VS Code and Zed read it on their own: open the project and you get field completion, a short description on hover, and a warning on a wrong value: `"fps": "thirty"`, a track `kind` of `"vidoe"`, or a missing required field such as a misspelled `settings`. Other unknown fields are allowed, because tools keep them (rule 4 below). `tandemcut validate` does the checks the schema can't, such as overlapping clips.
+
+To add it to an older project, put this line first:
+
+```text
+"$schema": "https://raw.githubusercontent.com/OnurrUgur/tandemcut/main/schema/tandemcut-0.1.schema.json",
+```
+
+Offline, or to pin a version, point it at a local copy (`tandemcut schema > tandemcut.schema.json`, then `"$schema": "./tandemcut.schema.json"`). The link is optional and kept like any other field.
+
 ## Editing rules for humans and agents
 
 These rules make it safe for the app and an agent to work on the same file.
@@ -218,6 +231,16 @@ These rules make it safe for the app and an agent to work on the same file.
 6. **Write atomically.** Write to a temporary file, then rename, so a reader never sees half a file.
 
 The operations, each logged under its name: `add_asset`, `remove_asset` (only if unused), `add_track`, `remove_track` (only if empty), `set_track` (`name`, `muted`, `locked`), `add_clip`, `remove_clip`, `move_clip` (`start` and/or `track`), `trim_clip` (`start`, `in`, `out`, `duration`), `split_clip`, `set_clip` (`volume`, `opacity`, `transform`, `fade_in`, `fade_out`, `transition_in`), `add_text`, `set_text` (`text`, `style`, `position`, `animation`, `start`, `duration`), `add_caption`, `set_caption`, `remove_caption`, `replace_captions`, `set_settings`, `add_marker`, `remove_marker`. Setting a field to `null` removes it. A new thing without an `id` gets the next free one: `a_`, `t_`, `c_`, `s_` or `m_` and a number.
+
+From the command line every operation has a command: `tandemcut clip add|trim|split|move|rm|set`, `tandemcut track add|rm|set`, `tandemcut marker add|rm`, `tandemcut subs import|export` for `.srt` files, and `tandemcut apply <ops.json>` for a list of operations as one change (one undo step). They take `--project`, `--base <rev>` (the revision you read; a stale change to the same thing is a conflict), `--json` and `--dry-run` (prints a JSON Patch, writes nothing). `TANDEMCUT_ACTOR` (for example `agent:claude-code`) is recorded as `by`. Exit codes: 0 ok, 1 invalid input, 2 validation failed, 3 conflict, 4 locked track. `scripts/demo1-cli.sh` builds a small project with them. `tandemcut log` lists the changes in plain words (`#18 12:04 agent:claude-code trimmed c_12 (out 10.2 → 9.4)`); `tandemcut undo` takes back the newest change, or `--by agent`, `--rev <n>`, `--batch <id>` or a whole `--session <id>`; `tandemcut redo` takes back the newest undo. An undo is logged like any change, with `undoes: <rev>` ([D8](decisions.md#d8-undo-of-agent-changes)).
+
+`tandemcut completions <bash|zsh|fish>` prints a completion script for commands and options (clip and track IDs are not completed yet). For zsh on macOS:
+
+```sh
+mkdir -p ~/.zfunc && tandemcut completions zsh > ~/.zfunc/_tandemcut
+# in ~/.zshrc, before compinit:
+fpath=(~/.zfunc $fpath)
+```
 
 The app watches the file. When another writer changes it, the app reloads, highlights the clips whose IDs changed, and lists the change by author so it can be undone.
 

@@ -22,9 +22,11 @@ tandemcut-mcp = { path = "crates/tandemcut-mcp" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 schemars = { version = "1.2", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+json-patch = "5"
 serde_path_to_error = "0.1"
 sha2 = "0.11"
 thiserror = "2"

@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::canonical::normalize_numbers;
+use crate::history::{Selector, View};
 use crate::log::{self, ABORTED, Actor, EXTERNAL_EDIT, Record};
 use crate::ops::{self, Checks, Op, OpError};
 use crate::validate::all_ids;
@@ -69,6 +70,9 @@ pub enum ApplyError {
     Invalid(Vec<Issue>),
     #[error("revision {base_rev} cannot be rebuilt from the log; read the project again")]
     BaseUnavailable { base_rev: u64 },
+    /// `undo` or `redo` found nothing it can take back.
+    #[error("{0}")]
+    NothingToUndo(String),
     #[error("another editor held the project lock for more than {} s", LOCK_TIMEOUT.as_secs())]
     LockTimeout,
     #[error(transparent)]
@@ -86,12 +90,32 @@ fn conflict_reason(c: &Conflict) -> String {
     }
 }
 
+/// How [`Session::apply_with`] runs.
+#[derive(Debug, Clone, Copy, Default)]
+struct Mode {
+    /// Undo: operations may bring back IDs that existed before.
+    restoring: bool,
+    /// Write nothing; return what would be written.
+    dry: bool,
+}
+
+/// What [`Session::apply_with`] is asked to do.
+enum Request {
+    /// New operations, made against revision `base_rev`.
+    Ops {
+        ops: Vec<Op>,
+        base_rev: u64,
+    },
+    /// Stored inverses of records chosen under the lock.
+    Undo(Selector),
+    Redo,
+}
+
 /// One editor's connection to a project file.
 pub struct Session {
     path: PathBuf,
     actor: Actor,
     id: String,
-    batches: u64,
     project: Project,
     crash_after_log: bool,
 }
@@ -104,7 +128,6 @@ impl Session {
             id: new_token("s", &path),
             path,
             actor,
-            batches: 0,
             project: Project::new(crate::Preset::Horizontal, 30.0),
             crash_after_log: false,
         };
@@ -140,7 +163,38 @@ impl Session {
     /// on is unchanged; otherwise the whole call fails with a [`Conflict`] and nothing is written.
     /// IDs the operations leave out are filled in (`c_7`, ...) and returned in `created_ids`.
     pub fn apply(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
-        self.apply_with(ops, base_rev, false)
+        self.apply_with(Request::Ops { ops, base_rev }, Mode::default())
+            .map(|(applied, _)| applied)
+    }
+
+    /// Takes back logged changes by writing their stored inverses as new records, which carry
+    /// `undoes` (D8). A batch or a whole session is taken back in one go or not at all. If
+    /// anything changed the same things since, the undo is a [`Conflict`] and nothing is written.
+    pub fn undo(&mut self, selector: Selector) -> Result<Applied, ApplyError> {
+        self.apply_with(Request::Undo(selector), Mode::default())
+            .map(|(applied, _)| applied)
+    }
+
+    /// Takes back the newest undo, as long as nothing but undo and redo happened since.
+    pub fn redo(&mut self) -> Result<Applied, ApplyError> {
+        self.apply_with(Request::Redo, Mode::default())
+            .map(|(applied, _)| applied)
+    }
+
+    /// Runs [`apply`](Self::apply) without writing anything: returns what it would produce, or
+    /// the same error. For `--dry-run`.
+    pub fn preview(
+        &mut self,
+        ops: Vec<Op>,
+        base_rev: u64,
+    ) -> Result<(Applied, Project), ApplyError> {
+        self.apply_with(
+            Request::Ops { ops, base_rev },
+            Mode {
+                dry: true,
+                ..Mode::default()
+            },
+        )
     }
 
     /// Like [`apply`](Self::apply), for undo: operations may bring back IDs that existed before.
@@ -149,7 +203,14 @@ impl Session {
     /// `base_rev`: the inverse expects the state that record produced, so it conflicts if anyone
     /// changed the same things since (D8).
     pub fn apply_undo(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
-        self.apply_with(ops, base_rev, true)
+        self.apply_with(
+            Request::Ops { ops, base_rev },
+            Mode {
+                restoring: true,
+                ..Mode::default()
+            },
+        )
+        .map(|(applied, _)| applied)
     }
 
     /// Test hook: end the process right after the log is written, before the JSON is.
@@ -160,61 +221,114 @@ impl Session {
 
     fn apply_with(
         &mut self,
-        ops: Vec<Op>,
-        base_rev: u64,
-        restoring: bool,
-    ) -> Result<Applied, ApplyError> {
+        request: Request,
+        mode: Mode,
+    ) -> Result<(Applied, Project), ApplyError> {
         let _lock = self.lock()?;
-        let mut current = self.recover()?;
+        let mut current = if mode.dry {
+            read_file(&self.path)?
+        } else {
+            self.recover()?
+        };
         let mut history = log::read(&log::log_path(&self.path))?;
         let mut records = Vec::new();
         let at = log::now();
-        self.batches += 1;
-        let batch = format!("b{}", self.batches);
+        let batch = new_token("b", &self.path);
 
-        // 1. A content hash that does not match means someone edited the JSON directly.
+        // 1. A content hash that does not match means someone edited the JSON directly. It is a
+        //    change of its own, in a batch of its own.
         if current.head.as_deref() != Some(content_hash(&current).as_str()) {
             let rev = current.rev + 1;
-            let record = self.record(rev, current.rev, &at, &batch, EXTERNAL_EDIT, json!({}));
-            log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+            let edit_batch = new_token("b", &self.path);
+            let record = self.record(rev, current.rev, &at, &edit_batch, EXTERNAL_EDIT, json!({}));
+            if !mode.dry {
+                log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+            }
             history.push(record);
             current.rev = rev;
-            self.write(&mut current)?;
+            if !mode.dry {
+                self.write(&mut current)?;
+            }
         }
-        self.project = current.clone();
-
-        if base_rev > current.rev {
-            return Err(rejected(
-                0,
-                "",
-                OpError {
-                    code: "BAD_BASE",
-                    message: format!(
-                        "revision {base_rev} is newer than the project (revision {})",
-                        current.rev
-                    ),
-                },
-            ));
+        if !mode.dry {
+            self.project = current.clone();
         }
 
-        // 2. Fill in missing IDs; refuse IDs that were ever used.
-        let mut ops: Vec<Op> = ops.into_iter().flat_map(flatten).collect();
-        let used = used_ids(&current, &history);
-        let created_ids = assign_ids(&mut ops, &used, restoring)?;
-
-        // 3. What each operation depended on, read at the caller's revision.
         let current_value = to_value(&current);
-        let mut base = if base_rev == current.rev {
-            current_value.clone()
-        } else {
-            rebuild(&current_value, &history, base_rev)
-                .ok_or(ApplyError::BaseUnavailable { base_rev })?
+        let (ops, pres, created_ids, since, base, undoes) = match request {
+            Request::Ops { ops, base_rev } => {
+                if base_rev > current.rev {
+                    return Err(rejected(
+                        0,
+                        "",
+                        OpError {
+                            code: "BAD_BASE",
+                            message: format!(
+                                "revision {base_rev} is newer than the project (revision {})",
+                                current.rev
+                            ),
+                        },
+                    ));
+                }
+
+                // 2. Fill in missing IDs; refuse IDs that were ever used.
+                let mut ops: Vec<Op> = ops.into_iter().flat_map(flatten).collect();
+                let used = used_ids(&current, &history);
+                let created_ids = assign_ids(&mut ops, &used, mode.restoring)?;
+
+                // 3. What each operation depended on, read at the caller's revision.
+                let mut base = if base_rev == current.rev {
+                    current_value.clone()
+                } else {
+                    rebuild(&current_value, &history, base_rev)
+                        .ok_or(ApplyError::BaseUnavailable { base_rev })?
+                };
+                let mut pres = Vec::with_capacity(ops.len());
+                for (i, op) in ops.iter().enumerate() {
+                    pres.push(ops::pre(&base, op));
+                    ops::apply(&mut base, op, Checks::default())
+                        .map_err(|e| rejected(i, &op.name(), e))?;
+                }
+                let undoes = vec![None; ops.len()];
+                (ops, pres, created_ids, base_rev, base_rev, undoes)
+            }
+            Request::Undo(_) | Request::Redo => {
+                // 2-3. The stored inverses, newest first. Each one expects what its record
+                //      produced, read at that record's revision (D8).
+                let view = View::new(&history);
+                let targets = match &request {
+                    Request::Undo(selector) => view.undo_targets(selector),
+                    _ => view.redo_targets(),
+                }
+                .map_err(ApplyError::NothingToUndo)?;
+                let wanted: HashSet<u64> = targets.iter().map(|r| r.rev).collect();
+                let since = targets.iter().map(|r| r.rev).min().unwrap_or(current.rev) - 1;
+                let mut found = std::collections::HashMap::new();
+                rebuild_with(&current_value, &history, since, |state, record| {
+                    if wanted.contains(&record.rev) {
+                        let op = inverse_of(record)?;
+                        found.insert(record.rev, (ops::pre(state, &op), op));
+                    }
+                    Some(())
+                })
+                .ok_or(ApplyError::BaseUnavailable { base_rev: since })?;
+                let mut ops = Vec::new();
+                let mut pres = Vec::new();
+                let mut undoes = Vec::new();
+                for record in &targets {
+                    let (pre, op) = found
+                        .remove(&record.rev)
+                        .ok_or(ApplyError::BaseUnavailable { base_rev: since })?;
+                    ops.push(op);
+                    pres.push(pre);
+                    undoes.push(Some(record.rev));
+                }
+                let used = used_ids(&current, &history);
+                let created_ids = assign_ids(&mut ops, &used, true)?;
+                (ops, pres, created_ids, since, current.rev, undoes)
+            }
         };
-        let mut pres = Vec::with_capacity(ops.len());
-        for (i, op) in ops.iter().enumerate() {
-            pres.push(ops::pre(&base, op));
-            ops::apply(&mut base, op, Checks::default()).map_err(|e| rejected(i, &op.name(), e))?;
-        }
+        let base_rev = since;
 
         // 4. Check each expectation against the file as it is, then apply. A direct edit since
         //    the caller's revision cannot be undone to rebuild what the caller saw (#25), so any
@@ -224,9 +338,10 @@ impl Session {
             .filter(|r| r.rev > base_rev && r.op == EXTERNAL_EDIT)
             .cloned()
             .collect();
+        let targets: HashSet<u64> = undoes.iter().flatten().copied().collect();
         let mut state = current_value;
         let mut rev = current.rev;
-        for (i, (op, pre)) in ops.iter().zip(pres).enumerate() {
+        for (i, ((op, pre), undoes)) in ops.iter().zip(pres).zip(undoes).enumerate() {
             if !external.is_empty() && !pre.is_empty() {
                 return Err(ApplyError::Conflict(Conflict {
                     op_index: i,
@@ -250,7 +365,9 @@ impl Session {
             if !mismatches.is_empty() {
                 let theirs = history
                     .iter()
-                    .filter(|r| r.rev > base_rev && touches(r, &mismatches))
+                    .filter(|r| {
+                        r.rev > base_rev && !targets.contains(&r.rev) && touches(r, &mismatches)
+                    })
                     .cloned()
                     .collect();
                 return Err(ApplyError::Conflict(Conflict {
@@ -264,8 +381,9 @@ impl Session {
             let inverse = ops::apply(&mut state, op, Checks::default())
                 .map_err(|e| rejected(i, &op.name(), e))?;
             rev += 1;
-            let mut record = self.record(rev, base_rev, &at, &batch, &op.name(), op.args());
+            let mut record = self.record(rev, base, &at, &batch, &op.name(), op.args());
             record.pre = pre;
+            record.undoes = undoes;
             let mut inv = serde_json::to_value(&inverse).map_err(std::io::Error::other)?;
             normalize_numbers(&mut inv);
             record.inv = Some(inv);
@@ -280,15 +398,21 @@ impl Session {
             return Err(ApplyError::Invalid(new_issues));
         }
 
+        next.rev = rev;
+        let applied = Applied { rev, created_ids };
+        if mode.dry {
+            next.head = Some(content_hash(&next));
+            return Ok((applied, next));
+        }
+
         // 6. Log first, then the JSON: a crash in between is repaired on the next open.
         log::append(&log::log_path(&self.path), &records)?;
         if self.crash_after_log {
             std::process::abort();
         }
-        next.rev = rev;
         self.write(&mut next)?;
-        self.project = next;
-        Ok(Applied { rev, created_ids })
+        self.project = next.clone();
+        Ok((applied, next))
     }
 
     /// Reads the JSON and finishes what a crashed writer left: log records past the file's
@@ -407,6 +531,7 @@ impl Session {
             args,
             pre: Map::new(),
             inv: None,
+            undoes: None,
         }
     }
 
@@ -445,6 +570,17 @@ fn new_issues(before: &Project, next: &Project) -> Vec<Issue> {
 /// Rebuilds the project as it was at `base_rev` by undoing later log records. Outside edits have
 /// no stored undo yet (#25) and are taken as part of the current file. `None` if an undo fails.
 fn rebuild(current: &Value, history: &[Record], base_rev: u64) -> Option<Value> {
+    rebuild_with(current, history, base_rev, |_, _| Some(()))
+}
+
+/// [`rebuild`], calling `visit` with the state each record produced, newest first, just before
+/// that record is undone.
+fn rebuild_with(
+    current: &Value,
+    history: &[Record],
+    base_rev: u64,
+    mut visit: impl FnMut(&Value, &Record) -> Option<()>,
+) -> Option<Value> {
     let aborted: HashSet<u64> = history
         .iter()
         .filter(|r| r.op == ABORTED)
@@ -456,11 +592,15 @@ fn rebuild(current: &Value, history: &[Record], base_rev: u64) -> Option<Value> 
         if record.op == EXTERNAL_EDIT || record.op == ABORTED || aborted.contains(&record.rev) {
             continue;
         }
-        let inv = record.inv.as_ref()?;
-        let op: Op = serde_json::from_value(inv.clone()).ok()?;
+        visit(&state, record)?;
+        let op = inverse_of(record)?;
         ops::apply(&mut state, &op, Checks { locks: false }).ok()?;
     }
     Some(state)
+}
+
+fn inverse_of(record: &Record) -> Option<Op> {
+    serde_json::from_value(record.inv.clone()?).ok()
 }
 
 /// Whether a log record touched any of the mismatched paths.

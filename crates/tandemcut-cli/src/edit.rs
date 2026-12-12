@@ -1,0 +1,1088 @@
+//! Edit commands for agents and people (issue #14): `clip`, `track`, `marker` and `apply`. Each
+//! command builds operations from `tandemcut-core` and applies them as one batch through a
+//! [`Session`], so it is locked, checked, logged and undoable like any other change.
+//!
+//! Exit codes are part of the interface: 0 ok, 1 invalid input, 2 validation failed, 3 conflict,
+//! 4 locked track.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{Map, Value, json};
+use tandemcut_core::ops::{CLIP_FIELDS, SetArgs, TEXT_FIELDS};
+use tandemcut_core::{Actor, ApplyError, Issue, Op, Project, Record, Session, TrackKind, srt};
+
+use crate::time::{format_time, parse_time};
+
+pub const EXIT_INVALID_INPUT: u8 = 1;
+pub const EXIT_VALIDATION: u8 = 2;
+pub const EXIT_CONFLICT: u8 = 3;
+pub const EXIT_LOCKED: u8 = 4;
+
+/// Options every edit command takes. They may come before or after the subcommand.
+#[derive(Debug, Clone, Args)]
+pub struct EditOpts {
+    /// The project file. Default: the only *.tandem.json in the current folder.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub project: Option<PathBuf>,
+    /// The revision (`rev`) you read before deciding this change. If someone changed the file
+    /// since, the change still applies when what it touches is unchanged; otherwise the command
+    /// exits with 3 and shows the other change. Default: the file's current revision.
+    #[arg(long, global = true, value_name = "REV")]
+    pub base: Option<u64>,
+    /// Print the result as JSON: {"ok", "rev", "created_ids", "warnings"} or {"ok": false, "error"}.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Print the change as a JSON Patch (RFC 6902) and write nothing.
+    #[arg(long, global = true)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClipCmd {
+    /// Add a media clip (with --asset) or a text clip (with --text) to a track.
+    #[command(
+        after_help = "Examples:\n  tandemcut clip add --track t_main --asset a_interview --in 12.5 --out 1:04.2\n  tandemcut clip add --track t_titles --text \"Day one\" --start 0 --duration 2.5"
+    )]
+    Add {
+        /// The track to add to.
+        #[arg(long)]
+        track: String,
+        /// Media clips: the asset to use.
+        #[arg(long, conflicts_with = "text")]
+        asset: Option<String>,
+        /// Text clips: the text to show (the track must be a text track).
+        #[arg(long)]
+        text: Option<String>,
+        /// Where the clip begins on the timeline. Default: the end of the track.
+        #[arg(long, value_parser = time_arg)]
+        start: Option<f64>,
+        /// Media clips: start of the used part of the source. Default: 0.
+        #[arg(long = "in", value_parser = time_arg)]
+        source_in: Option<f64>,
+        /// Media clips: end of the used part of the source (or give --duration).
+        #[arg(long = "out", value_parser = time_arg, conflicts_with = "duration")]
+        source_out: Option<f64>,
+        /// Length on the timeline. Media clips: the same as --out minus --in.
+        #[arg(long, value_parser = time_arg)]
+        duration: Option<f64>,
+        /// The new clip's ID. Default: the next free c_<n>.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Change where a clip starts, or which part of its source it uses.
+    #[command(after_help = "Example:\n  tandemcut clip trim c_12 --out 9.4")]
+    Trim {
+        /// The clip ID.
+        id: String,
+        #[arg(long, value_parser = time_arg)]
+        start: Option<f64>,
+        #[arg(long = "in", value_parser = time_arg)]
+        source_in: Option<f64>,
+        #[arg(long = "out", value_parser = time_arg)]
+        source_out: Option<f64>,
+        /// Text and image clips: length on the timeline.
+        #[arg(long, value_parser = time_arg)]
+        duration: Option<f64>,
+    },
+    /// Cut a clip in two at a project time.
+    #[command(after_help = "Example:\n  tandemcut clip split c_3 --at 0:42.150")]
+    Split {
+        /// The clip ID.
+        id: String,
+        /// Project time of the cut; must be inside the clip.
+        #[arg(long, value_parser = time_arg)]
+        at: f64,
+        /// ID of the right part. Default: the next free c_<n>.
+        #[arg(long)]
+        new_id: Option<String>,
+    },
+    /// Move a clip to another time, another track, or both.
+    #[command(after_help = "Example:\n  tandemcut clip move c_3 --start 1:10 --track t_broll")]
+    Move {
+        /// The clip ID.
+        id: String,
+        #[arg(long, value_parser = time_arg)]
+        start: Option<f64>,
+        /// The track to move to (same kind as the clip's track).
+        #[arg(long)]
+        track: Option<String>,
+    },
+    /// Remove a clip.
+    #[command(after_help = "Example:\n  tandemcut clip rm c_3")]
+    Rm {
+        /// The clip ID.
+        id: String,
+    },
+    /// Change a clip's volume, opacity, fades, text or any other field.
+    #[command(
+        after_help = "Examples:\n  tandemcut clip set c_5 --volume 0.4 --fade-out 0.5\n  tandemcut clip set c_9 --text \"Day two\"\n  tandemcut clip set c_5 --set 'transform={\"scale\":1.2}'  # null removes a field"
+    )]
+    Set {
+        /// The clip ID.
+        id: String,
+        /// 0 to 2; 1 is unchanged.
+        #[arg(long)]
+        volume: Option<f64>,
+        /// 0 to 1.
+        #[arg(long)]
+        opacity: Option<f64>,
+        #[arg(long, value_parser = time_arg)]
+        fade_in: Option<f64>,
+        #[arg(long, value_parser = time_arg)]
+        fade_out: Option<f64>,
+        /// Text clips: the text shown.
+        #[arg(long)]
+        text: Option<String>,
+        /// Any field as KEY=JSON, for example transform={"scale":1.2}. Repeat for several.
+        #[arg(long = "set", value_name = "KEY=JSON", value_parser = field_arg)]
+        fields: Vec<(String, Value)>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrackCmd {
+    /// Add an empty track.
+    #[command(after_help = "Example:\n  tandemcut track add --kind video --name \"B-roll\"")]
+    Add {
+        #[arg(long, value_enum)]
+        kind: KindArg,
+        #[arg(long)]
+        name: Option<String>,
+        /// The new track's ID. Default: the next free t_<n>.
+        #[arg(long)]
+        id: Option<String>,
+        /// Position in the track list, from 0 (bottom of the stack). Default: on top.
+        #[arg(long)]
+        index: Option<usize>,
+    },
+    /// Remove an empty track.
+    #[command(after_help = "Example:\n  tandemcut track rm t_4")]
+    Rm {
+        /// The track ID.
+        id: String,
+    },
+    /// Rename, mute or lock a track. A locked track refuses every other change.
+    #[command(
+        after_help = "Examples:\n  tandemcut track set t_intro --locked\n  tandemcut track set t_music --muted false --name Music"
+    )]
+    Set {
+        /// The track ID.
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        muted: Option<bool>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        locked: Option<bool>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MarkerCmd {
+    /// Add a marker on the timeline.
+    #[command(after_help = "Example:\n  tandemcut marker add --at 1:12.5 --label \"cut here\"")]
+    Add {
+        #[arg(long, value_parser = time_arg)]
+        at: f64,
+        #[arg(long)]
+        label: Option<String>,
+        /// The new marker's ID. Default: the next free m_<n>.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Remove a marker.
+    #[command(after_help = "Example:\n  tandemcut marker rm m_2")]
+    Rm {
+        /// The marker ID.
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SubsCmd {
+    /// Replace a subtitle track's captions with the cues of a .srt file, as one change.
+    #[command(
+        after_help = "Example:\n  tandemcut subs import talk.srt --into t_subs --offset 2.5\n\nWithout --into: the only subtitle track, or a new one (t_subs) when there is none."
+    )]
+    Import {
+        /// The .srt file.
+        file: PathBuf,
+        /// The subtitle track to fill.
+        #[arg(long)]
+        into: Option<String>,
+        /// Shift every cue later by this much.
+        #[arg(long, value_parser = time_arg)]
+        offset: Option<f64>,
+    },
+    /// Write a subtitle track's captions to a .srt file.
+    #[command(after_help = "Example:\n  tandemcut subs export talk.srt --track t_subs")]
+    Export {
+        /// The .srt file to write.
+        file: PathBuf,
+        /// The subtitle track. Default: the only one.
+        #[arg(long)]
+        track: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum KindArg {
+    Video,
+    Audio,
+    Text,
+    Subtitle,
+}
+
+impl From<KindArg> for TrackKind {
+    fn from(k: KindArg) -> TrackKind {
+        match k {
+            KindArg::Video => TrackKind::Video,
+            KindArg::Audio => TrackKind::Audio,
+            KindArg::Text => TrackKind::Text,
+            KindArg::Subtitle => TrackKind::Subtitle,
+        }
+    }
+}
+
+/// What to edit, as parsed from the command line.
+pub enum Edit {
+    Clip(ClipCmd),
+    Track(TrackCmd),
+    Marker(MarkerCmd),
+    Subs(SubsCmd),
+    /// A JSON file of operations, or `-` for standard input.
+    Apply(PathBuf),
+}
+
+/// Builds the human line from the IDs a change created.
+type Describe = Box<dyn Fn(&[String]) -> String>;
+
+/// Operations to apply and the line to print when they succeed.
+struct Plan {
+    ops: Vec<Op>,
+    /// Builds the human line from the created IDs.
+    describe: Describe,
+}
+
+/// Runs an edit command and returns its exit code. Errors are printed here, as JSON with --json.
+pub fn run(edit: Edit, opts: &EditOpts, project_finder: impl Fn() -> Result<PathBuf>) -> ExitCode {
+    match try_run(edit, opts, project_finder) {
+        Ok(code) => code,
+        Err(failure) => failure.report(opts.json),
+    }
+}
+
+fn try_run(
+    edit: Edit,
+    opts: &EditOpts,
+    project_finder: impl Fn() -> Result<PathBuf>,
+) -> Result<ExitCode, Failure> {
+    let path = match &opts.project {
+        Some(p) => p.clone(),
+        None => project_finder().map_err(Failure::input)?,
+    };
+    let edit = match edit {
+        Edit::Subs(SubsCmd::Export { file, track }) => {
+            return export_subs(&path, &file, track.as_deref(), opts.json).map_err(Failure::input);
+        }
+        edit => edit,
+    };
+    let actor = actor().map_err(Failure::input)?;
+    let mut session = Session::open(&path, actor).map_err(Failure::apply)?;
+    let project = session.project().clone();
+    let plan = plan(edit, &project).map_err(Failure::input)?;
+    let base = opts.base.unwrap_or(project.rev);
+
+    if opts.dry_run {
+        let (applied, next) = session.preview(plan.ops, base).map_err(Failure::apply)?;
+        let patch = tandemcut_core::json_patch(&project, &next);
+        if opts.json {
+            print_json(&json!({
+                "ok": true,
+                "dry_run": true,
+                "rev": applied.rev,
+                "created_ids": applied.created_ids,
+                "patch": patch,
+                "warnings": tandemcut_core::validate(&next),
+            }));
+        } else {
+            println!(
+                "Dry run, nothing written: {} (would be rev {}).",
+                (plan.describe)(&applied.created_ids),
+                applied.rev
+            );
+            println!("{}", pretty(&patch));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let applied = session.apply(plan.ops, base).map_err(Failure::apply)?;
+    let warnings: Vec<Issue> = tandemcut_core::validate(session.project());
+    if opts.json {
+        print_json(&json!({
+            "ok": true,
+            "rev": applied.rev,
+            "created_ids": applied.created_ids,
+            "warnings": warnings,
+        }));
+    } else {
+        println!(
+            "{} (rev {}).",
+            (plan.describe)(&applied.created_ids),
+            applied.rev
+        );
+        for w in &warnings {
+            eprintln!("warning: {w}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The author recorded in the log: `TANDEMCUT_ACTOR`, or `cli`.
+pub(crate) fn actor() -> Result<Actor> {
+    match std::env::var("TANDEMCUT_ACTOR") {
+        Ok(s) if !s.is_empty() => s
+            .parse()
+            .map_err(|e: String| anyhow!("TANDEMCUT_ACTOR: {e}")),
+        _ => Ok(Actor::Cli),
+    }
+}
+
+fn plan(edit: Edit, project: &Project) -> Result<Plan> {
+    Ok(match edit {
+        Edit::Clip(cmd) => plan_clip(cmd, project)?,
+        Edit::Track(cmd) => plan_track(cmd),
+        Edit::Marker(cmd) => plan_marker(cmd),
+        Edit::Subs(SubsCmd::Import { file, into, offset }) => {
+            plan_subs_import(&file, into, offset.unwrap_or(0.0), project)?
+        }
+        Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
+        Edit::Apply(file) => plan_apply(&file)?,
+    })
+}
+
+fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
+    Ok(match cmd {
+        ClipCmd::Add {
+            track,
+            asset,
+            text,
+            start,
+            source_in,
+            source_out,
+            duration,
+            id,
+        } => {
+            let mut clip = Map::new();
+            if let Some(id) = &id {
+                clip.insert("id".into(), json!(id));
+            }
+            let length = match (&asset, &text) {
+                (Some(asset), None) => {
+                    let source_in = source_in.unwrap_or(0.0);
+                    let source_out = match (source_out, duration) {
+                        (Some(out), _) => out,
+                        (None, Some(d)) => source_in + d,
+                        (None, None) => {
+                            bail!("give --out (end of the used part of the source) or --duration")
+                        }
+                    };
+                    clip.insert("asset".into(), json!(asset));
+                    clip.insert("in".into(), json!(source_in));
+                    clip.insert("out".into(), json!(source_out));
+                    source_out - source_in
+                }
+                (None, Some(text)) => {
+                    if source_in.is_some() || source_out.is_some() {
+                        bail!("text clips have no --in or --out; give --duration");
+                    }
+                    let d = duration.context("text clips need --duration")?;
+                    clip.insert("text".into(), json!(text));
+                    clip.insert("duration".into(), json!(d));
+                    d
+                }
+                _ => bail!("give --asset for a media clip or --text for a text clip"),
+            };
+            let start = match start {
+                Some(s) => s,
+                None => track_end(project, &track)?,
+            };
+            // `start` first, as in files people write.
+            let mut ordered = Map::new();
+            if let Some(id) = clip.remove("id") {
+                ordered.insert("id".into(), id);
+            }
+            if let Some(a) = clip.remove("asset") {
+                ordered.insert("asset".into(), a);
+            }
+            ordered.insert("start".into(), json!(start));
+            ordered.extend(clip);
+            let op = if text.is_some() {
+                Op::AddText {
+                    track: track.clone(),
+                    clip: ordered,
+                    index: None,
+                }
+            } else {
+                Op::AddClip {
+                    track: track.clone(),
+                    clip: ordered,
+                    index: None,
+                }
+            };
+            let what = if text.is_some() { "text clip" } else { "clip" };
+            Plan {
+                ops: vec![op],
+                describe: Box::new(move |ids| {
+                    format!(
+                        "Added {what} {} on {track} at {}, {} long",
+                        ids.first().map_or("", String::as_str),
+                        format_time(start),
+                        format_time(length)
+                    )
+                }),
+            }
+        }
+        ClipCmd::Trim {
+            id,
+            start,
+            source_in,
+            source_out,
+            duration,
+        } => {
+            let fields = fields([
+                ("start", start),
+                ("in", source_in),
+                ("out", source_out),
+                ("duration", duration),
+            ]);
+            if fields.is_empty() {
+                bail!("give at least one of --start, --in, --out, --duration");
+            }
+            let summary = summarize(&fields);
+            Plan {
+                ops: vec![Op::TrimClip(SetArgs {
+                    id: id.clone(),
+                    fields,
+                })],
+                describe: Box::new(move |_| format!("Trimmed clip {id}: {summary}")),
+            }
+        }
+        ClipCmd::Split { id, at, new_id } => Plan {
+            ops: vec![Op::SplitClip {
+                id: id.clone(),
+                at,
+                new_id,
+            }],
+            describe: Box::new(move |ids| {
+                format!(
+                    "Split clip {id} at {}; the right part is {}",
+                    format_time(at),
+                    ids.first().map_or("", String::as_str)
+                )
+            }),
+        },
+        ClipCmd::Move { id, start, track } => {
+            if start.is_none() && track.is_none() {
+                bail!("give --start, --track or both");
+            }
+            let mut parts = Vec::new();
+            if let Some(s) = start {
+                parts.push(format!("to {}", format_time(s)));
+            }
+            if let Some(t) = &track {
+                parts.push(format!("to track {t}"));
+            }
+            let summary = parts.join(" and ");
+            Plan {
+                ops: vec![Op::MoveClip {
+                    id: id.clone(),
+                    start,
+                    track,
+                    index: None,
+                    prune: false,
+                }],
+                describe: Box::new(move |_| format!("Moved clip {id} {summary}")),
+            }
+        }
+        ClipCmd::Rm { id } => Plan {
+            ops: vec![Op::RemoveClip {
+                id: id.clone(),
+                prune: false,
+            }],
+            describe: Box::new(move |_| format!("Removed clip {id}")),
+        },
+        ClipCmd::Set {
+            id,
+            volume,
+            opacity,
+            fade_in,
+            fade_out,
+            text,
+            fields: extra,
+        } => {
+            let mut all = fields([
+                ("volume", volume),
+                ("opacity", opacity),
+                ("fade_in", fade_in),
+                ("fade_out", fade_out),
+            ]);
+            if let Some(t) = text {
+                all.insert("text".into(), json!(t));
+            }
+            for (k, v) in extra {
+                all.insert(k, v);
+            }
+            if all.is_empty() {
+                bail!("nothing to change; give a field such as --volume or --set key=value");
+            }
+            let summary = summarize(&all);
+            // Text fields go through set_text, the rest through set_clip, in one batch.
+            let is_text = is_text_clip(project, &id);
+            let (text_fields, clip_fields): (Map<String, Value>, Map<String, Value>) =
+                all.into_iter().partition(|(k, _)| {
+                    is_text
+                        && TEXT_FIELDS.contains(&k.as_str())
+                        && !CLIP_FIELDS.contains(&k.as_str())
+                });
+            let mut ops = Vec::new();
+            if !clip_fields.is_empty() {
+                ops.push(Op::SetClip(SetArgs {
+                    id: id.clone(),
+                    fields: clip_fields,
+                }));
+            }
+            if !text_fields.is_empty() {
+                ops.push(Op::SetText(SetArgs {
+                    id: id.clone(),
+                    fields: text_fields,
+                }));
+            }
+            Plan {
+                ops,
+                describe: Box::new(move |_| format!("Updated clip {id}: {summary}")),
+            }
+        }
+    })
+}
+
+fn plan_track(cmd: TrackCmd) -> Plan {
+    match cmd {
+        TrackCmd::Add {
+            kind,
+            name,
+            id,
+            index,
+        } => {
+            let kind: TrackKind = kind.into();
+            let kind_name = serde_json::to_value(kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let mut track = Map::new();
+            if let Some(id) = id {
+                track.insert("id".into(), json!(id));
+            }
+            track.insert("kind".into(), json!(kind_name));
+            if let Some(name) = name {
+                track.insert("name".into(), json!(name));
+            }
+            Plan {
+                ops: vec![Op::AddTrack { track, index }],
+                describe: Box::new(move |ids| {
+                    format!(
+                        "Added {kind_name} track {}",
+                        ids.first().map_or("", String::as_str)
+                    )
+                }),
+            }
+        }
+        TrackCmd::Rm { id } => Plan {
+            ops: vec![Op::RemoveTrack { id: id.clone() }],
+            describe: Box::new(move |_| format!("Removed track {id}")),
+        },
+        TrackCmd::Set {
+            id,
+            name,
+            muted,
+            locked,
+        } => {
+            let mut fields = Map::new();
+            if let Some(n) = name {
+                fields.insert("name".into(), json!(n));
+            }
+            if let Some(m) = muted {
+                fields.insert("muted".into(), json!(m));
+            }
+            if let Some(l) = locked {
+                fields.insert("locked".into(), json!(l));
+            }
+            let summary = summarize(&fields);
+            Plan {
+                ops: vec![Op::SetTrack(SetArgs {
+                    id: id.clone(),
+                    fields,
+                })],
+                describe: Box::new(move |_| format!("Updated track {id}: {summary}")),
+            }
+        }
+    }
+}
+
+fn plan_marker(cmd: MarkerCmd) -> Plan {
+    match cmd {
+        MarkerCmd::Add { at, label, id } => {
+            let mut marker = Map::new();
+            if let Some(id) = id {
+                marker.insert("id".into(), json!(id));
+            }
+            marker.insert("time".into(), json!(at));
+            if let Some(l) = label {
+                marker.insert("label".into(), json!(l));
+            }
+            Plan {
+                ops: vec![Op::AddMarker {
+                    marker,
+                    index: None,
+                }],
+                describe: Box::new(move |ids| {
+                    format!(
+                        "Added marker {} at {}",
+                        ids.first().map_or("", String::as_str),
+                        format_time(at)
+                    )
+                }),
+            }
+        }
+        MarkerCmd::Rm { id } => Plan {
+            ops: vec![Op::RemoveMarker {
+                id: id.clone(),
+                prune: false,
+            }],
+            describe: Box::new(move |_| format!("Removed marker {id}")),
+        },
+    }
+}
+
+/// Reads operations from a file or standard input: one operation, a list, or {"ops": [...]}.
+fn plan_apply(file: &Path) -> Result<Plan> {
+    let text = if file == Path::new("-") {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .context("cannot read standard input")?;
+        s
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?
+    };
+    let value: Value = serde_json::from_str(&text).context("the operations are not valid JSON")?;
+    let list = match value {
+        Value::Array(items) => items,
+        Value::Object(mut map) if map.contains_key("ops") && !map.contains_key("op") => {
+            match map.remove("ops") {
+                Some(Value::Array(items)) => items,
+                _ => bail!("\"ops\" must be a list of operations"),
+            }
+        }
+        other => vec![other],
+    };
+    if list.is_empty() {
+        bail!("no operations to apply");
+    }
+    let mut ops = Vec::with_capacity(list.len());
+    for (i, item) in list.into_iter().enumerate() {
+        let op: Op = serde_json::from_value(item).map_err(|e| {
+            anyhow!(
+                "operation {i}: {e}. Each operation is {{\"op\": \"<name>\", \"args\": {{...}}}}; see docs/project-format.md"
+            )
+        })?;
+        ops.push(op);
+    }
+    let n = ops.len();
+    Ok(Plan {
+        ops,
+        describe: Box::new(move |_| {
+            format!(
+                "Applied {n} operation{} as one change",
+                if n == 1 { "" } else { "s" }
+            )
+        }),
+    })
+}
+
+/// One `replace_captions` (plus `add_track` when the project has no subtitle track yet).
+fn plan_subs_import(
+    file: &Path,
+    into: Option<String>,
+    offset: f64,
+    project: &Project,
+) -> Result<Plan> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let cues = srt::parse(&text)
+        .with_context(|| format!("{} is not a valid .srt file", file.display()))?;
+    let captions: Vec<Value> = cues
+        .iter()
+        .map(|c| json!({"start": c.start + offset, "end": c.end + offset, "text": c.text}))
+        .collect();
+    let mut ops = Vec::new();
+    let track = match into {
+        Some(t) => t,
+        None => {
+            let subtitle_tracks: Vec<&str> = project
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .map(|t| t.id.as_str())
+                .collect();
+            match subtitle_tracks.as_slice() {
+                [] => {
+                    ops.push(Op::AddTrack {
+                        track: json!({"id": "t_subs", "kind": "subtitle", "name": "Subtitles"})
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default(),
+                        index: None,
+                    });
+                    "t_subs".to_owned()
+                }
+                [one] => (*one).to_owned(),
+                several => bail!(
+                    "several subtitle tracks ({}); choose one with --into",
+                    several.join(", ")
+                ),
+            }
+        }
+    };
+    let n = captions.len();
+    let name = file.display().to_string();
+    ops.push(Op::ReplaceCaptions {
+        track: track.clone(),
+        captions: Value::Array(captions),
+    });
+    Ok(Plan {
+        ops,
+        describe: Box::new(move |_| {
+            format!(
+                "Imported {n} subtitle{} from {name} into {track}",
+                if n == 1 { "" } else { "s" }
+            )
+        }),
+    })
+}
+
+fn export_subs(
+    project_path: &Path,
+    file: &Path,
+    track: Option<&str>,
+    json: bool,
+) -> Result<ExitCode> {
+    let project = tandemcut_core::read_file(project_path)
+        .with_context(|| format!("cannot read {}", project_path.display()))?;
+    let subtitle_tracks: Vec<&tandemcut_core::Track> = project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .collect();
+    let chosen = match (track, subtitle_tracks.as_slice()) {
+        (Some(id), _) => subtitle_tracks
+            .iter()
+            .find(|t| t.id == id)
+            .copied()
+            .ok_or_else(|| anyhow!("no subtitle track with ID {id}"))?,
+        (None, [one]) => *one,
+        (None, []) => bail!("the project has no subtitle track"),
+        (None, several) => bail!(
+            "several subtitle tracks ({}); choose one with --track",
+            several
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let cues: Vec<srt::Cue> = chosen
+        .captions()
+        .iter()
+        .map(|c| srt::Cue {
+            start: c.start,
+            end: c.end,
+            text: c.text.clone(),
+        })
+        .collect();
+    std::fs::write(file, srt::write(&cues))
+        .with_context(|| format!("cannot write {}", file.display()))?;
+    if json {
+        print_json(&json!({
+            "ok": true,
+            "path": file.display().to_string(),
+            "track": chosen.id,
+            "count": cues.len(),
+        }));
+    } else {
+        println!(
+            "Wrote {} subtitle{} from {} to {}.",
+            cues.len(),
+            if cues.len() == 1 { "" } else { "s" },
+            chosen.id,
+            file.display()
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The end of the last clip on a track, or 0 for an empty track.
+fn track_end(project: &Project, track: &str) -> Result<f64> {
+    let t = project
+        .tracks
+        .iter()
+        .find(|t| t.id == track)
+        .ok_or_else(|| anyhow!("no track with ID {track}"))?;
+    Ok(t.clips()
+        .iter()
+        .map(|c| match (c.source_in, c.source_out, c.duration) {
+            (_, _, Some(d)) => c.start + d,
+            (Some(i), Some(o), None) => c.start + (o - i),
+            _ => c.start,
+        })
+        .fold(0.0, f64::max))
+}
+
+fn is_text_clip(project: &Project, id: &str) -> bool {
+    project
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips())
+        .any(|c| c.id == id && c.text.is_some())
+}
+
+fn fields<const N: usize>(pairs: [(&str, Option<f64>); N]) -> Map<String, Value> {
+    pairs
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), json!(v))))
+        .collect()
+}
+
+/// `volume 0.4, fade_out 0:00.500`: times as m:ss.mmm, the rest as JSON.
+fn summarize(fields: &Map<String, Value>) -> String {
+    fields
+        .iter()
+        .map(|(k, v)| {
+            let shown = match (k.as_str(), v.as_f64()) {
+                ("start" | "in" | "out" | "duration" | "fade_in" | "fade_out", Some(s)) => {
+                    format_time(s)
+                }
+                _ => v.to_string(),
+            };
+            format!("{k} {shown}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn time_arg(s: &str) -> Result<f64, String> {
+    parse_time(s).map_err(|e| e.to_string())
+}
+
+fn field_arg(s: &str) -> Result<(String, Value), String> {
+    let (key, value) = s
+        .split_once('=')
+        .ok_or_else(|| format!("{s:?} is not KEY=JSON, for example volume=0.5"))?;
+    let value: Value = serde_json::from_str(value).map_err(|e| {
+        format!("the value of {key} is not JSON ({e}); quote text, for example text='\"Hi\"'")
+    })?;
+    Ok((key.to_owned(), value))
+}
+
+pub(crate) fn print_json(value: &Value) {
+    println!("{}", pretty(value));
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default()
+}
+
+/// Why an edit command failed, with the exit code that says so.
+pub(crate) enum Failure {
+    Input(anyhow::Error),
+    Apply(ApplyError),
+    /// An undo or redo found that a later change touched the same things.
+    UndoConflict(tandemcut_core::Conflict),
+}
+
+impl Failure {
+    pub(crate) fn input(e: anyhow::Error) -> Failure {
+        Failure::Input(e)
+    }
+
+    pub(crate) fn apply(e: ApplyError) -> Failure {
+        Failure::Apply(e)
+    }
+
+    pub(crate) fn report(self, json: bool) -> ExitCode {
+        let (code, error, lines): (u8, Value, Vec<String>) = match self {
+            Failure::Input(e) => (
+                EXIT_INVALID_INPUT,
+                json!({"code": "BAD_INPUT", "message": format!("{e:#}")}),
+                vec![format!("{e:#}")],
+            ),
+            Failure::Apply(ApplyError::Conflict(c)) => {
+                let mut lines =
+                    vec!["conflict: what this edit touches changed since your revision".to_owned()];
+                for m in &c.mismatches {
+                    lines.push(format!(
+                        "  {}: you read {}, the file now has {}",
+                        m.path,
+                        shown(&m.expected),
+                        shown(&m.found)
+                    ));
+                }
+                for r in &c.theirs {
+                    lines.push(format!("  changed by {}", describe_record(r)));
+                }
+                lines.push("Read the project again and retry with --base <its rev>.".to_owned());
+                (
+                    EXIT_CONFLICT,
+                    json!({
+                        "code": "CONFLICT",
+                        "message": ApplyError::Conflict(c.clone()).to_string(),
+                        "conflict": c,
+                    }),
+                    lines,
+                )
+            }
+            Failure::UndoConflict(c) => {
+                let mut lines = if c.external_edit {
+                    vec!["conflict: the file was edited directly since that change, and a direct edit cannot be undone yet (#25)".to_owned()]
+                } else {
+                    vec!["conflict: a later change touched the same things".to_owned()]
+                };
+                for m in &c.mismatches {
+                    lines.push(format!(
+                        "  {}: undo expects {}, the file now has {}",
+                        m.path,
+                        shown(&m.expected),
+                        shown(&m.found)
+                    ));
+                }
+                for r in c
+                    .theirs
+                    .iter()
+                    .filter(|r| !c.external_edit || r.op != tandemcut_core::log::EXTERNAL_EDIT)
+                {
+                    lines.push(format!("  changed by {}", describe_record(r)));
+                }
+                if !c.external_edit {
+                    let revs: Vec<String> =
+                        c.theirs.iter().map(|r| format!("#{}", r.rev)).collect();
+                    lines.push(format!(
+                        "Nothing was changed. Undo {} first, or keep both.",
+                        if revs.is_empty() {
+                            "the later change".to_owned()
+                        } else {
+                            revs.join(", ")
+                        }
+                    ));
+                }
+                (
+                    EXIT_CONFLICT,
+                    json!({
+                        "code": "CONFLICT",
+                        "message": ApplyError::Conflict(c.clone()).to_string(),
+                        "conflict": c,
+                    }),
+                    lines,
+                )
+            }
+            Failure::Apply(e @ ApplyError::BaseUnavailable { .. }) => (
+                EXIT_CONFLICT,
+                json!({"code": "BASE_UNAVAILABLE", "message": e.to_string()}),
+                vec![e.to_string()],
+            ),
+            Failure::Apply(ApplyError::Invalid(issues)) => {
+                let mut lines = vec!["the change would make the project invalid:".to_owned()];
+                lines.extend(issues.iter().map(|i| format!("  {i}")));
+                (
+                    EXIT_VALIDATION,
+                    json!({
+                        "code": "INVALID",
+                        "message": "the change would make the project invalid",
+                        "issues": issues,
+                    }),
+                    lines,
+                )
+            }
+            Failure::Apply(ApplyError::Rejected {
+                op_index,
+                op,
+                error,
+            }) => {
+                let code = if error.code == "TRACK_LOCKED" {
+                    EXIT_LOCKED
+                } else {
+                    EXIT_INVALID_INPUT
+                };
+                (
+                    code,
+                    json!({
+                        "code": error.code,
+                        "message": error.message,
+                        "op_index": op_index,
+                        "op": op,
+                    }),
+                    vec![error.message.clone()],
+                )
+            }
+            Failure::Apply(ApplyError::NothingToUndo(message)) => (
+                EXIT_INVALID_INPUT,
+                json!({"code": "NOTHING_TO_UNDO", "message": message}),
+                vec![message],
+            ),
+            Failure::Apply(e @ ApplyError::LockTimeout) => (
+                EXIT_INVALID_INPUT,
+                json!({"code": "LOCK_TIMEOUT", "message": e.to_string()}),
+                vec![e.to_string()],
+            ),
+            Failure::Apply(e) => (
+                EXIT_INVALID_INPUT,
+                json!({"code": "ERROR", "message": e.to_string()}),
+                vec![e.to_string()],
+            ),
+        };
+        if json {
+            print_json(&json!({"ok": false, "error": error}));
+        } else {
+            let mut lines = lines.into_iter();
+            if let Some(first) = lines.next() {
+                eprintln!("error: {first}");
+            }
+            for line in lines {
+                eprintln!("{line}");
+            }
+        }
+        ExitCode::from(code)
+    }
+}
+
+fn shown(v: &Value) -> String {
+    if v.is_null() {
+        "nothing".to_owned()
+    } else {
+        v.to_string()
+    }
+}
+
+/// `agent:claude-code at rev 4: set_clip {"id":"c_5","volume":0.9}`
+fn describe_record(r: &Record) -> String {
+    if r.op == tandemcut_core::log::EXTERNAL_EDIT {
+        return format!(
+            "a direct edit of the file (rev {}); read the project again",
+            r.rev
+        );
+    }
+    format!("{} at rev {}: {} {}", r.by, r.rev, r.op, r.args)
+}

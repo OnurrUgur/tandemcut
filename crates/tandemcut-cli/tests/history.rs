@@ -1,0 +1,240 @@
+//! `tandemcut log`, `undo` and `redo` (#24), run as the real binary.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir =
+            std::env::temp_dir().join(format!("tandemcut-history-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    /// An empty horizontal project with two assets and one video track `t_1`, at rev 3.
+    fn project(name: &str) -> Scratch {
+        let dir = Scratch::new(name);
+        ok(&dir.0, &["new", "film", "--preset", "horizontal"]);
+        ok(
+            &dir.0,
+            &["track", "add", "--kind", "video", "--name", "Main"],
+        );
+        std::fs::write(dir.0.join("assets.json"), ASSETS).unwrap();
+        ok(&dir.0, &["apply", "assets.json"]);
+        dir
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const ASSETS: &str = r#"[
+  {"op": "add_asset", "args": {"asset": {"id": "a_talk", "kind": "video", "path": "media/talk.mp4"}}},
+  {"op": "add_asset", "args": {"asset": {"id": "a_music", "kind": "audio", "path": "media/music.mp3"}}}
+]"#;
+
+fn tandemcut_env(dir: &Path, args: &[&str], actor: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tandemcut"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env_remove("TANDEMCUT_ACTOR");
+    if let Some(a) = actor {
+        cmd.env("TANDEMCUT_ACTOR", a);
+    }
+    cmd.output().unwrap()
+}
+
+fn tandemcut(dir: &Path, args: &[&str]) -> Output {
+    tandemcut_env(dir, args, None)
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let out = tandemcut(dir, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    stdout(&out)
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn json_out(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}{}", stdout(o), stderr(o)))
+}
+
+const AGENT: Option<&str> = Some("agent:claude-code");
+
+/// `tandemcut log` without the times, which change from run to run.
+fn log_without_times(dir: &Path) -> Vec<String> {
+    ok(dir, &["log"])
+        .lines()
+        .map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            let (rev, _time, rest) = (parts.next().unwrap(), parts.next(), parts.next().unwrap());
+            format!("{rev} {rest}")
+        })
+        .collect()
+}
+
+#[test]
+fn undo_an_agent_change_then_redo_it() {
+    let dir = Scratch::project("undo");
+    let out = tandemcut_env(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--in", "0", "--out", "10",
+        ],
+        AGENT,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = tandemcut_env(&dir.0, &["clip", "trim", "c_1", "--out", "8"], AGENT);
+    assert!(out.status.success(), "{}", stderr(&out));
+    ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+
+    assert_eq!(
+        ok(&dir.0, &["undo", "--by", "agent"]),
+        "Undid #5: trimmed c_1 (out 8 → 10). Now at rev 7.\n"
+    );
+    assert_eq!(
+        ok(&dir.0, &["redo"]),
+        "Redid #5: trimmed c_1 (out 10 → 8). Now at rev 8.\n"
+    );
+    assert_eq!(
+        log_without_times(&dir.0)[3..],
+        [
+            "#4 agent:claude-code added clip c_1",
+            "#5 agent:claude-code trimmed c_1 (out 10 → 8)",
+            "#6 cli added marker m_1",
+            "#7 cli undid #5: trimmed c_1 (out 8 → 10)  (undone)",
+            "#8 cli redid #5: trimmed c_1 (out 10 → 8)",
+        ]
+    );
+    let only_agent = ok(&dir.0, &["log", "--by", "agent:claude-code", "--last", "1"]);
+    assert!(
+        only_agent.ends_with("agent:claude-code trimmed c_1 (out 10 → 8)\n"),
+        "{only_agent}"
+    );
+}
+
+#[test]
+fn undo_after_a_later_change_to_the_same_field_exits_with_3() {
+    let dir = Scratch::project("conflict");
+    tandemcut_env(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--in", "0", "--out", "10",
+        ],
+        AGENT,
+    );
+    tandemcut_env(&dir.0, &["clip", "set", "c_1", "--opacity", "0.5"], AGENT);
+    ok(&dir.0, &["clip", "set", "c_1", "--opacity", "0.8"]);
+    let before = std::fs::read(dir.0.join("film.tandem.json")).unwrap();
+
+    let out = tandemcut(&dir.0, &["undo", "--by", "agent"]);
+    assert_eq!(out.status.code(), Some(3));
+    let err = stderr(&out);
+    assert!(
+        err.starts_with("error: conflict: a later change touched the same things\n"),
+        "{err}"
+    );
+    assert!(
+        err.contains("  clips.c_1.opacity: undo expects 0.5, the file now has 0.8\n"),
+        "{err}"
+    );
+    assert!(
+        err.ends_with("Nothing was changed. Undo #6 first, or keep both.\n"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(dir.0.join("film.tandem.json")).unwrap(),
+        before
+    );
+
+    let out = tandemcut(&dir.0, &["undo", "--by", "agent", "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(json_out(&out)["error"]["code"], "CONFLICT");
+}
+
+#[test]
+fn undo_a_whole_agent_session() {
+    let dir = Scratch::project("session");
+    // An agent connection is one session; `apply` runs it as one CLI process here.
+    std::fs::write(
+        dir.0.join("ops.json"),
+        r#"[{"op": "add_marker", "args": {"marker": {"time": 1}}}, {"op": "add_marker", "args": {"marker": {"time": 2}}}]"#,
+    )
+    .unwrap();
+    let out = tandemcut_env(&dir.0, &["apply", "ops.json"], AGENT);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = json_out(&tandemcut(&dir.0, &["log", "--json", "--last", "1"]));
+    let session = log[0]["session"].as_str().unwrap().to_owned();
+
+    let out = tandemcut(&dir.0, &["undo", "--session", &session, "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let result = json_out(&out);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["rev"], 7);
+    let undone: Vec<&str> = result["undone"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        undone,
+        [
+            "undid #5: removed marker m_2",
+            "undid #4: removed marker m_1"
+        ]
+    );
+
+    let out = tandemcut(&dir.0, &["undo", "--session", &session]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: that change was already undone
+"
+    );
+}
+
+#[test]
+fn nothing_to_undo_or_redo_exits_with_1() {
+    let dir = Scratch::new("nothing");
+    ok(&dir.0, &["new", "film"]);
+    let out = tandemcut(&dir.0, &["undo"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr(&out), "error: nothing to undo\n");
+    let out = tandemcut(&dir.0, &["redo", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_out(&out)["error"]["code"], "NOTHING_TO_UNDO");
+    assert_eq!(ok(&dir.0, &["log"]), "No changes logged yet.\n");
+    let out = tandemcut(&dir.0, &["undo", "--rev", "1", "--by", "agent"]);
+    assert_eq!(out.status.code(), Some(1), "one selector at a time");
+}
+
+#[test]
+fn help_shows_examples() {
+    let dir = Scratch::new("help");
+    for cmd in ["log", "undo", "redo"] {
+        let out = tandemcut(&dir.0, &[cmd, "--help"]);
+        assert!(stdout(&out).contains("Example"), "{cmd}: {}", stdout(&out));
+    }
+}

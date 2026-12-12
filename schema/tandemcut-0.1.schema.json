@@ -4,6 +4,13 @@
   "description": "A TandemCut project: the contents of one `<name>.tandem.json` file.",
   "type": "object",
   "properties": {
+    "$schema": {
+      "description": "Link to the JSON Schema of this format, so editors can complete and check fields. Optional;\nkept like any other field.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "tandemcut": {
       "description": "Format version, for example `\"0.1\"`. Minor versions only add optional fields.",
       "type": "string"

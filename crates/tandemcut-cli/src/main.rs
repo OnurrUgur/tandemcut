@@ -1,20 +1,27 @@
 //! The `tandemcut` command line. Every command reads and writes the project file through
 //! `tandemcut-core`, so any agent that can run a shell can edit a project.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tandemcut_core::{Issue, Preset, Project};
 
-// Shared by the edit commands (issue #14); only tested until then.
-#[allow(dead_code)]
+mod edit;
+mod history;
 mod time;
 
+use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, SubsCmd, TrackCmd};
+
 /// TandemCut: a video editor where you and your AI agent edit the same project.
+///
+/// Edit commands exit with 0 when the change was made, 1 for invalid input, 2 when the change
+/// would make the project invalid, 3 on a conflict with another change, and 4 when a track is
+/// locked. Set TANDEMCUT_ACTOR (for example agent:claude-code) to sign your changes in the log.
 #[derive(Debug, Parser)]
-#[command(name = "tandemcut", version, about, long_about = None)]
+#[command(name = "tandemcut", version, about, long_about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -48,6 +55,64 @@ enum Command {
     /// Print the JSON Schema of the project format.
     #[command(after_help = "Example:\n  tandemcut schema > tandemcut.schema.json")]
     Schema,
+    /// List the logged changes, newest last: who changed what, and what was undone.
+    #[command(
+        after_help = "Examples:\n  tandemcut log\n  tandemcut log --by agent --last 5\n  tandemcut log --json\n\nTimes are UTC."
+    )]
+    Log(history::LogArgs),
+    /// Take back a change: the newest one, the newest by an author, one batch, one change, or a
+    /// whole session. If a later change touched the same things, nothing changes (exit 3).
+    #[command(
+        after_help = "Examples:\n  tandemcut undo\n  tandemcut undo --by agent\n  tandemcut undo --rev 18\n  tandemcut undo --session s3f9c2a7b1d04e6a8\n\nUndo is itself a logged change, so it shows in tandemcut log and can be redone."
+    )]
+    Undo(history::UndoArgs),
+    /// Take back the newest undo, as long as nothing but undo and redo happened since.
+    #[command(after_help = "Example:\n  tandemcut redo")]
+    Redo(history::RedoArgs),
+    /// Print a shell completion script for bash, zsh, fish, elvish or PowerShell.
+    #[command(after_help = COMPLETIONS_HELP)]
+    Completions {
+        /// The shell to complete in.
+        shell: clap_complete::Shell,
+    },
+    /// Add, trim, split, move, remove or change clips.
+    Clip {
+        #[command(subcommand)]
+        cmd: ClipCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Add, remove, rename, mute or lock tracks.
+    Track {
+        #[command(subcommand)]
+        cmd: TrackCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Add or remove timeline markers.
+    Marker {
+        #[command(subcommand)]
+        cmd: MarkerCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Import or export .srt subtitles.
+    Subs {
+        #[command(subcommand)]
+        cmd: SubsCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Apply a list of operations from a JSON file as one change (one undo step).
+    #[command(
+        after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
+    )]
+    Apply {
+        /// The JSON file of operations, or - for standard input.
+        file: PathBuf,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -67,8 +132,28 @@ impl From<PresetArg> for Preset {
     }
 }
 
+const COMPLETIONS_HELP: &str = "\
+Examples:
+  zsh:   mkdir -p ~/.zfunc && tandemcut completions zsh > ~/.zfunc/_tandemcut
+         then in ~/.zshrc, before compinit: fpath=(~/.zfunc $fpath)
+  bash:  tandemcut completions bash > ~/.local/share/bash-completion/completions/tandemcut
+  fish:  tandemcut completions fish > ~/.config/fish/completions/tandemcut.fish
+
+Completes commands and options. Clip and track IDs are not completed yet.";
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // Usage errors exit with 1 (invalid input): 2 means "validation failed" for edit commands.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() {
+                ExitCode::from(edit::EXIT_INVALID_INPUT)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
     match run(cli.command) {
         Ok(code) => code,
         Err(e) => {
@@ -86,7 +171,27 @@ fn run(command: Command) -> Result<ExitCode> {
             print!("{}", tandemcut_core::schema_string());
             Ok(ExitCode::SUCCESS)
         }
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "tandemcut", &mut io::stdout());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Clip { cmd, opts } => Ok(edit_run(Edit::Clip(cmd), &opts)),
+        Command::Track { cmd, opts } => Ok(edit_run(Edit::Track(cmd), &opts)),
+        Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
+        Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
+        Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
+        Command::Log(args) => Ok(history::log(args, here)),
+        Command::Undo(args) => Ok(history::undo(args, here)),
+        Command::Redo(args) => Ok(history::redo(args, here)),
     }
+}
+
+fn here() -> Result<PathBuf> {
+    find_project(Path::new("."))
+}
+
+fn edit_run(edit: Edit, opts: &EditOpts) -> ExitCode {
+    edit::run(edit, opts, || find_project(Path::new(".")))
 }
 
 fn new(name: &str, preset: Preset, fps: f64) -> Result<ExitCode> {
