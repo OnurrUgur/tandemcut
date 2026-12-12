@@ -26,6 +26,7 @@ Each week ends with something that runs, a short note in the repo, and ideally a
 
 **Week 1: foundation**
 - Cargo workspace: `tandemcut-core`, `tandemcut-render`, `tandemcut-cli`. CI on macOS, Linux, Windows (build + tests).
+- Repo safety that needs code to exist: CI with `permissions: contents: read` and actions pinned to a commit SHA, the CI check required on `main`, `dependabot.yml` (cargo + github-actions), CodeQL default setup for Rust, `cargo-deny`. Release signing secrets live only in a protected `release` environment.
 - Project format v0 as Rust types (serde), JSON Schema generated from them.
 - `tandemcut new`, `tandemcut validate`, `tandemcut schema`.
 - Confirm the licenses still marked "to confirm" below.
