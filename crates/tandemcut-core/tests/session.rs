@@ -375,10 +375,15 @@ fn child() {
     }
 }
 
-/// Edits the same few fields as the other worker, sometimes from a stale read, and prints its
-/// tally: `applied <n> conflicts <n>`.
+/// Edits the same few fields as the other worker, sometimes from a stale read. For every change
+/// that goes through it prints what it read itself before deciding the change, at its own
+/// revision (`read <rev> <path> <value>`), then its tally: `applied <n> conflicts <n>`.
+/// `TANDEMCUT_TEST_BROKEN_PRE` names a path to leave out of every `pre`, to break D7 on purpose.
 fn worker(path: &Path, name: &str, time: Duration) {
     let mut s = Session::open(path, Actor::Agent(name.into())).unwrap();
+    if let Ok(broken) = std::env::var("TANDEMCUT_TEST_BROKEN_PRE") {
+        s.drop_pre_for_tests(&broken);
+    }
     let (mut applied, mut conflicts, mut n) = (0u64, 0u64, 0u64);
     let mut seed = u64::from(std::process::id());
     let mut rand = move || {
@@ -387,6 +392,7 @@ fn worker(path: &Path, name: &str, time: Duration) {
         seed ^= seed << 17;
         seed
     };
+    let mut reads = String::new();
     let end = Instant::now() + time;
     while Instant::now() < end {
         n += 1;
@@ -395,17 +401,32 @@ fn worker(path: &Path, name: &str, time: Duration) {
             std::thread::sleep(Duration::from_millis(rand() % 3));
         }
         let value = (rand() % 100) as f64 / 100.0;
-        let op = match rand() % 4 {
-            0 => json!({"op": "set_clip", "args": {"id": "c_3", "opacity": value}}),
-            1 => json!({"op": "set_clip", "args": {"id": "c_5", "volume": value}}),
+        // The operation, and the field it changes, which the worker reads from its own view.
+        let (op, depends_on) = match rand() % 4 {
+            0 => (
+                json!({"op": "set_clip", "args": {"id": "c_3", "opacity": value}}),
+                "clips.c_3.opacity",
+            ),
+            1 => (
+                json!({"op": "set_clip", "args": {"id": "c_5", "volume": value}}),
+                "clips.c_5.volume",
+            ),
             // c_1 must keep overlapping c_2, whose transition_in needs it (7.5 to 7.8 s).
-            2 => json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.75 + value / 4.0}}),
-            _ => {
-                json!({"op": "set_track", "args": {"id": "t_music", "name": format!("{name} {n}")}})
-            }
+            2 => (
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.75 + value / 4.0}}),
+                "clips.c_1.out",
+            ),
+            _ => (
+                json!({"op": "set_track", "args": {"id": "t_music", "name": format!("{name} {n}")}}),
+                "tracks.t_music.name",
+            ),
         };
+        let seen = ops::read_path(&serde_json::to_value(s.project()).unwrap(), depends_on);
         match s.apply(vec![self::op(op)], base) {
-            Ok(_) => applied += 1,
+            Ok(done) => {
+                applied += 1;
+                reads.push_str(&format!("read {} {depends_on} {seen}\n", done.rev));
+            }
             Err(ApplyError::Conflict(_)) => {
                 conflicts += 1;
                 s.reload().unwrap();
@@ -417,6 +438,7 @@ fn worker(path: &Path, name: &str, time: Duration) {
             s.reload().unwrap();
         }
     }
+    print!("{reads}");
     println!("applied {applied} conflicts {conflicts} session {}", s.id());
 }
 
@@ -501,35 +523,63 @@ fn session_ids_are_long_enough_never_to_repeat() {
     assert_ne!(a.id(), b.id());
 }
 
-#[test]
-fn two_processes_edit_one_file() {
-    let secs: f64 = std::env::var("TANDEMCUT_STRESS_SECS")
+fn stress_secs() -> f64 {
+    std::env::var("TANDEMCUT_STRESS_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(3.0);
-    let dir = Scratch::new("stress");
+        .unwrap_or(3.0)
+}
+
+/// What a stress run found.
+struct Stress {
+    applied: u64,
+    conflicts: u64,
+    /// Changes that went through although a value the worker read had changed before they were
+    /// applied: a stale overwrite (D7). One line each, with the record and both values.
+    stale: Vec<String>,
+}
+
+/// Two worker processes edit one file for `secs` seconds; `extra` goes to both. Checks the log
+/// and the file, then compares each worker's own reading with the state just before its change
+/// was applied. That reading does not come from the session, so a wrong or missing `pre` in an
+/// operation shows up here (#50).
+fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
+    let dir = Scratch::new(name);
     let path = dir.example();
     let start = std::fs::read_to_string(&path).unwrap();
 
     let children: Vec<_> = ["one", "two"]
         .iter()
         .map(|name| {
-            spawn_child(
-                "worker",
-                &path,
-                &[
-                    ("TANDEMCUT_TEST_NAME", (*name).to_owned()),
-                    ("TANDEMCUT_TEST_SECS", secs.to_string()),
-                ],
-            )
+            let mut env = vec![
+                ("TANDEMCUT_TEST_NAME", (*name).to_owned()),
+                ("TANDEMCUT_TEST_SECS", secs.to_string()),
+            ];
+            env.extend(extra.iter().cloned());
+            spawn_child("worker", &path, &env)
         })
         .collect();
     let mut tallies = Vec::new();
+    let mut reads: std::collections::HashMap<u64, (String, Value)> = Default::default();
     for child in children {
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "a worker failed");
         let text = String::from_utf8(out.stdout).unwrap();
-        // libtest may print its own text on the same line, so look for the tally anywhere.
+        // libtest may print its own text on the same line, so look for our lines anywhere.
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("read ") {
+            let line = rest[at..].lines().next().unwrap();
+            let mut parts = line.splitn(4, ' ');
+            let (_, rev, field, value) = (
+                parts.next(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            );
+            let value: Value = serde_json::from_str(value).unwrap();
+            reads.insert(rev.parse().unwrap(), (field.to_owned(), value));
+            rest = &rest[at + line.len()..];
+        }
         let at = text.find("applied ").expect("the worker printed its tally");
         let line = text[at..].lines().next().unwrap().to_owned();
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -553,9 +603,11 @@ fn two_processes_edit_one_file() {
             .count() as u64;
         assert_eq!(logged, *applied, "worker {session}");
     }
-    // Replaying the log from the start gives the file: every logged change made it into the JSON,
-    // and each one was applied to exactly the values it expected (no stale overwrite).
+    assert_eq!(reads.len(), log.len(), "a reading for every change");
+    // Replay the log from the start. Before each change, the values its `pre` names and the
+    // value its worker read must both be what the file held then.
     let mut state: Value = serde_json::from_str(&start).unwrap();
+    let mut stale = Vec::new();
     for record in &log {
         for (path, expected) in &record.pre {
             assert!(
@@ -564,20 +616,65 @@ fn two_processes_edit_one_file() {
                 record.rev
             );
         }
+        let (field, seen) = &reads[&record.rev];
+        let before = ops::read_path(&state, field);
+        if !ops::same_value(seen, &before) {
+            stale.push(format!(
+                "rev {} ({} {}): the worker read {field} = {seen}, but it was {before}",
+                record.rev, record.op, record.args
+            ));
+        }
         let op = Op::from_parts(&record.op, &record.args).unwrap();
         ops::apply(&mut state, &op, Checks::default()).unwrap();
     }
+    // Every logged change made it into the JSON.
     let mut replayed: Project = serde_json::from_value(state).unwrap();
     replayed.rev = file.rev;
     replayed.head = file.head.clone();
     assert_eq!(to_canonical_string(&replayed), to_canonical_string(&file));
 
-    let total_conflicts: u64 = tallies.iter().map(|t| t.1).sum();
-    let total_applied: u64 = tallies.iter().map(|t| t.0).sum();
-    eprintln!("{secs} s: {total_applied} changes applied, {total_conflicts} conflicts reported");
+    Stress {
+        applied: tallies.iter().map(|t| t.0).sum(),
+        conflicts: tallies.iter().map(|t| t.1).sum(),
+        stale,
+    }
+}
+
+#[test]
+fn two_processes_edit_one_file() {
+    let secs = stress_secs();
+    let run = stress("stress", secs, &[]);
+    eprintln!(
+        "{secs} s: {} changes applied, {} conflicts reported",
+        run.applied, run.conflicts
+    );
     assert!(
-        total_applied > 0 && total_conflicts > 0,
+        run.applied > 0 && run.conflicts > 0,
         "the test did not create any clash"
+    );
+    assert!(
+        run.stale.is_empty(),
+        "stale changes got through:\n{}",
+        run.stale.join("\n")
+    );
+}
+
+/// The check above can fail: with `volume` left out of `set_clip`'s `pre`, a change made from a
+/// stale read of the volume goes through, and the workers' own readings show it.
+#[test]
+fn the_stress_test_catches_a_missing_pre() {
+    let run = stress(
+        "stress-broken",
+        stress_secs().min(2.0),
+        &[("TANDEMCUT_TEST_BROKEN_PRE", "clips.c_5.volume".to_owned())],
+    );
+    assert!(
+        run.stale
+            .iter()
+            .any(|line| line.contains("clips.c_5.volume")),
+        "a set_clip without volume in its pre was not caught ({} changes, {} conflicts)",
+        run.applied,
+        run.conflicts
     );
 }
 

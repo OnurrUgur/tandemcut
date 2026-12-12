@@ -118,6 +118,7 @@ pub struct Session {
     id: String,
     project: Project,
     crash_after_log: bool,
+    drop_pre: Option<String>,
 }
 
 impl Session {
@@ -130,6 +131,7 @@ impl Session {
             actor,
             project: Project::new(crate::Preset::Horizontal, 30.0),
             crash_after_log: false,
+            drop_pre: None,
         };
         let _lock = session.lock()?;
         session.project = session.recover()?;
@@ -219,6 +221,13 @@ impl Session {
         self.crash_after_log = true;
     }
 
+    /// Test hook: leave `path` out of every operation's `pre`, as a broken operation would, so
+    /// the stress test can show it catches stale changes that get through (#50).
+    #[doc(hidden)]
+    pub fn drop_pre_for_tests(&mut self, path: &str) {
+        self.drop_pre = Some(path.to_owned());
+    }
+
     fn apply_with(
         &mut self,
         request: Request,
@@ -285,7 +294,11 @@ impl Session {
                 };
                 let mut pres = Vec::with_capacity(ops.len());
                 for (i, op) in ops.iter().enumerate() {
-                    pres.push(ops::pre(&base, op));
+                    let mut pre = ops::pre(&base, op);
+                    if let Some(path) = &self.drop_pre {
+                        pre.remove(path);
+                    }
+                    pres.push(pre);
                     ops::apply(&mut base, op, Checks::default())
                         .map_err(|e| rejected(i, &op.name(), e))?;
                 }
