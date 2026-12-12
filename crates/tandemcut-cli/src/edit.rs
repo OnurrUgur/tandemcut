@@ -17,6 +17,7 @@ use tandemcut_core::{
     Actor, ApplyError, Issue, Op, Preset, Project, Record, Session, TrackKind, srt,
 };
 
+use tandemcut_core::log::EXTERNAL_EDIT;
 use tandemcut_core::time::{format_time, parse_time};
 
 pub const EXIT_INVALID_INPUT: u8 = 1;
@@ -35,7 +36,7 @@ pub struct EditOpts {
     /// exits with 3 and shows the other change. Default: the file's current revision.
     #[arg(long, global = true, value_name = "REV")]
     pub base: Option<u64>,
-    /// Print the result as JSON: {"ok", "rev", "created_ids", "warnings"} or {"ok": false, "error"}.
+    /// Print the result as JSON: {"ok", "rev", "changed", "created_ids", "warnings"} or {"ok": false, "error"}. `changed` is false when the edit set what was already there: nothing was logged.
     #[arg(long, global = true)]
     pub json: bool,
     /// Print the change as a JSON Patch (RFC 6902) and write nothing.
@@ -81,10 +82,13 @@ pub enum ClipCmd {
     Trim {
         /// The clip ID.
         id: String,
+        /// Where the clip begins on the timeline.
         #[arg(long, value_parser = time_arg)]
         start: Option<f64>,
+        /// Video and audio clips: start of the used part of the source.
         #[arg(long = "in", value_parser = time_arg)]
         source_in: Option<f64>,
+        /// Video and audio clips: end of the used part of the source.
         #[arg(long = "out", value_parser = time_arg)]
         source_out: Option<f64>,
         /// Text and image clips: length on the timeline.
@@ -108,6 +112,7 @@ pub enum ClipCmd {
     Move {
         /// The clip ID.
         id: String,
+        /// The new start on the timeline.
         #[arg(long, value_parser = time_arg)]
         start: Option<f64>,
         /// The track to move to (same kind as the clip's track).
@@ -133,8 +138,10 @@ pub enum ClipCmd {
         /// 0 to 1.
         #[arg(long)]
         opacity: Option<f64>,
+        /// How long the clip takes to fade in from its start; 0 for none.
         #[arg(long, value_parser = time_arg)]
         fade_in: Option<f64>,
+        /// How long the clip takes to fade out before its end; 0 for none.
         #[arg(long, value_parser = time_arg)]
         fade_out: Option<f64>,
         /// Text clips: the text shown.
@@ -154,8 +161,10 @@ pub enum TrackCmd {
     /// Add an empty track.
     #[command(after_help = "Example:\n  tandemcut track add --kind video --name \"B-roll\"")]
     Add {
+        /// What the track holds; clips on it must be of this kind.
         #[arg(long, value_enum)]
         kind: KindArg,
+        /// A name to show in the app. Default: none.
         #[arg(long)]
         name: Option<String>,
         /// The new track's ID. Default: the next free t_<n>.
@@ -178,10 +187,13 @@ pub enum TrackCmd {
     Set {
         /// The track ID.
         id: String,
+        /// The new name.
         #[arg(long)]
         name: Option<String>,
+        /// Silence the track (--muted, or --muted false to hear it again).
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         muted: Option<bool>,
+        /// Refuse every other change to the track (--locked, or --locked false to allow them).
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         locked: Option<bool>,
     },
@@ -192,8 +204,10 @@ pub enum MarkerCmd {
     /// Add a marker on the timeline.
     #[command(after_help = "Example:\n  tandemcut marker add --at 1:12.5 --label \"cut here\"")]
     Add {
+        /// Where on the timeline.
         #[arg(long, value_parser = time_arg)]
         at: f64,
+        /// A note shown with the marker.
         #[arg(long)]
         label: Option<String>,
         /// The new marker's ID. Default: the next free m_<n>.
@@ -220,9 +234,12 @@ pub enum SubsCmd {
         /// The subtitle track to fill.
         #[arg(long)]
         into: Option<String>,
-        /// Shift every cue later by this much.
-        #[arg(long, value_parser = time_arg)]
+        /// Shift every cue later by this much, or earlier when negative (`--offset -1.5`, `--offset -0:02`).
+        #[arg(long, value_parser = signed_time_arg, allow_hyphen_values = true)]
         offset: Option<f64>,
+        /// Accept a file with no cues, which removes every caption from the track.
+        #[arg(long)]
+        allow_empty: bool,
     },
     /// Write a subtitle track's captions to a .srt file.
     #[command(after_help = "Example:\n  tandemcut subs export talk.srt --track t_subs")]
@@ -337,8 +354,7 @@ fn try_run(
         }
         edit => edit,
     };
-    let actor = actor().map_err(Failure::input)?;
-    let mut session = Session::open(&path, actor).map_err(Failure::apply)?;
+    let mut session = open_session(&path)?;
     let project = session.project().clone();
     let plan = plan(edit, &project).map_err(Failure::input)?;
     let base = opts.base.unwrap_or(project.rev);
@@ -372,10 +388,17 @@ fn try_run(
         print_json(&json!({
             "ok": true,
             "rev": applied.rev,
+            "changed": applied.changed > 0,
             "created_ids": applied.created_ids,
             "warnings": warnings,
         }));
+    } else if applied.changed == 0 {
+        println!(
+            "Nothing changed: it is already that way. Nothing was logged (rev {}).",
+            applied.rev
+        );
     } else {
+        hint_unsigned();
         println!(
             "{} (rev {}).",
             (plan.describe)(&applied.created_ids),
@@ -386,6 +409,42 @@ fn try_run(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Opens the project as the author `TANDEMCUT_ACTOR` names, in the session `TANDEMCUT_SESSION`
+/// names, if set (#55).
+pub(crate) fn open_session(path: &Path) -> Result<Session, Failure> {
+    let mut session =
+        Session::open(path, actor().map_err(Failure::input)?).map_err(|e| match e {
+            ApplyError::Conflict(conflict) if conflict.op == EXTERNAL_EDIT => Failure::StaleSave {
+                conflict,
+                last_file: tandemcut_core::log::last_path(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+            },
+            e => Failure::apply(e),
+        })?;
+    match std::env::var("TANDEMCUT_SESSION") {
+        Ok(id) if id.is_empty() => {
+            return Err(Failure::input(anyhow!(
+                "TANDEMCUT_SESSION is set but empty: give a session name, or unset it to make this command a session of its own"
+            )));
+        }
+        Ok(id) => session
+            .set_id(&id)
+            .map_err(|e| Failure::input(anyhow!("TANDEMCUT_SESSION: {e}")))?,
+        Err(_) => {}
+    }
+    Ok(session)
+}
+
+/// After a change logged as `cli`: a hint that agents sign their changes (#55).
+pub(crate) fn hint_unsigned() {
+    if !matches!(std::env::var("TANDEMCUT_ACTOR"), Ok(s) if !s.is_empty()) {
+        eprintln!(
+            "note: logged as cli; an agent sets TANDEMCUT_ACTOR (for example agent:claude-code), the app human:app"
+        );
+    }
 }
 
 /// The author recorded in the log: `TANDEMCUT_ACTOR`, or `cli`.
@@ -403,9 +462,12 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         Edit::Clip(cmd) => plan_clip(cmd, project)?,
         Edit::Track(cmd) => plan_track(cmd),
         Edit::Marker(cmd) => plan_marker(cmd),
-        Edit::Subs(SubsCmd::Import { file, into, offset }) => {
-            plan_subs_import(&file, into, offset.unwrap_or(0.0), project)?
-        }
+        Edit::Subs(SubsCmd::Import {
+            file,
+            into,
+            offset,
+            allow_empty,
+        }) => plan_subs_import(&file, into, offset.unwrap_or(0.0), allow_empty, project)?,
         Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
@@ -525,6 +587,23 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             ]);
             if fields.is_empty() {
                 bail!("give at least one of --start, --in, --out, --duration");
+            }
+            // Image and text clips are timed with --duration only, as in `clip add` (#59).
+            let clip = project
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter().flatten())
+                .find(|c| c.id == id);
+            if let Some(clip) = clip
+                && (source_in.is_some() || source_out.is_some())
+            {
+                match clip.asset.as_deref() {
+                    Some(asset) if is_image(project, asset) => {
+                        bail!("{id} is an image clip: it has no --in or --out; give --duration")
+                    }
+                    None => bail!("{id} is a text clip: it has no --in or --out; give --duration"),
+                    Some(_) => {}
+                }
             }
             let summary = summarize(&fields);
             Plan {
@@ -661,7 +740,7 @@ fn plan_settings(cmd: SettingsCmd) -> Result<Plan> {
     if let (Some(w), Some(h)) = (fields.get("width"), fields.get("height")) {
         parts.push(format!("{w}x{h}"));
     }
-    if let Some(fps) = fields.get("fps") {
+    if let Some(fps) = cmd.fps {
         parts.push(format!("{fps} fps"));
     }
     if let Some(bg) = fields.get("background").and_then(Value::as_str) {
@@ -826,12 +905,32 @@ fn plan_subs_import(
     file: &Path,
     into: Option<String>,
     offset: f64,
+    allow_empty: bool,
     project: &Project,
 ) -> Result<Plan> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
     let cues = srt::parse(&text)
         .with_context(|| format!("{} is not a valid .srt file", file.display()))?;
+    if cues.is_empty() && !allow_empty {
+        bail!(
+            "{} has no subtitles; importing it would remove every caption from the track. \
+             Give --allow-empty if that is what you want",
+            file.display()
+        );
+    }
+    if let Some((i, c)) = cues
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.start + offset < 0.0)
+    {
+        bail!(
+            "--offset -{} would move cue {} (at {}) before the start of the timeline",
+            format_time(offset.abs()),
+            i + 1,
+            format_time(c.start)
+        );
+    }
     let captions: Vec<Value> = cues
         .iter()
         .map(|c| json!({"start": c.start + offset, "end": c.end + offset, "text": c.text}))
@@ -995,6 +1094,14 @@ fn time_arg(s: &str) -> Result<f64, String> {
     parse_time(s).map_err(|e| e.to_string())
 }
 
+/// A time that may be negative, such as `--offset -1.5` or `--offset -0:02`.
+fn signed_time_arg(s: &str) -> Result<f64, String> {
+    match s.trim().strip_prefix('-') {
+        Some(rest) => time_arg(rest).map(|t| -t),
+        None => time_arg(s),
+    }
+}
+
 fn field_arg(s: &str) -> Result<(String, Value), String> {
     let (key, value) = s
         .split_once('=')
@@ -1019,6 +1126,19 @@ pub(crate) enum Failure {
     Apply(ApplyError),
     /// An undo or redo found that a later change touched the same things.
     UndoConflict(tandemcut_core::Conflict),
+    /// An undo or redo that content added since still depends on, such as removing an asset a
+    /// later clip uses. Like any other undo conflict it exits with 3 (#59).
+    UndoBlocked {
+        op_index: usize,
+        op: String,
+        error: tandemcut_core::OpError,
+    },
+    /// The file was saved from an editor buffer opened at an older revision, and the save cannot
+    /// be merged with what changed since (#58). `last_file` is the copy of the newest state.
+    StaleSave {
+        conflict: tandemcut_core::Conflict,
+        last_file: Option<String>,
+    },
 }
 
 impl Failure {
@@ -1037,6 +1157,62 @@ impl Failure {
                 json!({"code": "BAD_INPUT", "message": format!("{e:#}")}),
                 vec![format!("{e:#}")],
             ),
+            Failure::Apply(ApplyError::Conflict(c)) if c.op == EXTERNAL_EDIT => {
+                return Failure::StaleSave {
+                    conflict: c,
+                    last_file: None,
+                }
+                .report(json);
+            }
+            Failure::StaleSave {
+                conflict: c,
+                last_file,
+            } => {
+                // Saved at a revision whose state the log cannot rebuild: what the person
+                // changed is unknown, so nothing is merged.
+                let unknown_base = matches!(c.mismatches.as_slice(), [m] if m.path == "rev");
+                let mut lines = vec![if unknown_base {
+                    format!(
+                        "conflict: the file was saved from revision {}, which the log cannot rebuild, and the project changed since",
+                        shown(&c.mismatches[0].expected)
+                    )
+                } else {
+                    "conflict: the file was saved from an older revision and changes what was changed since".to_owned()
+                }];
+                if !unknown_base {
+                    for m in &c.mismatches {
+                        lines.push(format!(
+                            "  {}: {} in the revision it was opened at, {} now",
+                            m.path,
+                            shown(&m.expected),
+                            shown(&m.found)
+                        ));
+                    }
+                }
+                const SHOWN: usize = 10;
+                for r in c.theirs.iter().take(SHOWN) {
+                    lines.push(format!("  changed by {}", describe_record(r)));
+                }
+                if c.theirs.len() > SHOWN {
+                    lines.push(format!("  and {} more changes", c.theirs.len() - SHOWN));
+                }
+                let copy = match &last_file {
+                    Some(name) => format!("as {name}"),
+                    None => "in a hidden file ending in .last".to_owned(),
+                };
+                lines.push(format!(
+                    "Nothing was logged. Reload the file in your editor (the newest version is kept next to it {copy}) and make your edit again."
+                ));
+                (
+                    EXIT_CONFLICT,
+                    json!({
+                        "code": "CONFLICT",
+                        "message": ApplyError::Conflict(c.clone()).to_string(),
+                        "conflict": c,
+                    }),
+                    lines,
+                )
+            }
             Failure::Apply(ApplyError::Conflict(c)) => {
                 let mut lines =
                     vec!["conflict: what this edit touches changed since your revision".to_owned()];
@@ -1161,6 +1337,25 @@ impl Failure {
                     vec![error.message.clone()],
                 )
             }
+            Failure::UndoBlocked {
+                op_index,
+                op,
+                error,
+            } => (
+                EXIT_CONFLICT,
+                json!({
+                    "code": "CONFLICT",
+                    "message": error.message,
+                    "reason": error.code,
+                    "op_index": op_index,
+                    "op": op,
+                }),
+                vec![
+                    format!("conflict: {}", error.message),
+                    "Nothing was changed. Remove or undo what depends on it first, or keep both."
+                        .to_owned(),
+                ],
+            ),
             Failure::Apply(ApplyError::NothingToUndo(message)) => (
                 EXIT_INVALID_INPUT,
                 json!({"code": "NOTHING_TO_UNDO", "message": message}),

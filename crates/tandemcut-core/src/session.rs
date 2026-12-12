@@ -30,10 +30,15 @@ pub struct Applied {
     pub rev: u64,
     /// IDs of everything the operations created, in order, including IDs filled in for the caller.
     pub created_ids: Vec<String>,
+    /// How many operations changed something. An edit that sets what is already there is not
+    /// logged (#59); when none changed anything, nothing is written and `rev` stays.
+    pub changed: usize,
 }
 
 /// An operation found the file changed under it: something it depends on is not what it was at
-/// the caller's revision.
+/// the caller's revision. With `op` `external_edit`, the operation is a hand edit saved from an
+/// older revision (an editor buffer opened before a later change) that changes the same things
+/// (#58): `expected` is the value at that revision, `found` the newest logged one.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Conflict {
     /// Position of the operation in the list passed to `apply`.
@@ -88,7 +93,13 @@ pub enum ApplyError {
 }
 
 fn conflict_reason(c: &Conflict) -> String {
-    if c.external_edit {
+    if c.op == EXTERNAL_EDIT {
+        let paths: Vec<&str> = c.mismatches.iter().map(|m| m.path.as_str()).collect();
+        format!(
+            "the file was saved from an older revision and changes {}, which changed since",
+            paths.join(", ")
+        )
+    } else if c.external_edit {
         "the file was edited directly since your revision; read it again".to_owned()
     } else {
         let paths: Vec<&str> = c.mismatches.iter().map(|m| m.path.as_str()).collect();
@@ -99,8 +110,6 @@ fn conflict_reason(c: &Conflict) -> String {
 /// How [`Session::apply_with`] runs.
 #[derive(Debug, Clone, Copy, Default)]
 struct Mode {
-    /// Undo: operations may bring back IDs that existed before.
-    restoring: bool,
     /// Write nothing; return what would be written.
     dry: bool,
 }
@@ -157,6 +166,22 @@ impl Session {
     }
 
     /// This session's ID in the log.
+    /// Logs this session's changes under `id` instead of a fresh one, so several connections
+    /// (for example one CLI run per command) form one session that `undo --session` takes back
+    /// together (#55). Empty IDs, whitespace and IDs over 64 characters are refused.
+    pub fn set_id(&mut self, id: &str) -> Result<(), String> {
+        if id.is_empty()
+            || id.chars().count() > 64
+            || id.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "{id:?} is not a session ID: use 1 to 64 characters without spaces"
+            ));
+        }
+        self.id = id.to_owned();
+        Ok(())
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -199,29 +224,7 @@ impl Session {
         ops: Vec<Op>,
         base_rev: u64,
     ) -> Result<(Applied, Project), ApplyError> {
-        self.apply_with(
-            Request::Ops { ops, base_rev },
-            Mode {
-                dry: true,
-                ..Mode::default()
-            },
-        )
-    }
-
-    /// Like [`apply`](Self::apply), for undo: operations may bring back IDs that existed before.
-    ///
-    /// Pass the stored inverse (`inv`) of the record to undo, with that record's `rev` as
-    /// `base_rev`: the inverse expects the state that record produced, so it conflicts if anyone
-    /// changed the same things since (D8).
-    pub fn apply_undo(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
-        self.apply_with(
-            Request::Ops { ops, base_rev },
-            Mode {
-                restoring: true,
-                ..Mode::default()
-            },
-        )
-        .map(|(applied, _)| applied)
+        self.apply_with(Request::Ops { ops, base_rev }, Mode { dry: true })
     }
 
     /// Test hook: end the process right after the log is written, before the JSON is.
@@ -281,9 +284,7 @@ impl Session {
 
                 // 2. Fill in missing IDs; refuse IDs that were ever used.
                 let mut ops: Vec<Op> = ops.into_iter().flat_map(flatten).collect();
-                if !mode.restoring
-                    && let Some(i) = ops.iter().position(|op| matches!(op, Op::Patch { .. }))
-                {
+                if let Some(i) = ops.iter().position(|op| matches!(op, Op::Patch { .. })) {
                     return Err(rejected(
                         i,
                         "patch",
@@ -294,7 +295,7 @@ impl Session {
                     ));
                 }
                 let used = used_ids(&current, &history);
-                let created_ids = assign_ids(&mut ops, &used, mode.restoring)?;
+                let created_ids = assign_ids(&mut ops, &used, false)?;
 
                 // 3. What each operation depended on, read at the caller's revision.
                 let mut base = if base_rev == current.rev {
@@ -330,8 +331,7 @@ impl Session {
                 let mut found = std::collections::HashMap::new();
                 rebuild_with(&current_value, &history, since, |state, record| {
                     if wanted.contains(&record.rev) {
-                        let op = inverse_of(record)?;
-                        found.insert(record.rev, (ops::pre(state, &op), op));
+                        found.insert(record.rev, inverse_steps(state, inverse_of(record)?)?);
                     }
                     Some(())
                 })
@@ -340,16 +340,18 @@ impl Session {
                 let mut pres = Vec::new();
                 let mut undoes = Vec::new();
                 for record in &targets {
-                    let (pre, op) = found
+                    let steps = found
                         .remove(&record.rev)
                         .ok_or(ApplyError::BaseUnavailable { base_rev: since })?;
-                    ops.push(op);
-                    pres.push(pre);
-                    undoes.push(Some(record.rev));
+                    for (pre, op) in steps {
+                        ops.push(op);
+                        pres.push(pre);
+                        undoes.push(Some(record.rev));
+                    }
                 }
-                let used = used_ids(&current, &history);
-                let created_ids = assign_ids(&mut ops, &used, true)?;
-                (ops, pres, created_ids, since, current.rev, undoes)
+                // Undo only brings back IDs the log already holds: nothing new is created.
+                assign_ids(&mut ops, &used_ids(&current, &history), true)?;
+                (ops, pres, Vec::new(), since, current.rev, undoes)
             }
         };
         let base_rev = since;
@@ -390,7 +392,9 @@ impl Session {
                 let theirs = history
                     .iter()
                     .filter(|r| {
-                        r.rev > base_rev && !targets.contains(&r.rev) && touches(r, &mismatches)
+                        r.rev > base_rev
+                            && !targets.contains(&r.rev)
+                            && touches(r, &mismatches, &state)
                     })
                     .cloned()
                     .collect();
@@ -402,8 +406,14 @@ impl Session {
                     theirs,
                 }));
             }
+            // An edit that sets what is already there changes nothing: it gets no record, so it
+            // is no undo step of its own (#59). Undo and redo always log what they took back.
+            let before = undoes.is_none().then(|| state.clone());
             let inverse = ops::apply(&mut state, op, Checks::default())
                 .map_err(|e| rejected(i, &op.name(), e))?;
+            if before.is_some_and(|b| ops::same_value(&b, &state)) {
+                continue;
+            }
             rev += 1;
             let mut record = self.record(rev, base, &at, &batch, &op.name(), op.args());
             record.pre = pre;
@@ -424,7 +434,14 @@ impl Session {
         }
 
         next.rev = rev;
-        let applied = Applied { rev, created_ids };
+        let applied = Applied {
+            rev,
+            created_ids,
+            changed: records.len(),
+        };
+        if records.is_empty() && !mode.dry {
+            return Ok((applied, current));
+        }
         if mode.dry {
             next.head = Some(content_hash(&next));
             return Ok((applied, next));
@@ -482,6 +499,18 @@ impl Session {
         let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
         let at = log::now();
 
+        // A direct edit was logged and the writer stopped before rewriting the JSON: the file is
+        // that edit. Finish it, rather than cancel it and log the same edit again (#58).
+        if let [record] = pending.as_slice()
+            && record.op == EXTERNAL_EDIT
+            && let Ok(last_copy) = read_file(&log::last_path(&self.path))
+            && is_the_logged_edit(record, &last_copy, &project)
+        {
+            project.rev = record.rev;
+            self.write(&mut project)?;
+            return Ok(project);
+        }
+
         // The JSON was edited by hand after the crash: the logged change was made against a file
         // that no longer exists. Cancel it; the caller then logs the hand edit. Never re-apply
         // over it.
@@ -490,7 +519,7 @@ impl Session {
                 last + 1,
                 project.rev,
                 &at,
-                "recovery",
+                &new_token("b", &self.path),
                 ABORTED,
                 json!({ "revs": revs }),
             );
@@ -536,7 +565,7 @@ impl Session {
                     last + 1,
                     project.rev,
                     &at,
-                    "recovery",
+                    &new_token("b", &self.path),
                     ABORTED,
                     json!({ "revs": revs }),
                 );
@@ -557,7 +586,7 @@ impl Session {
 
     /// Logs a direct edit of the JSON as one `external_edit`, in a batch of its own, by
     /// `external`. A direct edit shows as a `head` that does not match the content, or as a file
-    /// older than the log (an old copy put back). The record carries the JSON Patch from the last
+    /// older than the log (a stale editor buffer, merged as below). The record carries the JSON Patch from the last
     /// logged state (`.last`) to the file, and its inverse, so the edit can be undone and older
     /// revisions rebuilt (#25). An edit that changed only formatting or `rev` logs nothing. An
     /// edit that leaves new validation problems is refused and nothing is written. Without a
@@ -579,6 +608,52 @@ impl Session {
                 write_file(&last_path, current)?;
             }
             return Ok(());
+        }
+        // A save from an editor buffer opened at an older revision: its `head` still names that
+        // revision, or, without a `head`, its `rev` is below the log's. Diffing it against the
+        // newest state would silently take back everything logged since, so only the person's
+        // own edit is kept, and only if it does not touch what changed since (#58). A stale
+        // buffer with no edit of its own (only reformatted, say) keeps the newest state. One
+        // whose starting state cannot be found is a conflict: putting an old state back is what
+        // undo is for, never a silent revert (D7).
+        if let Some(last) = &last
+            && last.rev == logged_rev
+            && !head_names(current.head.as_deref(), last)
+            && (!clean || current.rev < logged_rev)
+        {
+            let newest = to_value(last);
+            let base = match current.head.as_deref() {
+                Some(head) => named_state(&newest, history, head),
+                None if current.rev < logged_rev => {
+                    rebuild(&newest, history, current.rev).map(|state| (current.rev, state))
+                }
+                None => None,
+            };
+            match base {
+                Some((rev, base)) => {
+                    *current = merge_stale_edit(&base, rev, last, current, history)?
+                }
+                None if current.rev < logged_rev => {
+                    return Err(ApplyError::Conflict(Conflict {
+                        op_index: 0,
+                        op: EXTERNAL_EDIT.to_owned(),
+                        mismatches: vec![Mismatch {
+                            path: "rev".to_owned(),
+                            expected: json!(current.rev),
+                            found: json!(logged_rev),
+                        }],
+                        external_edit: false,
+                        theirs: history
+                            .iter()
+                            .filter(|r| r.rev > current.rev && r.op != ABORTED)
+                            .cloned()
+                            .collect(),
+                    }));
+                }
+                // Saved at the newest revision with a `head` that names nothing: an ordinary hand
+                // edit of the newest state.
+                None => {}
+            }
         }
         if let Some(last) = &last
             && content(last) == content(current)
@@ -622,6 +697,9 @@ impl Session {
         });
         if !dry {
             log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+            if self.crash_after_log {
+                std::process::abort();
+            }
         }
         history.push(record);
         current.rev = rev;
@@ -674,6 +752,199 @@ impl Session {
             }
         }
     }
+}
+
+/// Whether `record`, a logged direct edit, turns `last` (the state before it) into `file`.
+fn is_the_logged_edit(record: &Record, last: &Project, file: &Project) -> bool {
+    let Ok(patch) = serde_json::from_value::<json_patch::Patch>(record.args["patch"].clone())
+    else {
+        return false;
+    };
+    let mut after = content(last);
+    json_patch::patch(&mut after, &patch).is_ok() && ops::same_value(&after, &content(file))
+}
+
+/// The logged state that `head` names, with its revision: the state some record produced, or
+/// the start of the log. `None` when it names none of them.
+fn named_state(newest: &Value, history: &[Record], head: &str) -> Option<(u64, Value)> {
+    let names = |state: &Value, rev: u64| {
+        let mut state = state.clone();
+        state["rev"] = json!(rev);
+        serde_json::from_value::<Project>(state)
+            .is_ok_and(|project| head_names(Some(head), &project))
+    };
+    let mut found = None;
+    let start = rebuild_with(newest, history, 0, |state, record| {
+        if found.is_none() && names(state, record.rev) {
+            found = Some((record.rev, state.clone()));
+        }
+        Some(())
+    });
+    if found.is_some() {
+        return found;
+    }
+    start
+        .filter(|start| names(start, 0))
+        .map(|start| (0, start))
+}
+
+/// A hand edit saved from a stale buffer, made against `base` (the state at revision `rev`), put
+/// on top of `last`, the newest logged state. Refused as a [`Conflict`] when the edit touches
+/// anything logged since `rev`; nothing is written then.
+fn merge_stale_edit(
+    base: &Value,
+    rev: u64,
+    last: &Project,
+    current: &Project,
+    history: &[Record],
+) -> Result<Project, ApplyError> {
+    let strip = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(map) = value.as_object_mut() {
+            map.remove("rev");
+            map.remove("head");
+        }
+        value
+    };
+    // Both sides in one number form: the log's `0.0` is the file's `0`.
+    let base = serde_json::from_value::<Project>(base.clone())
+        .map(|project| content(&project))
+        .unwrap_or_else(|_| {
+            let mut base = strip(base);
+            normalize_numbers(&mut base);
+            base
+        });
+    let (newest, theirs_now, mine_now) = (content(last), to_value(last), content(current));
+    let edit = json_patch::diff(&base, &mine_now);
+    let since = json_patch::diff(&base, &newest);
+    // Each step of a patch with the places it changes. Adding or removing an element shifts the
+    // rest of its list, so the whole list counts as changed.
+    let places = |patch: &json_patch::Patch| -> Vec<(Value, Vec<String>)> {
+        serde_json::to_value(patch)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|step| {
+                let op = step["op"].as_str().unwrap_or("").to_owned();
+                let pointers = ["path", "from"]
+                    .into_iter()
+                    .filter_map(|key| {
+                        let pointer = step.get(key)?.as_str()?.to_owned();
+                        let last_segment = pointer.rsplit('/').next().unwrap_or("");
+                        let shifts = matches!(op.as_str(), "add" | "remove" | "move")
+                            && (last_segment == "-" || last_segment.parse::<usize>().is_ok());
+                        Some(match (shifts, pointer.rfind('/')) {
+                            (true, Some(at)) => pointer[..at].to_owned(),
+                            _ => pointer,
+                        })
+                    })
+                    .collect();
+                (step, pointers)
+            })
+            .collect()
+    };
+    let theirs: Vec<String> = places(&since).into_iter().flat_map(|(_, p)| p).collect();
+    let mine_steps = places(&edit);
+    let overlap = |a: &str, b: &str| {
+        a == b
+            || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
+            || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
+    };
+    // A place both sides changed to the same value is no conflict: the newest state already has
+    // the person's edit there, as after a second save of the same buffer.
+    let agreed = |p: &str| match (newest.pointer(p), mine_now.pointer(p)) {
+        (Some(a), Some(b)) => ops::same_value(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    // Paths are named by IDs as the person's copy had them: a pointer's index may name another
+    // element, or none, in the newest state.
+    let named = |p: &str| {
+        ops::pointer_to_path(&base, p)
+            .or_else(|| ops::pointer_to_path(&theirs_now, p))
+            .unwrap_or_else(|| p.to_owned())
+    };
+    let mut seen = HashSet::new();
+    let mismatches: Vec<Mismatch> = mine_steps
+        .iter()
+        .flat_map(|(_, pointers)| pointers)
+        .filter(|p| theirs.iter().any(|t| overlap(p, t)) && !agreed(p))
+        .filter(|p| seen.insert((*p).clone()))
+        .map(|p| {
+            let path = named(p);
+            let found = if path.starts_with('/') {
+                newest.pointer(p).cloned().unwrap_or(Value::Null)
+            } else {
+                ops::read_path(&theirs_now, &path)
+            };
+            Mismatch {
+                path,
+                expected: base.pointer(p).cloned().unwrap_or(Value::Null),
+                found,
+            }
+        })
+        .collect();
+    let mine: Vec<String> = mine_steps.iter().flat_map(|(_, p)| p.clone()).collect();
+    // Steps whose places the newest state already agrees on are left out of the merge.
+    let edit: json_patch::Patch = serde_json::from_value(Value::Array(
+        mine_steps
+            .iter()
+            .filter(|(_, pointers)| {
+                !pointers
+                    .iter()
+                    .all(|p| theirs.iter().any(|t| overlap(p, t)) && agreed(p))
+            })
+            .map(|(step, _)| step.clone())
+            .collect(),
+    ))
+    .expect("steps of a patch make a patch");
+    let conflict = |mismatches: Vec<Mismatch>| {
+        let since: Vec<&Record> = history
+            .iter()
+            .filter(|r| r.rev > rev && r.op != ABORTED)
+            .collect();
+        let touching: Vec<Record> = since
+            .iter()
+            .filter(|r| touches(r, &mismatches, &theirs_now))
+            .map(|r| (*r).clone())
+            .collect();
+        // A change that only shifted a list (a clip removed before the person's) touches none of
+        // the paths; name every change since rather than none.
+        let theirs = if touching.is_empty() {
+            since.into_iter().cloned().collect()
+        } else {
+            touching
+        };
+        ApplyError::Conflict(Conflict {
+            op_index: 0,
+            op: EXTERNAL_EDIT.to_owned(),
+            mismatches,
+            external_edit: false,
+            theirs,
+        })
+    };
+    if !mismatches.is_empty() {
+        return Err(conflict(mismatches));
+    }
+    let mut merged = newest;
+    json_patch::patch(&mut merged, &edit).map_err(|_| {
+        let all = mine
+            .iter()
+            .map(|p| Mismatch {
+                path: named(p),
+                expected: base.pointer(p).cloned().unwrap_or(Value::Null),
+                found: Value::Null,
+            })
+            .collect();
+        conflict(all)
+    })?;
+    merged["rev"] = json!(last.rev);
+    let mut merged: Project = serde_json::from_value(merged).map_err(|e| {
+        ApplyError::EditedInvalid(vec![Issue::new("$", "BAD_SHAPE", e.to_string())])
+    })?;
+    merged.head = current.head.clone();
+    Ok(merged)
 }
 
 /// Problems in `next` that `before` did not have. Old problems do not block edits.
@@ -733,6 +1004,28 @@ fn inverse_of(record: &Record) -> Option<Op> {
     serde_json::from_value(record.inv.clone()?).ok()
 }
 
+/// The steps of an inverse, each with what it expects, read at `state` (the state the record it
+/// takes back produced). An inverse that is a batch, such as the join that takes back
+/// `split_clip`, becomes its separate operations, so every record names a real operation (D8).
+fn inverse_steps(state: &Value, inverse: Op) -> Option<Vec<(Map<String, Value>, Op)>> {
+    let steps = flatten(inverse);
+    if steps.len() == 1 {
+        return Some(
+            steps
+                .into_iter()
+                .map(|op| (ops::pre(state, &op), op))
+                .collect(),
+        );
+    }
+    let mut state = state.clone();
+    let mut out = Vec::with_capacity(steps.len());
+    for op in steps {
+        out.push((ops::pre(&state, &op), op.clone()));
+        ops::apply(&mut state, &op, Checks { locks: false }).ok()?;
+    }
+    Some(out)
+}
+
 /// Whether a log record touched any of the mismatched paths.
 ///
 /// Operations name the same thing in two ways: one clip or caption (`clips.c_1.volume`,
@@ -740,15 +1033,27 @@ fn inverse_of(record: &Record) -> Option<Op> {
 /// `tracks.t_subs.captions` for `replace_captions`). A path on a track covers every clip and
 /// caption whose ID appears in its values, before or after the change, so `theirs` lists the
 /// change in either direction (#51).
-fn touches(record: &Record, mismatches: &[Mismatch]) -> bool {
+///
+/// A patch names things by JSON Pointer (`/tracks/0/clips/1/volume`); both sides are read as
+/// named paths in `state` first, so a patch and a named operation on the same clip meet (#58).
+fn touches(record: &Record, mismatches: &[Mismatch], state: &Value) -> bool {
     if record.op == EXTERNAL_EDIT {
         return true;
     }
+    let named = |path: &str| {
+        if path.starts_with('/') {
+            ops::pointer_to_path(state, path).unwrap_or_else(|| path.to_owned())
+        } else {
+            path.to_owned()
+        }
+    };
+    let mismatched: Vec<String> = mismatches.iter().map(|m| named(&m.path)).collect();
     record.pre.iter().any(|(path, before)| {
-        mismatches.iter().any(|m| {
-            ops::paths_overlap(path, &m.path)
-                || covers(path, &[before, &record.args], &m.path)
-                || covers(&m.path, &[&m.expected, &m.found], path)
+        let path = named(path);
+        mismatches.iter().zip(&mismatched).any(|(m, m_path)| {
+            ops::paths_overlap(&path, m_path)
+                || covers(&path, &[before, &record.args], m_path)
+                || covers(m_path, &[&m.expected, &m.found], &path)
         })
     })
 }

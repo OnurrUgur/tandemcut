@@ -369,6 +369,11 @@
           "type": [
             "string",
             "null"
+          ],
+          "enum": [
+            "fill",
+            "fit",
+            null
           ]
         },
         "opacity": {

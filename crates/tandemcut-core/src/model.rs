@@ -179,6 +179,7 @@ pub struct Clip {
     /// the frame and crops the edges (default for video), `fit` shows the whole picture with
     /// bars in the background color (default for images). A `transform` still applies on top.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("enum" = ["fill", "fit", null]))]
     pub framing: Option<String>,
     /// 0 to 1, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]

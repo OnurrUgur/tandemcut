@@ -833,6 +833,48 @@ pub fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The `pre` path that a JSON Pointer names in `root`, such as `clips.c_7.volume` for
+/// `/tracks/0/clips/1/volume`, so a patch step can be compared with named operations (#58).
+/// Deeper fields keep only their first level (`clips.c_7.text`). `None` when the pointer does
+/// not name an element with an ID in `root`.
+pub fn pointer_to_path(root: &Value, pointer: &str) -> Option<String> {
+    let segments: Vec<String> = pointer
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let element_id = |list: Option<&Value>, index: &str| -> Option<String> {
+        let item = list?.as_array()?.get(index.parse::<usize>().ok()?)?;
+        item.get("id")?.as_str().map(str::to_owned)
+    };
+    let with_field = |base: String, field: Option<&String>| match field {
+        Some(f) => format!("{base}.{f}"),
+        None => base,
+    };
+    match segments.as_slice() {
+        [settings, field, ..] if settings == "settings" => Some(format!("settings.{field}")),
+        [kind, index, rest @ ..] if kind == "assets" || kind == "markers" => {
+            let id = element_id(root.get(kind.as_str()), index)?;
+            Some(with_field(format!("{kind}.{id}"), rest.first()))
+        }
+        [tracks, t, rest @ ..] if tracks == "tracks" => {
+            let track = root
+                .get("tracks")?
+                .as_array()?
+                .get(t.parse::<usize>().ok()?)?;
+            let track_id = track.get("id")?.as_str()?;
+            match rest {
+                [list, index, field @ ..] if list == "clips" || list == "captions" => {
+                    let id = element_id(track.get(list.as_str()), index)?;
+                    Some(with_field(format!("{list}.{id}"), field.first()))
+                }
+                _ => Some(with_field(format!("tracks.{track_id}"), rest.first())),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Whether two `pre` paths overlap: the same path, or one is the whole thing the other is part of.
 pub fn paths_overlap(a: &str, b: &str) -> bool {
     a == b

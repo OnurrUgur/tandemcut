@@ -346,12 +346,20 @@ impl State {
             )
         })?;
         let path = session.path().to_owned();
-        let Applied { rev, created_ids } = session
+        let Applied {
+            rev,
+            created_ids,
+            changed,
+        } = session
             .apply(ops, base)
             .map_err(|e| apply_failure(e, Some((&path, false))))?;
         let warnings = tandemcut_core::validate(session.project());
         self.advance_seen(base, rev);
-        let mut text = format!("Done (rev {rev}).");
+        let mut text = if changed == 0 {
+            format!("Nothing changed: it is already that way, so nothing was logged (rev {rev}).")
+        } else {
+            format!("Done (rev {rev}).")
+        };
         if !created_ids.is_empty() {
             text.push_str(&format!(" Created {}.", created_ids.join(", ")));
         }
@@ -360,6 +368,7 @@ impl State {
         }
         Ok(Reply::new(text)
             .with("rev", json!(rev))
+            .with("changed", json!(changed > 0))
             .with("created_ids", json!(created_ids))
             .with("warnings", json!(warnings)))
     }
@@ -795,7 +804,20 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
         .filter(|ch| theirs_revs.contains(&ch.rev))
         .collect();
     let message = ApplyError::Conflict(c.clone()).to_string();
-    let mut lines = vec![if c.external_edit {
+    let stale_save = c.op == tandemcut_core::log::EXTERNAL_EDIT;
+    // Saved at a revision the log cannot rebuild: what the person changed is unknown.
+    let unknown_base = stale_save && matches!(c.mismatches.as_slice(), [m] if m.path == "rev");
+    let mut lines = vec![if unknown_base {
+        format!(
+            "CONFLICT: the person saved the file from revision {}, which the log cannot rebuild, \
+             and the project changed since.",
+            shown(&c.mismatches[0].expected)
+        )
+    } else if stale_save {
+        "CONFLICT: the person saved the file from an older revision, and their hand edit changes \
+         what was changed since."
+            .to_owned()
+    } else if c.external_edit {
         "CONFLICT: the file was edited directly since your revision, so what you read cannot be \
          checked against it."
             .to_owned()
@@ -804,11 +826,17 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     } else {
         "CONFLICT: what this edit touches changed since your revision.".to_owned()
     }];
-    for m in &c.mismatches {
+    for m in c.mismatches.iter().filter(|_| !unknown_base) {
         lines.push(format!(
             "  {}: {} {}, the file now has {}",
             m.path,
-            if undo { "undo expects" } else { "you read" },
+            if stale_save {
+                "their copy had"
+            } else if undo {
+                "undo expects"
+            } else {
+                "you read"
+            },
             shown(&m.expected),
             shown(&m.found)
         ));
@@ -816,7 +844,22 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     for ch in &theirs {
         lines.push(format!("  changed by {}", change_line(ch)));
     }
-    lines.push(if undo && !c.external_edit {
+    lines.push(if stale_save {
+        let copy = log
+            .and_then(|(path, _)| {
+                tandemcut_core::log::last_path(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .map_or_else(
+                || "in a hidden file ending in .last".to_owned(),
+                |name| format!("as {name}"),
+            );
+        format!(
+            "Nothing was changed. Their hand edit was not logged; tell the person to reload the \
+             file and make it again. The newest version is kept next to the file {copy}."
+        )
+    } else if undo && !c.external_edit {
         let revs: Vec<String> = theirs.iter().map(|ch| format!("#{}", ch.rev)).collect();
         format!(
             "Nothing was changed. Undo {} first, or keep both.",

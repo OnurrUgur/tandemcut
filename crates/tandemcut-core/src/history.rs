@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::log::{ABORTED, EXTERNAL_EDIT, Record};
 
-/// Whose changes to look at: `agent` (any agent), `human` (the app or the CLI by hand), or one
+/// Whose changes to look at: `agent` (any agent), `human` (`human:app`, the app), or one
 /// exact author such as `agent:claude-code`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActorFilter {
@@ -28,7 +28,9 @@ impl ActorFilter {
     pub fn matches(&self, by: &str) -> bool {
         match self {
             ActorFilter::Agent => by.starts_with("agent:"),
-            ActorFilter::Human => by == "cli" || by.starts_with("human:"),
+            // `cli` is a command run without TANDEMCUT_ACTOR: it may be a person or an agent
+            // that forgot to sign, so neither filter claims it (#55).
+            ActorFilter::Human => by.starts_with("human:"),
             ActorFilter::Exact(actor) => by == actor,
         }
     }
@@ -111,17 +113,20 @@ pub(crate) struct View<'a> {
     log: &'a [Record],
     by_rev: HashMap<u64, &'a Record>,
     pub(crate) cancelled: HashSet<u64>,
+    /// The revisions that recovery cancelled after a crash (`aborted` records).
+    aborted: HashSet<u64>,
 }
 
 impl<'a> View<'a> {
     pub(crate) fn new(log: &'a [Record]) -> View<'a> {
         let by_rev: HashMap<u64, &Record> = log.iter().map(|r| (r.rev, r)).collect();
-        let mut cancelled: HashSet<u64> = log
+        let aborted: HashSet<u64> = log
             .iter()
             .filter(|r| r.op == ABORTED)
             .flat_map(|r| r.args["revs"].as_array().cloned().unwrap_or_default())
             .filter_map(|v| v.as_u64())
             .collect();
+        let mut cancelled = aborted.clone();
         // Newest first: a record only cancels its target while it is live itself.
         let mut newest_first: Vec<&Record> = log.iter().collect();
         newest_first.sort_by_key(|r| std::cmp::Reverse(r.rev));
@@ -136,6 +141,7 @@ impl<'a> View<'a> {
             log,
             by_rev,
             cancelled,
+            aborted,
         }
     }
 
@@ -230,6 +236,16 @@ impl<'a> View<'a> {
                         "#{rev} is a direct edit of the file made when no copy of the last saved state was kept, so it cannot be undone"
                     ));
                 }
+                if record.op == ABORTED {
+                    return Err(format!(
+                        "#{rev} is recovery cancelling unfinished changes after a crash; there is nothing to undo"
+                    ));
+                }
+                if self.aborted.contains(rev) {
+                    return Err(format!(
+                        "#{rev} never took effect: recovery cancelled it after a crash"
+                    ));
+                }
                 if self.undoable(record) {
                     vec![record]
                 } else {
@@ -263,6 +279,7 @@ impl<'a> View<'a> {
     /// The records a redo takes back: the newest undo that is still in effect, as long as
     /// nothing but undo and redo happened after it.
     pub(crate) fn redo_targets(&self) -> Result<Vec<&'a Record>, String> {
+        let mut passed_undo_or_redo = false;
         for batch in self.batches() {
             let live: Vec<&Record> = batch
                 .iter()
@@ -273,8 +290,19 @@ impl<'a> View<'a> {
                 continue;
             }
             if batch.iter().any(|r| r.undoes.is_none()) {
-                return Err("nothing to redo: the project changed since the last undo".to_owned());
+                // Only an undo that is still in effect further back makes this a change since
+                // the last undo; after a redo, or with no undo at all, there is simply nothing.
+                let undo_still_in_effect = !passed_undo_or_redo
+                    && self.log.iter().any(|r| {
+                        r.undoes.is_some() && !self.cancelled.contains(&r.rev) && self.is_undo(r)
+                    });
+                return Err(if undo_still_in_effect {
+                    "nothing to redo: the project changed since the last undo".to_owned()
+                } else {
+                    "nothing to redo".to_owned()
+                });
             }
+            passed_undo_or_redo = true;
             if live.is_empty() {
                 continue;
             }
@@ -369,7 +397,11 @@ fn describe(record: &Record) -> String {
         .pre
         .iter()
         .filter_map(|(path, old)| {
-            let field = path.splitn(3, '.').nth(2)?;
+            // `clips.c_1.volume`, or `settings.fps`.
+            let field = match path.strip_prefix("settings.") {
+                Some(field) => field,
+                None => path.splitn(3, '.').nth(2)?,
+            };
             let new = args.get(field)?;
             (is_plain(old) && is_plain(new))
                 .then(|| format!("{field} {} → {}", short(old), short(new)))

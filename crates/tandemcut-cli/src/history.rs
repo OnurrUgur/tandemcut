@@ -8,15 +8,15 @@ use clap::Args;
 use serde_json::json;
 use tandemcut_core::{ActorFilter, ApplyError, Change, Selector, Session, history};
 
-use crate::edit::{Failure, actor, print_json};
+use crate::edit::{Failure, hint_unsigned, open_session, print_json};
 
 #[derive(Debug, Args)]
 pub struct LogArgs {
     /// The project file. Default: the only *.tandem.json in the current folder.
     #[arg(long, value_name = "FILE")]
     pub project: Option<PathBuf>,
-    /// Only changes by `agent` (any agent), `human` (the app or the CLI by hand), or one author
-    /// such as `agent:claude-code`.
+    /// Only changes by `agent` (any agent), `human` (human:app, the app), or one
+    /// author such as `agent:claude-code` or `cli` (a command run without TANDEMCUT_ACTOR).
     #[arg(long, value_name = "WHO")]
     pub by: Option<ActorFilter>,
     /// How many of the newest changes to show.
@@ -34,7 +34,9 @@ pub struct UndoArgs {
     #[arg(long, value_name = "FILE")]
     pub project: Option<PathBuf>,
     /// Undo the newest change by `agent`, `human`, or one author such as `agent:claude-code`.
-    #[arg(long, value_name = "WHO", group = "which")]
+    /// With --batch, --rev or --session it is a check instead: the undo only goes ahead when
+    /// that author made the change.
+    #[arg(long, value_name = "WHO")]
     pub by: Option<ActorFilter>,
     /// Undo one batch (one command), by the ID `tandemcut log --json` shows.
     #[arg(long, value_name = "ID", group = "which")]
@@ -76,6 +78,7 @@ pub fn log(args: LogArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
         Ok(changes) => changes,
         Err(e) => return Failure::input(e.into()).report(args.json),
     };
+    let logged_any = !changes.is_empty();
     let mut shown: Vec<Change> = changes
         .into_iter()
         .filter(|c| args.by.as_ref().is_none_or(|f| f.matches(&c.by)))
@@ -84,6 +87,10 @@ pub fn log(args: LogArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
     shown.drain(..skip);
     if args.json {
         print_json(&json!(shown));
+    } else if args.last == 0 {
+        // Asked for none: print none (#59).
+    } else if shown.is_empty() && args.by.is_some() && logged_any {
+        println!("No changes by that author.");
     } else if shown.is_empty() {
         println!("No changes logged yet.");
     } else {
@@ -99,9 +106,39 @@ pub fn undo(args: UndoArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
         (Some(batch), _, _) => Selector::Batch(batch),
         (_, Some(rev), _) => Selector::Rev(rev),
         (_, _, Some(session)) => Selector::Session(session),
-        _ => Selector::Last(args.by),
+        _ => Selector::Last(args.by.clone()),
     };
-    take_back(args.project, args.json, find, "Undid", "undone", |s| {
+    let project = match args.project.map_or_else(&find, Ok) {
+        Ok(path) => path,
+        Err(e) => return Failure::input(e).report(args.json),
+    };
+    // `--by` with another selector: every change it names must be by that author (#59).
+    if let (Some(filter), false) = (&args.by, matches!(selector, Selector::Last(_))) {
+        let changes = match history::read(&project) {
+            Ok(changes) => changes,
+            Err(e) => return Failure::input(e.into()).report(args.json),
+        };
+        let named = changes.iter().filter(|c| match &selector {
+            Selector::Batch(id) => c.batch.as_deref() == Some(id.as_str()),
+            Selector::Rev(rev) => c.rev == *rev,
+            Selector::Session(id) => c.session.as_deref() == Some(id.as_str()),
+            Selector::Last(_) => false,
+        });
+        if let Some(other) = named.into_iter().find(|c| !filter.matches(&c.by)) {
+            let wanted = match filter {
+                ActorFilter::Agent => "agent",
+                ActorFilter::Human => "human",
+                ActorFilter::Exact(who) => who.as_str(),
+            };
+            return Failure::input(anyhow!(
+                "rev {} is by {}, not {wanted}; nothing was undone",
+                other.rev,
+                other.by
+            ))
+            .report(args.json);
+        }
+    }
+    take_back(Some(project), args.json, find, "Undid", "undone", |s| {
         s.undo(selector)
     })
 }
@@ -127,11 +164,19 @@ fn take_back(
 ) -> ExitCode {
     let result = (|| {
         let path = project.map_or_else(&find, Ok).map_err(Failure::input)?;
-        let mut session =
-            Session::open(&path, actor().map_err(Failure::input)?).map_err(Failure::apply)?;
+        let mut session = open_session(&path)?;
         let before = session.project().rev;
         let applied = run(&mut session).map_err(|e| match e {
             ApplyError::Conflict(c) => Failure::UndoConflict(c),
+            ApplyError::Rejected {
+                op_index,
+                op,
+                error,
+            } if error.code != "TRACK_LOCKED" => Failure::UndoBlocked {
+                op_index,
+                op,
+                error,
+            },
             e => Failure::apply(e),
         })?;
         let log = tandemcut_core::log::read(&tandemcut_core::log::log_path(&path))
@@ -148,7 +193,10 @@ fn take_back(
     };
     if json {
         print_json(&json!({"ok": true, "rev": applied.rev, key: taken}));
-    } else if let [one] = taken.as_slice() {
+        return ExitCode::SUCCESS;
+    }
+    hint_unsigned();
+    if let [one] = taken.as_slice() {
         println!("{}. Now at rev {}.", capitalized(&one.summary), applied.rev);
     } else {
         println!(
