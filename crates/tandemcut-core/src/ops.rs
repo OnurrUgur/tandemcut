@@ -693,9 +693,12 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
 /// A patch names array elements by index (`/tracks/0/clips/1/start`), and a later change can
 /// shift or rewrite the element at that index. So every array element on the way is pinned:
 /// by its `id` when it has one, and whole when it has none. The element the step lands in is
-/// pinned whole when the step adds, removes or replaces it, or changes its `id`: then the patch
-/// turns one thing into another (a removed clip comes back by rewriting the clip that took its
-/// place), and any later change to that element would end up on the wrong thing (#57).
+/// pinned whole when the step changes its `id`: then the patch turns one thing into another (a
+/// removed clip comes back by rewriting the clip that took its place), and any later change to
+/// that element would end up on the wrong thing (#57). A step that adds, removes or replaces the
+/// element itself shifts everything after it, and the steps after it name places in the shifted
+/// list (`remove /clips/2` twice removes two clips), so it pins every element from there to the
+/// end of the list, and the place just past the end, so the list must still be as long.
 /// Otherwise the step's own path is enough.
 fn patch_guards(root: &Value, pointer: &str) -> Vec<String> {
     let segments: Vec<String> = pointer
@@ -704,42 +707,67 @@ fn patch_guards(root: &Value, pointer: &str) -> Vec<String> {
         .map(|s| s.replace("~1", "/").replace("~0", "~"))
         .collect();
     let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
-    // (pointer to the element, the element as it is now, segments after it)
-    let mut elements: Vec<(String, Option<&Value>, usize)> = Vec::new();
+    /// An array element on the pointer's way.
+    struct Element<'a> {
+        /// The pointer to the element.
+        path: String,
+        /// The element as it is now, if it exists.
+        value: Option<&'a Value>,
+        /// The pointer to the array that holds it, its index and the array's length.
+        array: String,
+        index: usize,
+        len: usize,
+        /// How many segments come before the ones after the element.
+        depth: usize,
+    }
+    let mut elements: Vec<Element> = Vec::new();
     let mut prefix = String::new();
     let mut node = Some(root);
     for (i, segment) in segments.iter().enumerate() {
-        let in_array = node.is_some_and(Value::is_array);
+        let array = prefix.clone();
+        let len = node.and_then(Value::as_array).map(Vec::len);
+        let index = segment.parse::<usize>().ok();
         node = node.and_then(|n| match n {
-            Value::Array(items) => segment.parse::<usize>().ok().and_then(|k| items.get(k)),
+            Value::Array(items) => index.and_then(|k| items.get(k)),
             Value::Object(map) => map.get(segment.as_str()),
             _ => None,
         });
         prefix.push('/');
         prefix.push_str(&escape(segment));
-        if in_array && segment != "-" {
-            elements.push((prefix.clone(), node, i + 1));
+        if let (Some(len), Some(index)) = (len, index) {
+            elements.push(Element {
+                path: prefix.clone(),
+                value: node,
+                array,
+                index,
+                len,
+                depth: i + 1,
+            });
         }
     }
-    let Some(((inner, inner_value, rest), outer)) = elements.split_last() else {
+    let Some((inner, outer)) = elements.split_last() else {
         return vec![pointer.to_owned()];
     };
-    let has_id = |v: &Option<&Value>| v.is_some_and(|v| v.get("id").is_some());
+    let has_id = |v: Option<&Value>| v.is_some_and(|v| v.get("id").is_some());
     let mut out: Vec<String> = outer
         .iter()
-        .map(|(path, value, _)| {
-            if has_id(value) {
-                format!("{path}/id")
+        .map(|e| {
+            if has_id(e.value) {
+                format!("{}/id", e.path)
             } else {
-                path.clone()
+                e.path.clone()
             }
         })
         .collect();
-    let rest = &segments[*rest..];
-    if rest.is_empty() || rest[0] == "id" || !has_id(inner_value) {
-        out.push(inner.clone());
+    let rest = &segments[inner.depth..];
+    if rest.is_empty() {
+        // The step adds, removes or replaces the element: pin the rest of the list and its end.
+        let from = inner.index.min(inner.len);
+        out.extend((from..=inner.len).map(|k| format!("{}/{k}", inner.array)));
+    } else if rest[0] == "id" || !has_id(inner.value) {
+        out.push(inner.path.clone());
     } else {
-        out.push(format!("{inner}/id"));
+        out.push(format!("{}/id", inner.path));
         out.push(pointer.to_owned());
     }
     out

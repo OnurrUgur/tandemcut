@@ -598,6 +598,116 @@ fn undoing_a_direct_removal_after_an_unrelated_change() {
     assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.5));
 }
 
+/// Undoes the direct edit logged as #1 and checks it is a conflict that writes nothing.
+fn undo_of_the_edit_conflicts(s: &mut Session, path: &Path) {
+    let before = std::fs::read_to_string(path).unwrap();
+    let err = s.undo(Selector::Rev(1)).unwrap_err();
+    assert!(matches!(err, ApplyError::Conflict(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+}
+
+/// A copy of clip `c_1` under another ID, later on the timeline.
+fn talk_clip(id: &str, start: f64) -> Value {
+    json!({"id": id, "asset": "a_talk", "start": start, "in": 3.2, "out": 11})
+}
+
+/// Two clips added at the end by hand: the patch's undo removes the same place twice, so the
+/// second clip must be pinned too (#57 re-review).
+#[test]
+fn undoing_two_appended_clips_conflicts_with_a_later_change_to_the_second() {
+    let dir = Scratch::new("external-append");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.push(talk_clip("n_1", 30.0));
+        clips.push(talk_clip("n_2", 40.0));
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "n_2", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    undo_of_the_edit_conflicts(&mut s, &path);
+    assert_eq!(clip_field(&path, "n_2", "volume"), json!(0.5));
+}
+
+/// The same two appended clips can be undone when later changes are elsewhere.
+#[test]
+fn undoing_two_appended_clips_after_an_unrelated_change() {
+    let dir = Scratch::new("external-append-ok");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.push(talk_clip("n_1", 30.0));
+        clips.push(talk_clip("n_2", 40.0));
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    s.undo(Selector::Rev(1)).unwrap();
+    assert_eq!(clip_field(&path, "n_1", "start"), Value::Null);
+    assert_eq!(clip_field(&path, "n_2", "start"), Value::Null);
+    assert_eq!(clip_field(&path, "c_5", "volume"), json!(0.5));
+}
+
+/// Two clips put in front of a clip by hand shift it; a later change to it must not be lost.
+#[test]
+fn undoing_two_clips_inserted_in_front_conflicts_with_a_later_change_to_a_shifted_clip() {
+    let dir = Scratch::new("external-front");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][4]["clips"].as_array_mut().unwrap();
+        for (k, id) in ["n_1", "n_2"].into_iter().enumerate() {
+            let mut clip = clips[0].clone();
+            clip["id"] = json!(id);
+            clip["start"] = json!(30.0 + 20.0 * k as f64);
+            clips.insert(k, clip);
+        }
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    undo_of_the_edit_conflicts(&mut s, &path);
+    assert_eq!(clip_field(&path, "c_5", "volume"), json!(0.5));
+}
+
+/// Two markers added by hand, one of them removed since: the undo is a conflict, not a patch
+/// that fails to apply.
+#[test]
+fn undoing_two_added_markers_after_one_was_removed_is_a_conflict() {
+    let dir = Scratch::new("external-markers");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let markers = v["markers"].as_array_mut().unwrap();
+        markers.push(json!({"id": "m_8", "time": 3}));
+        markers.push(json!({"id": "m_9", "time": 5}));
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(json!({"op": "remove_marker", "args": {"id": "m_9"}}))],
+        1,
+    )
+    .unwrap();
+    undo_of_the_edit_conflicts(&mut s, &path);
+}
+
 /// A direct edit belongs to no session, so undoing the session that noticed it keeps it.
 #[test]
 fn undoing_a_session_keeps_a_direct_edit_it_noticed() {
