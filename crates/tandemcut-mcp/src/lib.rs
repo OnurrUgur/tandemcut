@@ -44,9 +44,57 @@ pub const MAX_ARG_NUMBER: f64 = 1e9;
 /// The end of an undo conflict whose later change is not listed.
 const UNDO_LATER_FIRST: &str = "Nothing was changed. Undo the later change first, or keep both.";
 
-/// What `READ_FIRST` says: every way the agent can read the project counts.
-const READ_FIRST: &str = "read the project first (summary, get_project or open_project), then \
-pass the rev it shows as base";
+/// What `READ_FIRST` says, for edits, undo and redo alike: every way the agent can read the
+/// project counts.
+const READ_FIRST: &str = "read the project first with summary, get_project or open_project; then \
+edit with the rev it shows as base, or undo or redo";
+
+/// Number fields of the operations and of the objects they carry. Only these are checked
+/// against [`MAX_ARG_NUMBER`]: a field the format does not know is kept as it is, whatever it
+/// holds (project format, rule 4).
+const NUMBER_FIELDS: &[&str] = &[
+    "start",
+    "end",
+    "in",
+    "out",
+    "duration",
+    "at",
+    "index",
+    "volume",
+    "opacity",
+    "fade_in",
+    "fade_out",
+    "scale",
+    "x",
+    "y",
+    "rotation",
+    "size",
+    "outline",
+    "padding",
+    "max_chars",
+    "width",
+    "height",
+    "fps",
+    "sample_rate",
+    "time",
+];
+
+/// Objects, and lists of objects, whose number fields are checked too. `animation` is not one:
+/// its `in` and `out` are names, not times.
+const OBJECT_FIELDS: &[&str] = &[
+    "asset",
+    "track",
+    "clip",
+    "caption",
+    "captions",
+    "words",
+    "marker",
+    "transform",
+    "position",
+    "style",
+    "box",
+    "transition_in",
+];
 
 const INSTRUCTIONS: &str = "TandemCut edits a video project file (*.tandem.json) that a person \
 may be editing at the same time in the TandemCut app. Start with `summary`: it shows the tracks, \
@@ -319,10 +367,7 @@ impl State {
     fn read_first(&self) -> Result<(), Failure> {
         match self.seen_rev {
             Some(_) => Ok(()),
-            None => Err(Failure::new(
-                "READ_FIRST",
-                "read the project first (summary, get_project or open_project), then undo or redo",
-            )),
+            None => Err(Failure::new("READ_FIRST", READ_FIRST)),
         }
     }
 
@@ -423,7 +468,7 @@ impl State {
         let fps = match args.0.get("fps") {
             None | Some(Value::Null) => 30.0,
             Some(v) => {
-                check_numbers(v, "fps")?;
+                check_number(v, "fps")?;
                 v.as_f64()
                     .ok_or_else(|| Failure::bad_input("fps must be a number"))?
             }
@@ -637,16 +682,29 @@ impl State {
             // The agent's own undo and redo records are not "theirs": undoing them would only
             // undo the agent's undo (#63).
             ApplyError::Conflict(mut c) => {
-                let before = c.theirs.len();
+                let ours: Vec<String> = c
+                    .theirs
+                    .iter()
+                    .filter(|r| r.session.as_deref() == Some(id.as_str()))
+                    .map(|r| format!("#{}", r.rev))
+                    .collect();
                 c.theirs
                     .retain(|r| r.session.as_deref() != Some(id.as_str()));
-                let only_ours = before > 0 && c.theirs.is_empty();
+                let only_ours = !ours.is_empty() && c.theirs.is_empty();
                 let mut failure = conflict_failure(c, Some((&path, true)));
                 if only_ours {
+                    let (them, that) = if ours.len() == 1 {
+                        ("change", "that one")
+                    } else {
+                        ("changes", "those")
+                    };
                     failure.text = failure.text.replace(
                         UNDO_LATER_FIRST,
-                        "Nothing was changed. A later change made over this connection touched \
-                         the same things; undo that one first.",
+                        &format!(
+                            "Nothing was changed. A later {them} made over this connection ({}) \
+                             touched the same things; undo {that} first.",
+                            ours.join(", ")
+                        ),
                     );
                 }
                 failure
@@ -718,32 +776,59 @@ fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>
     Ok((op, base))
 }
 
-/// Refuses a number in the arguments that is not finite or is beyond [`MAX_ARG_NUMBER`], with
-/// the number written short, before it reaches an operation whose message would repeat it as
-/// `inf` or as hundreds of digits (#63).
+/// Checks the number fields of an object of arguments (see [`NUMBER_FIELDS`]) and of the known
+/// objects in it, before they reach an operation whose message would repeat a huge number as
+/// hundreds of digits or name no field (#63). Unknown fields are not looked at.
 fn check_numbers(value: &Value, at: &str) -> Result<(), Failure> {
+    let Value::Object(map) = value else {
+        return Ok(());
+    };
+    for (key, v) in map {
+        let here = if at.is_empty() {
+            key.clone()
+        } else {
+            format!("{at}.{key}")
+        };
+        if NUMBER_FIELDS.contains(&key.as_str()) {
+            check_number(v, &here)?;
+        } else if OBJECT_FIELDS.contains(&key.as_str()) {
+            match v {
+                Value::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        check_numbers(item, &format!("{here}[{i}]"))?;
+                    }
+                }
+                v => check_numbers(v, &here)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a number field that holds something other than a number, or a number beyond
+/// [`MAX_ARG_NUMBER`], written short. `null` passes: it removes the field.
+fn check_number(value: &Value, at: &str) -> Result<(), Failure> {
     match value {
+        Value::Null => Ok(()),
         Value::Number(n) => match n.as_f64() {
             Some(x) if x.is_finite() && x.abs() <= MAX_ARG_NUMBER => Ok(()),
             Some(x) if x.is_finite() => Err(Failure::bad_input(format!(
-                "{at} is {x:e}, too large: numbers must be between -{MAX_ARG_NUMBER:e} and \
+                "{at} is {x:e}, out of range: numbers must be between -{MAX_ARG_NUMBER:e} and \
                  {MAX_ARG_NUMBER:e}"
             ))),
             _ => Err(Failure::bad_input(format!("{at} must be a finite number"))),
         },
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .try_for_each(|(i, v)| check_numbers(v, &format!("{at}[{i}]"))),
-        Value::Object(map) => map.iter().try_for_each(|(k, v)| {
-            let at = if at.is_empty() {
-                k.clone()
-            } else {
-                format!("{at}.{k}")
-            };
-            check_numbers(v, &at)
-        }),
-        _ => Ok(()),
+        // JSON has no infinity or NaN, so a client sends them as text.
+        Value::String(text) => Err(Failure::bad_input(format!(
+            "{at} must be a number, got the text {text:?}"
+        ))),
+        Value::Bool(b) => Err(Failure::bad_input(format!(
+            "{at} must be a number, got {b}"
+        ))),
+        Value::Array(_) | Value::Object(_) => Err(Failure::bad_input(format!(
+            "{at} must be a number, got a {}",
+            if value.is_array() { "list" } else { "object" }
+        ))),
     }
 }
 
