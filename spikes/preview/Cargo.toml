@@ -1,0 +1,28 @@
+# Throwaway spike for issue #6: is a GPUI preview smooth, in sync and light? Not a workspace member
+# (the workspace excludes `spikes/`); build it from this folder.
+[package]
+name = "preview-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18"
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+# Pinned: GPUI's API still changes between releases (D6).
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+# runtime_shaders: compile GPUI's Metal shaders at start-up, so the build needs no Metal Toolchain.
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+pollster = "0.4"
+serde_json = "1"
+smallvec = "1"
+wgpu = "31"
+
+[profile.release]
+debug = 1
