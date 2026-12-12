@@ -28,9 +28,10 @@ v1 is small on purpose. It covers what most short and talking-head videos need:
 - Cut, trim, split and arrange clips on multiple tracks
 - Subtitles, generated from speech with Whisper or imported from `.srt` / `.ass`
 - Music and audio tracks with volume and fades
-- Text layers with a few simple animations (fade, slide, pop)
-- A small set of GPU transitions
-- Render to MP4 (H.264 / AAC)
+- Text layers with position, style and fade in / out
+- Cut and fade transitions
+- See and undo every change the agent made
+- Render to MP4 (H.264 / AAC) in 9:16, 16:9 or 1:1
 
 Not in v1: effects libraries, templates, color grading, keyframe curves, plugins.
 
@@ -38,13 +39,13 @@ Not in v1: effects libraries, templates, color grading, keyframe curves, plugins
 
 ```
               ┌──────────────────────┐        ┌──────────────────────┐
-  you  ─────▶ │  Timeline UI (Tauri) │        │  CLI  /  MCP server  │ ◀───── AI agent
+  you  ─────▶ │ Timeline app (GPUI)  │        │  CLI  /  MCP server  │ ◀───── AI agent
               └──────────┬───────────┘        └──────────┬───────────┘
                          │      edit operations          │
                          ▼                               ▼
               ┌─────────────────────────────────────────────────────┐
               │  tandemcut-core (Rust)                              │
-              │  project model · validation · operations · undo     │
+              │  project model · operations · change log · undo     │
               └──────────────────────────┬──────────────────────────┘
                                          │ reads / writes
                                          ▼
@@ -62,21 +63,21 @@ Not in v1: effects libraries, templates, color grading, keyframe curves, plugins
 - **tandemcut-render:** the streaming render pipeline, also used for preview.
 - **tandemcut-cli:** `tandemcut new`, `add`, `trim`, `transcribe`, `render`, `validate`… Every command works on the project file, so any agent that can run a shell can use it.
 - **tandemcut-mcp:** the same operations as MCP tools, for Claude Code and other MCP clients.
-- **app:** the desktop timeline editor (Tauri v2 with a web UI).
+- **app:** the desktop timeline editor, native Rust with [GPUI](https://www.gpui.rs). Preview uses the same renderer as export.
 
 Read more:
 
-- [docs/v1-plan.md](docs/v1-plan.md): the 12-week plan, technology choices and risks
+- [docs/v1-plan.md](docs/v1-plan.md): the 12-week plan, milestones and risks
+- [docs/decisions.md](docs/decisions.md): every technical decision and why
 - [docs/project-format.md](docs/project-format.md): the project file format draft
 
 ## Roadmap (summary)
 
 | Weeks | Milestone |
 |---|---|
-| 1–4 | Project format, CLI, streaming render. **First public demo:** an agent builds a cut from the CLI and it renders with flat memory. |
-| 5–8 | Audio, MCP server, text layers, Whisper subtitles. **Second demo:** Claude Code edits a video end to end over MCP. |
-| 9–11 | Timeline app: preview, editing, live sync with agent edits, transitions. |
-| 12 | **v0.1 release:** installable builds, docs, examples. |
+| 1–4 | Project format, CLI, streaming render, Whisper subtitles. **[Demo 1](https://github.com/OnurrUgur/tandemcut/milestone/1):** an agent cuts a video from the CLI, adds subtitles from speech, and it renders with flat memory. |
+| 5–8 | Multi-track GPU composition, audio mixing, MCP server, text, undo. **[Demo 2](https://github.com/OnurrUgur/tandemcut/milestone/2):** Claude Code edits a video end to end over MCP. |
+| 9–12 | Timeline app: preview, editing, live sync with agent edits, installable build. **[v0.1](https://github.com/OnurrUgur/tandemcut/milestone/3)**. |
 
 ## Contributing
 
@@ -86,7 +87,7 @@ It is very early. The most useful things right now:
 - Open an issue with a video you would want to edit this way, and what the agent should do.
 - Watch or star the repo to follow progress.
 
-Code contributions will open up once the core crates exist (around week 2). We'll add a `CONTRIBUTING.md` then.
+All planned work is in [issues](https://github.com/OnurrUgur/tandemcut/issues), grouped by milestone. Look for [good first issue](https://github.com/OnurrUgur/tandemcut/labels/good%20first%20issue) and read [CONTRIBUTING.md](CONTRIBUTING.md) before you start.
 
 ## License
 
@@ -99,4 +100,4 @@ at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-Third-party libraries keep their own licenses. FFmpeg in particular is LGPL-2.1-or-later and will be linked dynamically, built without GPL or non-free parts. See [docs/v1-plan.md](docs/v1-plan.md#licenses-of-what-we-reuse).
+Third-party libraries keep their own licenses. FFmpeg in particular is LGPL-2.1-or-later and will be linked dynamically, built without GPL or non-free parts; H.264 is encoded with the system's hardware encoder. See [docs/v1-plan.md](docs/v1-plan.md#licenses-of-what-we-reuse).

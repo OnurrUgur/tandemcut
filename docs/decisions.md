@@ -1,0 +1,220 @@
+# Technical decisions
+
+Every important technical choice, with the reason and what would make us change it. Newest changes are noted with a date. Status is **Proposed** until the product owner approves it, then **Accepted**. All decisions below were accepted on 2026-12-12. Facts (versions, licenses) were checked on 2026-12-12; sources are listed at the end.
+
+Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framework, sync rule, transitions, OpenH264), this file wins. Work items for every decision are GitHub issues, grouped by milestone.
+
+| # | Area | Decision | Status |
+|---|---|---|---|
+| D1 | Language | Rust for engine, CLI and MCP server | Accepted |
+| D2 | Decode / encode | FFmpeg 9.x, LGPL build, dynamic, through `ffmpeg-next` | Accepted |
+| D3 | Composition | wgpu; FFmpeg filtergraph render as Demo 1 insurance only | Accepted |
+| D4 | Text and subtitles | libass with our own bindings | Accepted |
+| D5 | Speech to text | whisper.cpp, behind a thin wrapper | Accepted |
+| D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | Accepted, spike in weeks 1–2 |
+| D7 | Sync between app and agent | `rev` + content hash + operation log with preconditions | Accepted |
+| D8 | Undo of agent changes | From the operation log, works across processes | Accepted |
+| D9 | Agent interface | CLI + MCP (`rmcp`), preview frame tool, render jobs with progress | Accepted |
+| D10 | Keeping the machine usable | Bounded queues, low-priority render threads, hardware encoder | Accepted |
+| D11 | v1 scope details | Transitions: cut and fade only. Plugin API: open | Accepted; plugin API still open |
+| D12 | Licenses we accept | Permissive only; LGPL only as dynamically linked C libraries | Accepted |
+| D13 | Distribution | Signed and notarized macOS app, Homebrew cask | Accepted; signing identity decided in week 11 |
+| D14 | Positioning | Our own editor, not a contribution to OpenCut; see Landscape | Accepted |
+| D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | Accepted |
+
+---
+
+## D1. Rust for engine, CLI and MCP server
+
+**Decision.** One Cargo workspace: `tandemcut-core` (project model, operations, log), `tandemcut-render`, `tandemcut-cli`, `tandemcut-mcp`, and the app.
+
+**Why.** Predictable memory with no garbage collector, which the render promise depends on. The best FFmpeg and GPU bindings of any non-C++ language. One language from engine to agent interface. AI coding agents write Rust well, and the compiler catches many of their mistakes.
+
+**Would change it.** Nothing expected.
+
+## D2. FFmpeg for decode and encode
+
+**Decision.** FFmpeg 9.x, built **without** `--enable-gpl` and `--enable-nonfree`, linked dynamically, bound through `ffmpeg-next` 9.1. Encoders:
+
+- macOS: `h264_videotoolbox` (hardware) and AAC through FFmpeg's native `aac` or `aac_at`.
+- Windows / Linux (later): `h264_mf`, NVENC, QSV or VAAPI.
+- **Not** OpenH264. Cisco's patent cover applies only to its own binary, downloaded separately at the user's choice, with attribution. We cannot bundle it.
+
+**Why.** FFmpeg reads almost every format and gives us hardware encoders. `ffmpeg-next` is the only binding with an FFmpeg 9 release (Nov 2026). It is in maintenance-only mode, so we expect to patch small gaps ourselves. Its license is WTFPL, which is permissive.
+
+**Alternatives.**
+
+- **GStreamer + GES** (`gstreamer-rs`, MIT/Apache bindings). It has clock, seek and audio sync built in, which is its big advantage. Against it: a 100 MB+ framework on macOS, per-plugin GPL auditing, GObject-heavy code that AI agents write poorly, and GES's long history of edge-case bugs (Pitivi). **Fallback** if our own preview clock fails by week 8.
+- **MLT** (Kdenlive, Shotcut). No maintained Rust bindings, several GPL modules.
+- **Young Rust engines** (`avio`, created March 2026). Reference only.
+
+## D3. GPU composition with wgpu
+
+**Decision.** wgpu 31 (MIT OR Apache-2.0) composes all tracks, text and fades. Frames flow decode → GPU → read back → encode through a queue of a few frames.
+
+As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFmpeg filtergraph and render with it. We delete that path once the wgpu render produces the same frames.
+
+**Why.** One renderer for preview and export, so what you see is what you get. Metal on macOS, Vulkan and DirectX 12 later.
+
+## D4. libass for text and subtitles
+
+**Decision.** libass 0.17.5 (ISC) draws subtitles and text layers. We write our own small `bindgen` bindings: the only Rust crate (`libass` 0.2) was last released in 2020.
+
+**Note.** libass's dependency chain is not all permissive: FriBidi is LGPL (link dynamically), FreeType needs attribution. Both go into the license notice.
+
+**Why.** One text renderer for both captions and titles, with styles and karaoke-style word highlight.
+
+## D5. whisper.cpp for automatic subtitles
+
+**Decision.** whisper.cpp 1.9.6 (MIT, Metal and Core ML on Apple Silicon). We wrap it in our own thin crate. `whisper-rs` 0.16 (Unlicense) is a starting point, but it lags upstream. Models are downloaded on first use, never shipped in the repo.
+
+**Risk.** Word-level timestamps are still marked "experimental" upstream. We test them in week 2 on real talking-head clips. If they are not good enough, we align words with a separate forced-alignment step later; sentence-level captions still work.
+
+## D6. Desktop app and preview
+
+**Decision (2026-12-12, product owner).** A native Rust app built with **GPUI**, Zed's UI framework (standalone on crates.io since 9 Dec 2026, Apache-2.0, with accessibility through AccessKit). This replaces Tauri + React from the first plan.
+
+How preview works:
+
+- **One renderer.** The preview uses the same wgpu renderer as export, so what you see is what you export.
+- **No copies through a webview.** The composed frame goes straight to the screen as a GPU texture (`gpui_interop`, or GPUI's own surface API). If that interop does not work, a 540p frame copied through the CPU is still cheap (0.78 MB).
+- **Audio** is mixed in Rust and played with `cpal`. The audio clock is the master; video drops or repeats frames to follow it.
+- **Scrubbing** asks the renderer for an exact frame number. Latest request wins.
+
+**Why.**
+
+1. **Lighter app and preview.** No WebKit process and no frame transport between processes. Cap, the closest open-source reference, moved its editor from Tauri to GPUI in autumn 2026 and reported playback CPU going from 77% to 18% and memory from 3.7 GB to 440 MB (their own numbers, which also include their own code changes).
+2. **One language.** Engine, CLI, MCP server and app are all Rust. Contributors use AI coding agents too, and the compiler catches many of their mistakes.
+3. Note: **export memory does not depend on this choice.** Export runs in the Rust engine either way. The gain is in the app and the preview.
+
+**Costs we accept.** GPUI's API still changes between releases and it has fewer examples than React. We pin its version and keep the UI code in its own crate.
+
+**Spike (weeks 1–2, 2–3 days).** GPUI window; FFmpeg decodes a 10-minute 1080p clip; wgpu composes two layers; frame shown in GPUI; `cpal` audio; a clap-and-flash test clip. Pass on an M1-class Mac:
+
+- under 1% dropped frames over 60 seconds at 540p (and try 1080p),
+- audio and video within ±1 frame (33 ms),
+- scrub, click to correct frame on screen: p95 under 120 ms,
+- CPU under 35%, memory under 600 MB,
+- cold start under 1 second.
+
+**If it fails:** the same spike with **egui** (mature, draws wgpu textures directly through paint callbacks). Tauri stays a last resort.
+
+**Rejected.** Tauri + React (lighter than Electron, but the preview has to cross into a webview process; see the first plan). Electron (bundles Chromium). Slint (no MIT/Apache license option). iced (no accessibility found). Dioxus native, Makepad, Xilem (too early).
+
+## D7. Sync between the app and the agent
+
+The product rule: **nobody's work is silently overwritten; a conflict is visible.** The first draft ("if `rev` moved, re-read and re-apply") breaks that rule: it replays an edit that was computed against a clip the other side just changed.
+
+**Decision.** Three files next to each other:
+
+| File | What it is |
+|---|---|
+| `film.tandem.json` | Current state. People and agents read it. Holds `rev` and a content hash of the last logged state. |
+| `film.tandem.log.jsonl` | Append-only history, one operation per line. Written in the same step as the JSON. |
+| `.film.tandem.lock` | OS lock held during one read-check-write. |
+
+One operation in the log:
+
+```json
+{"rev":18,"base":17,"at":"2026-12-12T10:04:11Z","by":"agent:claude-code","op":"trim_clip","args":{"id":"c12","out":9.4},"pre":{"clips.c12.out":10.2},"inv":{"op":"trim_clip","args":{"id":"c12","out":10.2}}}
+```
+
+Rules:
+
+1. Every operation states what it expects (`pre`). If the file moved on but `pre` still holds, the operation applies. If not, it is **rejected as a conflict** with the other side's change attached. The app shows it; the agent re-plans.
+2. **Direct JSON edits** (an agent using a text editor) are allowed. They skip the lock and the log, so we detect them by content hash, not by `rev`. The next writer diffs the file against the last logged state and logs it as one `external_edit` operation (a JSON Patch and its inverse). If the app has unsaved edits at that moment, it shows a conflict.
+3. Writes are atomic (temp file, then rename). The app watches the file and highlights changed clips by ID.
+
+**Rejected.** A CRDT (Automerge): it merges silently by design, which hides conflicts, and the readable JSON would become a secondary view. A background daemon owning the file: cleanest model, but the CLI would depend on a running process. Possible in v2; the MCP server can grow into it.
+
+**When.** Designed together with the edit operations, not in week 11.
+
+## D8. Undo of agent changes
+
+**Decision.** Undo writes the stored inverse (`inv`) as a new operation, with the original result as its precondition. It works from any process: the app's undo button, or `tandemcut undo --by agent`. The app lists changes by author ("Claude trimmed clip 12") so the person sees what the agent did and can undo one change or a whole agent session.
+
+**Why.** The agent's edits come from separate CLI processes. An in-memory undo stack inside the app cannot undo them.
+
+## D9. Agent interface: CLI and MCP
+
+**Decision.**
+
+- Every edit is a named operation in `tandemcut-core`. The CLI and the MCP server are thin wrappers over the same operations, so the agent can do everything a person can.
+- MCP server with `rmcp` 3.13 (official Rust SDK, Apache-2.0), stdio transport.
+- **Check without rendering:** `preview_frame(time, width ≤ 960)` returns a JPEG; `summary` returns a short text timeline. Claude Code shows tool images inline.
+- **Render with progress:** `render` runs as an MCP task where the client supports the tasks extension, with progress notifications. Always also `render_start` → job id and `render_status(job)` (percent, fps, time left, peak memory). Job state lives in a file next to the project, so the CLI can read it too. This covers clients without task support.
+
+**Why.** The CLI works with any agent that can run a shell. MCP gives typed tools and images. Current MCP spec: 2026-07-28; Claude Code's task support is in public beta (terminal only), hence the fallback.
+
+## D10. Keeping the machine usable while rendering
+
+**Decision.**
+
+- Bounded queues of a few frames at every stage. Nothing holds the whole video.
+- Render threads run at a low priority (macOS QoS "utility") with a capped thread count.
+- Hardware encoder (VideoToolbox) so the CPU stays free.
+- A benchmark in CI records peak memory (RSS) for a 10-minute 1080p project. Target: **under 500 MB**, about the same for 60 minutes.
+
+**Comparison with CapCut and Remotion.** Neither publishes render memory numbers. We measure them ourselves on the same machine and the same project, and publish the method with the numbers.
+
+## D11. v1 scope details
+
+**Decision.** Follow the brief strictly where the first plan went further:
+
+- Transitions: **cut and fade** only (the first plan had 10–15 GPU transitions).
+- Text animations: **fade** only.
+
+**Why.** The time goes to sync, undo and preview, which are what make TandemCut different.
+
+**Open: plugins.** The brief mentions contributors who want to add plugins, and puts a plugin store out of scope. Whether v1 has a plugin API is not decided yet (product owner, 2026-12-12). Until then, contributors add features through pull requests, and we keep transitions and text styles as data-driven lists so a plugin API can be added later without changing the project format.
+
+## D14. Positioning
+
+**Decision (2026-12-12, product owner).** We build our own editor rather than adding an agent layer to OpenCut. We compete on what the Landscape section lists as our difference, and we serve Claude Code users first.
+
+## D15. Demo 1 contents
+
+**Decision (2026-12-12, product owner).** Demo 1 (around week 4): an agent cuts a talking-head video from the CLI, adds **automatic subtitles from speech** (whisper.cpp + libass), and renders while a memory graph stays flat. To fit this in four weeks, speech-to-text and subtitle rendering move to weeks 2–4, and multi-track GPU composition moves to week 5.
+
+## D12. Licenses we accept
+
+**Decision.** TandemCut is MIT OR Apache-2.0. In Rust dependencies we accept MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, Unlicense, WTFPL and MPL-2.0. LGPL is accepted only for C libraries linked dynamically (FFmpeg, FriBidi), with their source offered. **No GPL or AGPL code**, including copied snippets: Cap and OpenChatCut are AGPL, so we study their design but do not copy their code. `cargo-deny` enforces this in CI.
+
+## D13. Distribution
+
+**Decision.** v0.1 ships a signed and notarized macOS app (Apple Silicon first) on GitHub Releases plus a Homebrew cask, with FFmpeg's LGPL libraries inside the app bundle and the CLI and MCP server included. This is what makes "first video in 10 minutes" possible.
+
+**Open.** Which Apple Developer ID signs the app. Decided in week 11.
+
+---
+
+## Landscape (checked 2026-12-12)
+
+"Nobody does this" is not true. Projects close to TandemCut:
+
+| Project | What | License | Stars | Overlap |
+|---|---|---|---|---|
+| OpenCut | Open-source CapCut alternative, now moving to a Rust core; MCP and headless mode on its roadmap | MIT | ~100k | Biggest future threat |
+| Diffusion Studio editor | Electron editor "built for agents"; project is code; CLI and MCP | MPL-2.0 | ~3.7k | High: human and agent on one project |
+| OpenChatCut | Electron + Remotion; agent edits a draft that the person approves | AGPL-3.0 | ~3.6k | High, but review-then-apply, not live |
+| davinci-resolve-mcp | Drives an open DaVinci Resolve | MIT | ~4.7k | Live, but closed host, no conflict model |
+| VectCutAPI | Generates CapCut drafts | Apache-2.0 | ~2.4k | Export only |
+| Remotion | Video as React code | Source-available, company license from 4 employees | — | A library, not an editor |
+
+What still sets TandemCut apart: a **permissive** desktop editor where your own agent and you edit **one plain JSON file**, every agent change is **attributed, visible and undoable**, conflicts are **shown, never silently merged**, and the renderer **stays light**.
+
+## Sources
+
+- FFmpeg bindings: crates.io/crates/ffmpeg-next (9.1.0, 2026-11-11), crates.io/crates/rsmpeg (0.18.0, 2025-08-24)
+- OpenH264 binary license: openh264.org/BINARY_LICENSE.txt
+- GStreamer editing services: crates.io/crates/gstreamer-editing-services (0.25.4); MLT: github.com/mltframework/mlt
+- wgpu 31.0.1, cpal 0.18.2: crates.io
+- libass 0.17.5: github.com/libass/libass; dead crate: crates.io/crates/libass
+- whisper.cpp 1.9.6: github.com/ggml-org/whisper.cpp; whisper-rs 0.16: codeberg.org/tazz4843/whisper-rs
+- Tauri IPC numbers: github.com/orgs/tauri-apps/discussions/11915; multiwebview API: tauri.app/reference/javascript/api/namespacewebview; transparency bug: github.com/tauri-apps/tauri/issues/13415
+- Cap's WebSocket frame transport: github.com/CapSoftware/Cap (tag cap-v0.5.9, `frame_ws.rs`); Cap v0.6 on GPUI: alternativeto.net/news/2026/9
+- GPUI standalone: zed.dev/blog/gpui-own-repository (2026-12-09); Slint license: github.com/slint-ui/slint/blob/master/LICENSE.md
+- rmcp 3.13.0: crates.io/crates/rmcp; MCP spec 2026-07-28: blog.modelcontextprotocol.io; Claude Code MCP tasks beta: claude.com/changelog (2026-11-06)
+- Automerge 0.12.0: crates.io/crates/automerge
+- Remotion cache and license: remotion.dev/docs
+- Competitors: GitHub pages of each project (stars and licenses checked with the GitHub API)

@@ -1,8 +1,16 @@
 # TandemCut v1 plan
 
-Target: **v0.1 in about 12 weeks**, built mostly with AI coding agents (Claude Code), one main maintainer.
+Target: **v0.1 in about 12 weeks** (from 14 December 2026), built mostly with AI coding agents, one main maintainer.
 
-The plan is ordered so that something real and showable exists early. The render engine and the agent path come first, because they prove the two claims that make TandemCut different: *light rendering* and *one project for human and agent*. The timeline app comes after, on top of a core that already works.
+The plan is ordered so that something real and showable exists early. The render engine and the agent path come first, because they prove the two claims that make TandemCut different: *light rendering* and *one project for human and agent*. The timeline app comes after, on top of a core that already works. Two risky questions are answered by spikes in the first two weeks: can the native app show a smooth preview with audio in sync, and are Whisper's word timestamps good enough.
+
+The technical choices and their reasons are in [decisions.md](decisions.md). Every piece of work below is a GitHub issue in one of three milestones:
+
+| Milestone | Around | What it proves |
+|---|---|---|
+| [Demo 1](https://github.com/OnurrUgur/tandemcut/milestone/1) | week 4 (8 Jan 2027) | An agent cuts a talking-head video from the CLI, adds automatic subtitles from speech, and renders while memory stays flat. |
+| [Demo 2](https://github.com/OnurrUgur/tandemcut/milestone/2) | week 8 (5 Feb 2027) | Claude Code edits a video end to end over MCP: tracks, music, text, fades, aspect ratios, undo. |
+| [v0.1](https://github.com/OnurrUgur/tandemcut/milestone/3) | week 12 (5 Mar 2027) | The timeline app and the agent edit the same project live. Installable macOS build. |
 
 ## Goals for v0.1
 
@@ -10,144 +18,80 @@ A user can:
 
 1. Point an agent at a folder of clips and say "make a 60-second cut with subtitles and music". The agent builds a `.tandem.json` project through the CLI or MCP.
 2. Open that project in the TandemCut app, see the timeline, play it, and fix things by hand (trim, move, edit a subtitle line).
-3. Ask the agent for another change while the app is open, and see it appear on the timeline.
-4. Render a 1080p MP4 while memory use stays flat and the machine stays usable.
+3. Ask the agent for another change while the app is open, and see it appear on the timeline. See what the agent changed, and undo it.
+4. Render a 1080p MP4 in 9:16, 16:9 or 1:1 while memory use stays flat and the machine stays usable.
+5. Do all of this within 10 minutes of downloading TandemCut.
 
-Success numbers we will measure and publish (not promises yet, targets):
+Success numbers we will measure and publish (targets, not promises yet):
 
 - Peak memory while rendering a 10-minute 1080p project: **under 500 MB**, and roughly the same for a 60-minute project.
 - Render speed on an Apple Silicon laptop: **at least real time** for 1080p30 with subtitles and two video tracks.
+- Peak memory compared with CapCut and Remotion on the same project and machine, method published with the numbers.
 
 ## Week by week
 
 Each week ends with something that runs, a short note in the repo, and ideally a clip or GIF we can post.
 
-### Phase 1: core and render (weeks 1–4)
+### Demo 1: core, CLI and subtitles (weeks 1–4)
 
-**Week 1: foundation**
-- Cargo workspace: `tandemcut-core`, `tandemcut-render`, `tandemcut-cli`. CI on macOS, Linux, Windows (build + tests).
-- Repo safety that needs code to exist: CI with `permissions: contents: read` and actions pinned to a commit SHA, the CI check required on `main`, `dependabot.yml` (cargo + github-actions), CodeQL default setup for Rust, `cargo-deny`. Release signing secrets live only in a protected `release` environment.
-- Project format v0 as Rust types (serde), JSON Schema generated from them.
-- `tandemcut new`, `tandemcut validate`, `tandemcut schema`.
-- Confirm the licenses still marked "to confirm" below.
+| Week | Work |
+|---|---|
+| 1 | Cargo workspace and CI. Project format v0.1 as Rust types with JSON Schema; `new`, `validate`, `schema`. **Spike:** native preview with GPUI, wgpu and `cpal` (pass/fail numbers in D6). |
+| 2 | FFmpeg setup (Homebrew for development, a pinned LGPL build for releases). `add` probes media. Frame-accurate decoding. **Spike:** Whisper word timestamps on real clips. Edit operations, operation log and file lock (D7). |
+| 3 | First streaming render: one video track plus its audio, cut and trim, H.264/AAC through VideoToolbox, bounded queues, low-priority threads. Memory benchmark in CI. CLI edit commands. `transcribe` with whisper.cpp. |
+| 4 | libass bindings and captions burned into the render. `.srt` import and export. `summary` and `frame` so an agent can check its work without rendering. Render jobs with progress. Agent guide. **Demo 1 recording.** |
 
-**Week 2: assets and decoding**
-- Spike: pick the Rust FFmpeg bindings (candidates: `ffmpeg-next`, `rsmpeg`). Criteria: maintained, works with FFmpeg 7+, dynamic linking on all three OSes.
-- `tandemcut add <file>` probes the file (duration, size, fps, audio) and adds it as an asset.
-- Frame-accurate seek and decode of a time range.
+### Demo 2: agent over MCP, full v1 features (weeks 5–8)
 
-**Week 3: first streaming render (CPU path)**
-- One video track + one audio track: cut, trim, concatenate, encode to H.264/AAC MP4.
-- Frames flow through a bounded queue (a few frames at most). Nothing loads the whole video.
-- Memory benchmark script in the repo (`bench/`), run in CI on a sample project.
+| Week | Work |
+|---|---|
+| 5 | wgpu compositor: several video and image tracks, position, scale, opacity. Audio mixer: several tracks, volume, fades. |
+| 6 | MCP server with every operation as a tool, plus `preview_frame` and `summary`. Undo and history from the log (`undo --by agent`). Direct JSON edits detected and logged. |
+| 7 | Text layers. Fades between clips and to black. Aspect ratio presets (9:16, 16:9, 1:1) with a reframe rule. Render over MCP with progress. |
+| 8 | Caption styles (highlight the current word). Claude Code setup guide. **Demo 2 recording.** |
 
-**Week 4: GPU composition + first public demo**
-- wgpu compositor: several video and image tracks, scale, position, opacity.
-- Frames go decode → GPU texture → compose → read back → encode, with a small ring of buffers.
-- **Demo 1:** a short screen recording. Claude Code runs `tandemcut` commands to cut a talking-head clip, then renders it, with a memory graph next to it. Post it, pin it in the README.
+### v0.1: the timeline app and live sync (weeks 9–12)
 
-### Phase 2: agent and content features (weeks 5–8)
-
-**Week 5: audio**
-- Audio mixing: several audio tracks, clip volume, fade in and out, track mute.
-- Music track that loops or stops at the end of the video.
-
-**Week 6: edit operations + MCP server**
-- All edits as named operations in `tandemcut-core` (`add_clip`, `trim_clip`, `move_clip`, `split_clip`, `delete_clip`, `set_volume`, `add_text`, …), each with validation and an inverse for undo.
-- CLI commands are thin wrappers over these operations.
-- `tandemcut-mcp`: the same operations as MCP tools over stdio (official Rust MCP SDK, `rmcp`), plus `get_project`, `render_preview_frame` (returns a still image so the agent can look at its own work).
-
-**Week 7: text layers**
-- Text clips with font, size, color, outline, position, and animation presets (`fade`, `slide_up`, `pop`).
-- Rendering approach: first try generating ASS events and drawing them with libass (one text renderer for both text and subtitles). Fallback if that limits us: `cosmic-text` for layout and our own GPU drawing.
-
-**Week 8: subtitles from speech + second demo**
-- `tandemcut transcribe <clip>`: whisper.cpp with word timestamps, stored as captions in the project.
-- Caption styles (font, box, highlight current word) rendered with libass. Import and export `.srt` and `.ass`.
-- **Demo 2:** "Claude Code edits my video" end to end over MCP: removes silences, adds subtitles and music, renders.
-
-### Phase 3: the timeline app (weeks 9–11)
-
-**Week 9: app shell and preview**
-- Tauri v2 app, React + TypeScript frontend.
-- Open a project, show tracks and clips on a read-only timeline.
-- Preview: the Rust side renders frames at reduced resolution (for example 540p) and sends them to the webview. Play, pause, scrub.
-
-**Week 10: editing on the timeline**
-- Drag to move, trim handles, split at playhead, delete, snap to clips and playhead.
-- Edit a subtitle line or a text layer in a side panel.
-- Every UI edit goes through the same `tandemcut-core` operations as the agent. Undo / redo.
-
-**Week 11: live sync and transitions**
-- The app watches the project file. When the agent changes it, the timeline updates and highlights what changed.
-- Conflict rule: see [project-format.md](project-format.md#editing-rules-for-humans-and-agents) (`rev` counter, re-read and re-apply on conflict).
-- Transitions: a curated set of 10–15 gl-transitions, ported to WGSL, each with its license checked.
-
-### Phase 4: release (week 12)
-
-**Week 12: v0.1**
-- Builds for macOS (Apple Silicon first), Linux, Windows (best effort) via GitHub Releases.
-- Docs: getting started, CLI reference, MCP setup for Claude Code, format reference.
-- `examples/` with two small projects and their assets.
-- Launch post with the demos. Open "good first issue" tickets.
+| Week | Work |
+|---|---|
+| 9 | App shell in GPUI: open a project, draw tracks and clips. Preview playback with audio as master clock, play, pause, scrub. |
+| 10 | Timeline editing (move, trim, split, delete, snap) through the same operations as the agent. Inspector for text, captions, volume. Import media. |
+| 11 | Live sync: watch the file, reload, highlight changed clips, show conflicts, list agent changes with undo. Export from the app. Signing and packaging. |
+| 12 | Getting started guide, examples, benchmark comparison, README with demos, good first issues. **v0.1 release.** |
 
 ### Buffer
 
-The plan has no spare weeks. If something slips, cut in this order: Windows builds, transitions, text animations, ASS export. Do not cut the render benchmark or the live sync: they are the reason to use TandemCut.
-
-## Technology choices
-
-| Area | Choice | Why |
-|---|---|---|
-| Core language | **Rust** | Predictable memory, no GC pauses, good GPU and FFmpeg bindings, one language from engine to CLI and MCP server. AI coding agents also handle Rust well, and the compiler catches many of their mistakes. |
-| Decode / encode | **FFmpeg** (dynamic linking) | Reads almost every format and encodes with hardware encoders (VideoToolbox, NVENC, VAAPI). Writing our own is years of work. |
-| GPU | **wgpu** | One API over Metal, Vulkan and DirectX 12. Composition and transitions run as shaders. |
-| Subtitles and text | **libass** | The subtitle renderer used by mpv and FFmpeg. Handles fonts, styles, karaoke and animation tags. |
-| Speech to text | **whisper.cpp** | Runs locally, fast on Apple Silicon (Metal), word timestamps. No cloud account needed. |
-| Transitions | **gl-transitions** (selected ones) | A known collection of GLSL transitions. Each one carries its own license field, so we pick only compatible ones. |
-| Agent interface | **CLI + MCP server** (`rmcp`) | The CLI works with any agent that can run a shell. MCP gives Claude Code and others typed tools and live project reads. |
-| Project file | **JSON** | Every agent reads and writes JSON reliably, diffs are readable in git, a JSON Schema gives validation and editor autocomplete. Details in [project-format.md](project-format.md). |
-| Desktop app | **Tauri v2 + React/TypeScript** | See below. |
-
-### UI: Tauri vs native Rust UI
-
-We considered three options:
-
-- **Tauri v2 (web UI, Rust backend). Chosen.** A timeline is mostly rectangles, drag handles and panels, which HTML/CSS does well. AI agents write React fluently, so it is the fastest path for a vibe-coded project, and many more contributors know it. The app stays small because it uses the system webview, not a bundled Chromium.
-  The weak point is preview: pushing frames into a webview costs time. For v1 we preview at reduced resolution, which is enough for editing. If that is not smooth, the fallback is to draw the preview with wgpu in a native child window behind a transparent area of the webview.
-- **Native Rust UI (egui, iced, Slint).** Fastest preview, one language. But a polished timeline takes much longer to build, and fewer contributors and AI training examples exist. A good option later, not for a 12-week v1.
-- **Electron.** Bundles Chromium, so large and memory-hungry. It works against the "doesn't lock your machine" promise.
+The plan has no spare weeks. If something slips, cut in this order: Windows and Linux builds, word-highlight captions, `.ass` export, fade to black. Do not cut the render benchmark, the operation log or live sync: they are the reason to use TandemCut.
 
 ## Licenses of what we reuse
 
-TandemCut is dual licensed MIT OR Apache-2.0 (the Rust ecosystem convention). Everything we ship must be compatible with that.
+TandemCut is dual licensed MIT OR Apache-2.0. Everything we ship must be compatible with that (policy in [decisions.md](decisions.md#d12-licenses-we-accept), enforced by `cargo-deny` in CI).
 
-| Library | License | Status | Notes |
-|---|---|---|---|
-| FFmpeg | LGPL-2.1-or-later | Checked on ffmpeg.org (Dec 2026) | Build without `--enable-gpl` and `--enable-nonfree`, link dynamically, ship the matching source and build config, credit FFmpeg. No libx264 (GPL); use hardware encoders or OpenH264. |
-| libass | ISC | Checked (GitHub, latest release 0.17.5 in June 2026) | Permissive. |
-| whisper.cpp | MIT | Checked (GitHub) | Model weights are downloaded separately on first use, not shipped in the repo. |
-| gl-transitions | Per transition | Checked: each transition has its own `license` field | Only port transitions marked MIT or similar; keep their copyright lines. |
-| rmcp (Rust MCP SDK) | To confirm | Official SDK confirmed; license to read from its LICENSE file in week 1 | |
-| wgpu | To confirm (expected MIT OR Apache-2.0) | Week 1 | |
-| Tauri | To confirm (expected MIT OR Apache-2.0) | Week 1 | |
-| FFmpeg Rust bindings | To confirm | Week 2 spike | |
-
-We'll add `cargo-deny` in CI so a dependency with an incompatible license fails the build.
+| Library | License | Notes |
+|---|---|---|
+| FFmpeg 9.x | LGPL-2.1-or-later | Built without `--enable-gpl` and `--enable-nonfree`, linked dynamically, source and build config shipped, FFmpeg credited. No libx264 and no bundled OpenH264: H.264 through VideoToolbox on macOS. |
+| `ffmpeg-next` | WTFPL | Maintenance-only upstream; we patch small gaps. |
+| wgpu | MIT OR Apache-2.0 | |
+| GPUI | Apache-2.0 | Version pinned. |
+| `cpal` | Apache-2.0 | |
+| libass | ISC | Our own bindings. Its dependencies: FriBidi (LGPL, dynamic) and FreeType (FTL, attribution). |
+| whisper.cpp | MIT | Model weights downloaded on first use, never in the repo. `whisper-rs` (Unlicense) as a starting point. |
+| `rmcp` | Apache-2.0 | Official Rust MCP SDK. |
 
 ## Risks
 
 | Risk | Impact | What we do |
 |---|---|---|
-| FFmpeg packaging on three OSes | Install pain, license mistakes | macOS first. Use system or Homebrew FFmpeg for dev builds, a pinned LGPL build for releases, documented build config. |
-| Preview performance inside the webview | Choppy playback | Reduced-resolution preview in v1; native preview window as fallback (see above). |
-| Human and agent editing at the same moment | Lost edits | All writes go through core operations with a `rev` check; on conflict the writer re-reads and re-applies. Edits are small and frequent, so conflicts should be rare. |
-| Scope creep (effects, templates, plugins) | v1 slips | Out-of-scope list in the README. Ideas go to issues labeled `after-v1`. |
-| Other projects with the same idea ship first | Less attention | Ship demo 1 by week 4. Focus the pitch on the human + agent loop on one project, which is the hard part to copy. |
-| GPU differences between machines | Render bugs | CPU compositing path kept as a reference; golden-frame tests compare GPU output against it. |
-| Whisper model size (hundreds of MB) | Slow first run | Download on first `transcribe`, let the user pick model size, cache it. |
-| One maintainer | Burnout, slow reviews | Clear issues, good first issues from week 6, keep the core small. |
+| Native preview not smooth, or A/V out of sync | The app feels broken | Spike in weeks 1–2 with pass/fail numbers. Fallback: egui. |
+| GPUI's API changes | Rework | Pin the version, keep UI code in its own crate. |
+| Whisper word timestamps are rough | Weak subtitles in Demo 1 | Spike in week 2; sentence-level captions still work; forced alignment later. |
+| FFmpeg packaging and licenses | Install pain, license mistakes | macOS first, Homebrew for development, a pinned LGPL build for releases, documented build config. |
+| Human and agent editing at the same moment | Lost work | Operation log with preconditions: stale edits become visible conflicts (D7). |
+| Close competitors (OpenCut, Diffusion Studio, OpenChatCut) | Less attention | Ship Demo 1 by week 4. Lead with what they don't do: one plain JSON file, attributed and undoable agent changes, visible conflicts, a light renderer, permissive license. |
+| GPU differences between machines | Render bugs | CPU path kept as a reference; golden-frame tests compare GPU output against it. |
+| Scope creep (effects, templates, plugins) | v1 slips | Out-of-scope list in the README. Ideas go to issues labeled `after-v1`. Plugin API decided later. |
+| One maintainer | Burnout, slow reviews | Detailed issues, good first issues from week 2, a small core. |
 
 ## After v1 (not planned yet)
 
-Optional Remotion plugin (render a short overlay with alpha and composite it), keyframes, color correction, effect plugins, templates, collaboration over the network.
+Plugin API, keyframes, color correction, more transitions and effects, templates, collaboration over the network, Windows and Linux as first-class platforms.
