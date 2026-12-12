@@ -202,8 +202,8 @@ Tools always write the file the same way, so the same project gives the same byt
 
 - Known fields in the order shown above, then fields the tool does not know, in their original order.
 - Two-space indent and a newline at the end of the file.
-- An object or list that holds only plain values is written on one line when that line fits in 100 columns; everything else gets one field per line.
-- Numbers in their shortest form: `11`, not `11.0`.
+- An object or list that holds only plain values is written on one line when that line fits in 100 characters, counting the indent, the key and a trailing comma; everything else gets one field per line. Characters, not bytes, so Turkish or other non-English text is not broken earlier.
+- Numbers in their shortest form: `11`, not `11.0`. When reading, a whole number written as `11.0` is accepted wherever a whole number is needed (`rev`, `width`…), because agents often write it that way.
 
 You can write the file any way you like; the next tool that saves it puts it back in this layout.
 

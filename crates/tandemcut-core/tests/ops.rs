@@ -123,7 +123,7 @@ fn every_operation_round_trips() {
             vec!["clips.c_3.start", "clips.c_3.track"],
         ),
         (
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.8}}),
             vec!["clips.c_1.out"],
         ),
         (
@@ -147,8 +147,8 @@ fn every_operation_round_trips() {
             vec!["clips.c_5.volume", "clips.c_5.transform"],
         ),
         (
-            json!({"op": "set_clip", "args": {"id": "c_3", "transition_in": {"type": "fade", "duration": 0.5}}}),
-            vec!["clips.c_3.transition_in"],
+            json!({"op": "set_clip", "args": {"id": "c_3", "transform": {"scale": 0.5, "x": 0.25}}}),
+            vec!["clips.c_3.transform"],
         ),
         (
             json!({"op": "add_text", "args": {"track": "t_text", "clip": {"id": "c_title", "start": 5, "duration": 1, "text": "Hi"}}}),

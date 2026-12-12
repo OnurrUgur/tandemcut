@@ -181,7 +181,7 @@ Rules:
 
 ## D16. Canonical file layout
 
-**Decision (proposed 2026-12-12, issue #4).** Every tool writes the project file in one layout: known fields in declared order, then unknown fields in their original order; two-space indent and a trailing newline; an object or list holding only plain values goes on one line when it fits in 100 columns; numbers in shortest form, whole numbers without `.0`. The example in `project-format.md` is in this layout and a test checks that it round-trips byte for byte. `head` is the SHA-256 of this layout without `head` (first 16 hex characters).
+**Decision (proposed 2026-12-12, issue #4).** Every tool writes the project file in one layout: known fields in declared order, then unknown fields in their original order; two-space indent and a trailing newline; an object or list holding only plain values goes on one line when it fits in 100 characters (counting the indent, key and trailing comma; characters, not bytes, since #53); numbers in shortest form, whole numbers without `.0`. The example in `project-format.md` is in this layout and a test checks that it round-trips byte for byte. `head` is the SHA-256 of this layout without `head` (first 16 hex characters).
 
 **Why.** The same project must give the same bytes, or `head` cannot detect direct edits and every save makes noisy git diffs. Plain pretty-printed JSON would put each caption word on four lines, which makes long subtitle tracks hard to read and review; one line per word, clip or asset keeps them readable.
 

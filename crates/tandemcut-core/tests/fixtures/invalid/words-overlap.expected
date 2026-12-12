@@ -1,0 +1,1 @@
+$.tracks[2].captions[0].words[1].start: word "two" in caption s_1 starts at 0.4 before word "one" ends at 0.5

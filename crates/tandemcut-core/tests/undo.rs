@@ -97,7 +97,7 @@ fn undo_an_agent_change_after_an_unrelated_human_change() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
@@ -129,14 +129,14 @@ fn undo_an_agent_change_after_an_unrelated_human_change() {
     assert_eq!(undo.args, json!({"id": "c_1", "out": 11}));
     assert_eq!(
         Value::Object(undo.pre.clone()),
-        json!({"clips.c_1.out": 9.4})
+        json!({"clips.c_1.out": 10.9})
     );
     assert_eq!(
         summaries(&path),
         [
-            "#1 trimmed c_1 (out 11 → 9.4) [undone]",
+            "#1 trimmed c_1 (out 11 → 10.9) [undone]",
             "#2 changed c_3 (opacity 1 → 0.5)",
-            "#3 undid #1: trimmed c_1 (out 9.4 → 11)",
+            "#3 undid #1: trimmed c_1 (out 10.9 → 11)",
         ]
     );
 }
@@ -150,14 +150,14 @@ fn undo_after_the_human_changed_the_same_field_is_a_conflict() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
         .unwrap();
     app.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.8}}),
         )],
         1,
     )
@@ -173,8 +173,8 @@ fn undo_after_the_human_changed_the_same_field_is_a_conflict() {
         panic!("expected a conflict, got {err}");
     };
     assert_eq!(conflict.mismatches[0].path, "clips.c_1.out");
-    assert_eq!(conflict.mismatches[0].expected, json!(9.4));
-    assert_eq!(conflict.mismatches[0].found, json!(10));
+    assert_eq!(conflict.mismatches[0].expected, json!(10.9));
+    assert_eq!(conflict.mismatches[0].found, json!(10.8));
     assert_eq!(conflict.theirs.len(), 1);
     assert_eq!(conflict.theirs[0].by, "human:app");
 
@@ -196,7 +196,7 @@ fn undo_a_whole_agent_session_in_one_step() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
@@ -220,7 +220,7 @@ fn undo_a_whole_agent_session_in_one_step() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.75}}),
             )],
             4,
         )
@@ -263,7 +263,7 @@ fn a_session_that_undid_its_own_change_is_undone_as_a_whole() {
     claude
         .apply(
             vec![op(
-                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+                json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
             )],
             0,
         )
@@ -295,7 +295,7 @@ fn undo_steps_back_and_redo_steps_forward() {
     let mut s = Session::open(&path, Actor::Cli).unwrap();
     s.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
         )],
         0,
     )
@@ -314,7 +314,7 @@ fn undo_steps_back_and_redo_steps_forward() {
     assert_eq!(clip_field(&path, "c_3", "opacity"), json!(1));
 
     s.redo().unwrap(); // the trim again
-    assert_eq!(clip_field(&path, "c_1", "out"), json!(9.4));
+    assert_eq!(clip_field(&path, "c_1", "out"), json!(10.9));
     assert_eq!(clip_field(&path, "c_3", "opacity"), json!(1));
     s.redo().unwrap(); // then the opacity
     assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.5));
@@ -327,11 +327,11 @@ fn undo_steps_back_and_redo_steps_forward() {
     assert_eq!(
         summaries(&path),
         [
-            "#1 trimmed c_1 (out 11 → 9.4)",
+            "#1 trimmed c_1 (out 11 → 10.9)",
             "#2 changed c_3 (opacity 1 → 0.5) [undone]",
             "#3 undid #2: changed c_3 (opacity 0.5 → 1)",
-            "#4 undid #1: trimmed c_1 (out 9.4 → 11) [undone]",
-            "#5 redid #1: trimmed c_1 (out 11 → 9.4)",
+            "#4 undid #1: trimmed c_1 (out 10.9 → 11) [undone]",
+            "#5 redid #1: trimmed c_1 (out 11 → 10.9)",
             "#6 redid #2: changed c_3 (opacity 1 → 0.5) [undone]",
             "#7 undid #2: changed c_3 (opacity 0.5 → 1)",
         ]
@@ -345,7 +345,7 @@ fn redo_only_while_nothing_else_changed() {
     let mut s = Session::open(&path, Actor::Cli).unwrap();
     s.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
         )],
         0,
     )
@@ -373,7 +373,7 @@ fn a_batch_is_undone_whole_or_not_at_all() {
     claude
         .apply(
             vec![
-                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}})),
+                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}})),
                 op(json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}})),
             ],
             0,
@@ -436,7 +436,7 @@ fn a_direct_edit_cannot_be_undone_and_blocks_older_undos() {
     let mut s = Session::open(&path, agent()).unwrap();
     s.apply(
         vec![op(
-            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}}),
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
         )],
         0,
     )
@@ -458,7 +458,7 @@ fn a_direct_edit_cannot_be_undone_and_blocks_older_undos() {
         matches!(&err, ApplyError::Conflict(c) if c.external_edit),
         "{err}"
     );
-    assert_eq!(clip_field(&path, "c_1", "out"), json!(9.4));
+    assert_eq!(clip_field(&path, "c_1", "out"), json!(10.9));
 }
 
 #[test]

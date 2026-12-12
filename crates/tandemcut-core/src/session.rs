@@ -391,6 +391,7 @@ impl Session {
         }
 
         // 5. Validate: refuse problems the change introduces (old ones do not block edits).
+        normalize_numbers(&mut state);
         let mut next: Project = serde_json::from_value(state)
             .map_err(|e| ApplyError::Invalid(vec![Issue::new("$", "BAD_SHAPE", e.to_string())]))?;
         let new_issues = new_issues(&current, &next);
@@ -475,6 +476,7 @@ impl Session {
             }
         }
         let next = if ok {
+            normalize_numbers(&mut state);
             serde_json::from_value::<Project>(state)
                 .ok()
                 .filter(|next| new_issues(&project, next).is_empty())

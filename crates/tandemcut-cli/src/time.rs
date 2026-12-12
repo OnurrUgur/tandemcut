@@ -62,8 +62,15 @@ pub fn parse_time(input: &str) -> Result<f64, TimeError> {
         }
         total = total * 60.0 + value;
     }
-    if !whole.is_empty() && seconds >= 60.0 {
-        return Err(err("seconds must be below 60 when minutes are given"));
+    if !whole.is_empty() {
+        // `1:2` is a typo for `1:02` or `1:20`, so seconds after minutes need two digits.
+        let int = last[0].split('.').next().unwrap_or("");
+        if int.len() != 2 {
+            return Err(err("seconds after minutes need two digits, as in 1:02"));
+        }
+        if seconds >= 60.0 {
+            return Err(err("seconds must be below 60 when minutes are given"));
+        }
     }
     let total = total * 60.0 + seconds;
     if !total.is_finite() {
@@ -86,10 +93,18 @@ fn parse_number(s: &str) -> Option<f64> {
     s.parse().ok()
 }
 
+/// The largest time printed as `h:mm:ss.mmm`: about 31,700 years, far below where milliseconds
+/// would overflow `u64` or lose precision.
+const MAX_FORMATTED: f64 = 1e12;
+
 /// Prints seconds as `m:ss.mmm` (`62.5` → `1:02.500`), or `h:mm:ss.mmm` from one hour on.
-/// Rounds to the nearest millisecond. Negative or non-finite input is printed as plain seconds,
-/// because it is not a valid time and should stand out.
+/// Rounds to the nearest millisecond. Negative, non-finite or absurdly large input (beyond
+/// [`MAX_FORMATTED`]) is printed as plain seconds, because it is not a usable time and should
+/// stand out rather than be clamped to a wrong value.
 pub fn format_time(seconds: f64) -> String {
+    if seconds > MAX_FORMATTED && seconds.is_finite() {
+        return format!("{seconds:e}");
+    }
     if !seconds.is_finite() || seconds < 0.0 {
         return format!("{seconds}");
     }
@@ -124,6 +139,7 @@ mod tests {
             ("0:00.000", 0.0),
             (".5", 0.5),
             ("  1:02  ", 62.0),
+            ("1:02:03", 3723.0),
             ("75:00", 4500.0),
         ];
         for (input, want) in cases {
@@ -151,6 +167,10 @@ mod tests {
             ("+5", "the seconds are not a number"),
             ("5.", "the seconds are not a number"),
             ("1:0x", "the seconds are not a number"),
+            ("1:2", "seconds after minutes need two digits, as in 1:02"),
+            ("1:2.5", "seconds after minutes need two digits, as in 1:02"),
+            ("1:002", "seconds after minutes need two digits, as in 1:02"),
+            ("1:.5", "seconds after minutes need two digits, as in 1:02"),
         ];
         for (input, reason) in cases {
             let err = parse_time(input).expect_err(input);
@@ -186,6 +206,8 @@ mod tests {
     fn invalid_values_are_printed_plainly() {
         assert_eq!(format_time(-1.5), "-1.5");
         assert_eq!(format_time(f64::NAN), "NaN");
+        assert_eq!(format_time(1e300), "1e300");
+        assert_eq!(format_time(f64::MAX), "1.7976931348623157e308");
     }
 
     #[test]

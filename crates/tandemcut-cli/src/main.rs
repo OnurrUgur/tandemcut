@@ -199,17 +199,27 @@ fn new(name: &str, preset: Preset, fps: f64) -> Result<ExitCode> {
     if name.is_empty() {
         bail!("the project name cannot be empty");
     }
-    let path = PathBuf::from(format!("{name}.tandem.json"));
-    if path.exists() {
-        bail!("{} already exists; pick another name", path.display());
+    // A project is created in the current folder; `cd` there first. This keeps `new ../x` from
+    // writing somewhere unexpected and keeps asset paths relative to where the agent works.
+    if name.contains(['/', '\\']) || name == "." || name == ".." {
+        bail!(
+            "{name:?} is not a plain name: projects are created in the current folder. \
+             `cd` to the folder first, then run `tandemcut new <name>`"
+        );
     }
+    let path = PathBuf::from(format!("{name}.tandem.json"));
     let project = Project::new(preset, fps);
     let issues = tandemcut_core::validate(&project);
     if let Some(issue) = issues.first() {
         bail!("{issue}");
     }
-    tandemcut_core::write_file(&path, &project)
-        .with_context(|| format!("cannot write {}", path.display()))?;
+    match tandemcut_core::write_new_file(&path, &project) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} already exists; pick another name", path.display());
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot write {}", path.display())),
+    }
     let (w, h) = preset.size();
     println!("Created {} ({w}x{h}, {fps} fps).", path.display());
     Ok(ExitCode::SUCCESS)

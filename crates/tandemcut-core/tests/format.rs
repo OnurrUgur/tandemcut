@@ -220,3 +220,25 @@ fn any_float_survives_a_round_trip() {
     assert_eq!(to_canonical_string(&loaded), first);
     assert_eq!(content_hash(&loaded), project.head.clone().unwrap());
 }
+
+/// Agents often write whole numbers as `17.0`; integer fields accept them and the file is written
+/// back without `.0` (#53).
+#[test]
+fn whole_number_floats_are_read_as_integers() {
+    let text = r#"{"tandemcut":"0.1","rev":17.0,
+        "settings":{"width":1080.0,"height":1920,"fps":30.0,"sample_rate":48000.0},
+        "assets":[],"tracks":[],"zz_note":2.0}"#;
+    let project = parse(text).unwrap();
+    assert_eq!(project.rev, 17);
+    assert_eq!(project.settings.width, 1080);
+    assert_eq!(project.settings.sample_rate, Some(48_000));
+    let written = to_canonical_string(&project);
+    assert!(written.contains("\"rev\": 17,"), "{written}");
+    assert!(written.contains("\"width\": 1080,"), "{written}");
+    assert!(written.contains("\"zz_note\": 2\n"), "{written}");
+    assert!(!written.contains(".0"), "{written}");
+
+    // A fraction is still refused where a whole number is needed.
+    let err = parse(&text.replace("17.0", "17.5")).unwrap_err();
+    assert_eq!(err.to_issue().path, "$.rev");
+}

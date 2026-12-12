@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde::Serialize;
 
-use crate::model::{AssetKind, Caption, Clip, Project, Style, Track, TrackKind};
+use crate::model::{AssetKind, Caption, Clip, Project, Style, Track, TrackKind, Word};
 
 /// Two times closer than this are treated as equal (float noise, not a real overlap).
 const EPSILON: f64 = 1e-6;
@@ -400,10 +400,38 @@ impl<'a> Validator<'a> {
         for &(i, next, next_end) in &clips {
             let Some((prev, prev_end)) = furthest else {
                 furthest = Some((next, next_end));
+                if track.kind == TrackKind::Video && next.transition_in.is_some() {
+                    self.push(
+                        format!("{path}.clips[{i}].transition_in"),
+                        "BAD_TRANSITION",
+                        format!(
+                            "clip {} is the first clip on track {}, so its transition_in has \
+                             nothing to blend with; remove it or use fade_in",
+                            next.id, track.id
+                        ),
+                    );
+                }
                 continue;
             };
             if next_end > prev_end {
                 furthest = Some((next, next_end));
+            }
+            if track.kind == TrackKind::Video
+                && let Some(tr) = &next.transition_in
+                && prev_end - next.start <= EPSILON
+            {
+                self.push(
+                    format!("{path}.clips[{i}].transition_in"),
+                    "BAD_TRANSITION",
+                    format!(
+                        "clip {} has a transition_in but does not overlap clip {}, so there is \
+                         nothing to blend; start it {} s earlier, at {}",
+                        next.id,
+                        prev.id,
+                        round_ms(next.start - prev_end + tr.duration),
+                        round_ms(prev_end - tr.duration)
+                    ),
+                );
             }
             let allowed = next
                 .transition_in
@@ -441,6 +469,13 @@ impl<'a> Validator<'a> {
             let path = format!("{track_path}.captions[{c}]");
             self.id(&cap.id, format!("{path}.id"));
             self.non_negative(cap.start, format!("{path}.start"), "start");
+            if cap.text.trim().is_empty() {
+                self.push(
+                    format!("{path}.text"),
+                    "MISSING_FIELD",
+                    format!("caption {} needs a non-empty \"text\"", cap.id),
+                );
+            }
             if !above(cap.end, cap.start) {
                 self.push(
                     format!("{path}.end"),
@@ -472,8 +507,32 @@ impl<'a> Validator<'a> {
                     );
                 }
             }
+            let mut prev_word: Option<&Word> = None;
             for (w, word) in cap.words.as_deref().unwrap_or_default().iter().enumerate() {
                 let wpath = format!("{path}.words[{w}]");
+                if let Some(p) = prev_word {
+                    if word.start + EPSILON < p.start {
+                        self.push(
+                            format!("{wpath}.start"),
+                            "NOT_SORTED",
+                            format!(
+                                "word {:?} in caption {} starts before word {:?}; words must be \
+                                 in spoken order",
+                                word.text, cap.id, p.text
+                            ),
+                        );
+                    } else if word.start + EPSILON < p.end {
+                        self.push(
+                            format!("{wpath}.start"),
+                            "WORD_OVERLAP",
+                            format!(
+                                "word {:?} in caption {} starts at {} before word {:?} ends at {}",
+                                word.text, cap.id, word.start, p.text, p.end
+                            ),
+                        );
+                    }
+                }
+                prev_word = Some(word);
                 if !at_least(word.end, word.start) {
                     self.push(
                         format!("{wpath}.end"),

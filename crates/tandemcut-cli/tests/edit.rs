@@ -442,6 +442,16 @@ fn apply_takes_a_list_one_op_or_stdin_as_one_batch() {
     let last_two = &log[log.len() - 2..];
     assert_eq!(last_two[0]["batch"], last_two[1]["batch"], "one undo step");
 
+    // Whole numbers written as `2.0` are read as `2` (#53), here an index and a time.
+    std::fs::write(
+        dir.0.join("floats.json"),
+        r#"{"op": "add_track", "args": {"track": {"kind": "audio"}, "index": 0.0}}"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "floats.json"]);
+    let text = std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap();
+    assert!(!text.contains(".0,") && !text.contains(".0\n"), "{text}");
+
     // A bad operation is invalid input and changes nothing.
     std::fs::write(dir.0.join("bad.json"), r#"[{"op": "explode"}]"#).unwrap();
     let out = tandemcut(&dir.0, &["apply", "bad.json"]);

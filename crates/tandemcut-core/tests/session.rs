@@ -67,7 +67,7 @@ fn apply_logs_one_record_per_operation() {
     let applied = s
         .apply(
             vec![
-                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.4}})),
+                op(json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}})),
                 op(json!({"op": "add_clip", "args": {"track": "t_overlay", "clip": {"asset": "a_broll", "start": 12, "in": 0, "out": 1}}})),
                 op(json!({"op": "add_marker", "args": {"marker": {"time": 2}}})),
             ],
@@ -90,7 +90,7 @@ fn apply_logs_one_record_per_operation() {
     assert_eq!((first.rev, first.base), (1, 0));
     assert_eq!(first.by, "agent:claude-code");
     assert_eq!(first.op, "trim_clip");
-    assert_eq!(first.args, json!({"id": "c_1", "out": 9.4}));
+    assert_eq!(first.args, json!({"id": "c_1", "out": 10.9}));
     assert_eq!(
         Value::Object(first.pre.clone()),
         json!({"clips.c_1.out": 11})
@@ -398,7 +398,8 @@ fn worker(path: &Path, name: &str, time: Duration) {
         let op = match rand() % 4 {
             0 => json!({"op": "set_clip", "args": {"id": "c_3", "opacity": value}}),
             1 => json!({"op": "set_clip", "args": {"id": "c_5", "volume": value}}),
-            2 => json!({"op": "trim_clip", "args": {"id": "c_1", "out": 9.0 + value}}),
+            // c_1 must keep overlapping c_2, whose transition_in needs it (7.5 to 7.8 s).
+            2 => json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.75 + value / 4.0}}),
             _ => {
                 json!({"op": "set_track", "args": {"id": "t_music", "name": format!("{name} {n}")}})
             }

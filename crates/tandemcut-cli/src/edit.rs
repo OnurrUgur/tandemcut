@@ -679,7 +679,10 @@ fn plan_apply(file: &Path) -> Result<Plan> {
     } else {
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?
     };
-    let value: Value = serde_json::from_str(&text).context("the operations are not valid JSON")?;
+    let mut value: Value =
+        serde_json::from_str(&text).context("the operations are not valid JSON")?;
+    // Agents often write whole numbers as `2.0`; read them as `2` (#53).
+    tandemcut_core::canonical::normalize_numbers(&mut value);
     let list = match value {
         Value::Array(items) => items,
         Value::Object(mut map) if map.contains_key("ops") && !map.contains_key("op") => {
