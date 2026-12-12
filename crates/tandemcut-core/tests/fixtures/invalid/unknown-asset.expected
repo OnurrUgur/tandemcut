@@ -1,0 +1,1 @@
+$.tracks[0].clips[0].asset: clip c_1 uses asset "a_missing", which is not in "assets"

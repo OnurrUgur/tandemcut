@@ -21,6 +21,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D13 | Distribution | Signed and notarized macOS app, Homebrew cask | Accepted; signing identity decided in week 11 |
 | D14 | Positioning | Our own editor, not a contribution to OpenCut; see Landscape | Accepted |
 | D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | Accepted |
+| D16 | Canonical file layout | Tools always write the project file in one fixed layout | Proposed (2026-12-12) |
 
 ---
 
@@ -175,6 +176,16 @@ Rules:
 ## D15. Demo 1 contents
 
 **Decision (2026-12-12, product owner).** Demo 1 (around week 4): an agent cuts a talking-head video from the CLI, adds **automatic subtitles from speech** (whisper.cpp + libass), and renders while a memory graph stays flat. To fit this in four weeks, speech-to-text and subtitle rendering move to weeks 2–4, and multi-track GPU composition moves to week 5.
+
+## D16. Canonical file layout
+
+**Decision (proposed 2026-12-12, issue #4).** Every tool writes the project file in one layout: known fields in declared order, then unknown fields in their original order; two-space indent and a trailing newline; an object or list holding only plain values goes on one line when it fits in 100 columns; numbers in shortest form, whole numbers without `.0`. The example in `project-format.md` is in this layout and a test checks that it round-trips byte for byte. `head` is the SHA-256 of this layout without `head` (first 16 hex characters).
+
+**Why.** The same project must give the same bytes, or `head` cannot detect direct edits and every save makes noisy git diffs. Plain pretty-printed JSON would put each caption word on four lines, which makes long subtitle tracks hard to read and review; one line per word, clip or asset keeps them readable.
+
+**Alternatives.** Plain `serde_json` pretty output (simpler, but about three times longer for captions, and `11.0` instead of `11`). Keeping each file's own layout (impossible to do reliably while also guaranteeing a stable hash).
+
+**Would change it.** If people find one-line objects harder to diff than one field per line, drop the one-line rule; the hash changes once.
 
 ## D12. Licenses we accept
 

@@ -1,0 +1,1 @@
+$.tracks[2].clips: subtitle track t_subs holds captions, not clips; use "captions"

@@ -1,0 +1,1 @@
+$.tracks[1].clips[0].style.color: "white" is not a color; use #RRGGBB or #RRGGBBAA

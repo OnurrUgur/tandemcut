@@ -1,0 +1,110 @@
+{
+  "tandemcut": "0.1",
+  "rev": 3,
+  "settings": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30
+  },
+  "assets": [
+    {
+      "id": "a_talk",
+      "kind": "video",
+      "path": "media/talk.mov"
+    },
+    {
+      "id": "a_music",
+      "kind": "audio",
+      "path": "media/lofi.mp3"
+    },
+    {
+      "id": "a_font",
+      "kind": "font",
+      "path": "fonts/Inter.ttf"
+    }
+  ],
+  "tracks": [
+    {
+      "id": "t_main",
+      "kind": "video",
+      "clips": [
+        {
+          "id": "c_1",
+          "asset": "a_talk",
+          "start": 0,
+          "in": 0,
+          "out": 5
+        },
+        {
+          "id": "c_2",
+          "asset": "a_talk",
+          "start": 5,
+          "in": 10,
+          "out": 12
+        }
+      ]
+    },
+    {
+      "id": "t_text",
+      "kind": "text",
+      "clips": [
+        {
+          "id": "c_3",
+          "start": 1,
+          "duration": 2,
+          "text": "Hello",
+          "style": {
+            "font": "a_font"
+          },
+          "asset": "a_talk"
+        }
+      ]
+    },
+    {
+      "id": "t_subs",
+      "kind": "subtitle",
+      "style": {
+        "font": "a_font"
+      },
+      "captions": [
+        {
+          "id": "s_1",
+          "start": 0,
+          "end": 1,
+          "text": "one two",
+          "words": [
+            {
+              "text": "one",
+              "start": 0,
+              "end": 0.5
+            },
+            {
+              "text": "two",
+              "start": 0.5,
+              "end": 1
+            }
+          ]
+        },
+        {
+          "id": "s_2",
+          "start": 1.5,
+          "end": 2,
+          "text": "three"
+        }
+      ]
+    },
+    {
+      "id": "t_music",
+      "kind": "audio",
+      "clips": [
+        {
+          "id": "c_4",
+          "asset": "a_music",
+          "start": 0,
+          "in": 0,
+          "out": 7
+        }
+      ]
+    }
+  ]
+}

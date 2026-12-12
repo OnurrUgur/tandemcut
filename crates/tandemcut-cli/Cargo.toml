@@ -13,7 +13,13 @@ name = "tandemcut"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tandemcut-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

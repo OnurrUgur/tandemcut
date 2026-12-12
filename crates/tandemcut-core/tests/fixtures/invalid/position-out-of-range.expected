@@ -1,0 +1,1 @@
+$.tracks[1].clips[0].position.y: y must be between 0 and 1, got 2

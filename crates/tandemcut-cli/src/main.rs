@@ -1,7 +1,12 @@
 //! The `tandemcut` command line. Every command reads and writes the project file through
 //! `tandemcut-core`, so any agent that can run a shell can edit a project.
 
-use clap::Parser;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use tandemcut_core::{Issue, Preset, Project};
 
 // Shared by the edit commands (issue #14); only tested until then.
 #[allow(dead_code)]
@@ -10,8 +15,162 @@ mod time;
 /// TandemCut: a video editor where you and your AI agent edit the same project.
 #[derive(Debug, Parser)]
 #[command(name = "tandemcut", version, about, long_about = None)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
-fn main() {
-    let _cli = Cli::parse();
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Create an empty project file, <NAME>.tandem.json.
+    #[command(after_help = "Example:\n  tandemcut new my-video --preset vertical --fps 30")]
+    New {
+        /// Project name; the file is written as <NAME>.tandem.json.
+        name: String,
+        /// Output size: vertical 1080x1920 (9:16), horizontal 1920x1080 (16:9), square 1080x1080.
+        #[arg(long, value_enum, default_value_t = PresetArg::Vertical)]
+        preset: PresetArg,
+        /// Frames per second.
+        #[arg(long, default_value_t = 30.0)]
+        fps: f64,
+    },
+    /// Check a project file. Exits with 0 when it is valid, 1 when it is not.
+    #[command(
+        after_help = "Examples:\n  tandemcut validate\n  tandemcut validate my-video.tandem.json --json"
+    )]
+    Validate {
+        /// The project file. Default: the only *.tandem.json in the current folder.
+        file: Option<PathBuf>,
+        /// Print the problems as a JSON array of {path, code, message} (an empty array when valid).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the JSON Schema of the project format.
+    #[command(after_help = "Example:\n  tandemcut schema > tandemcut.schema.json")]
+    Schema,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PresetArg {
+    Vertical,
+    Horizontal,
+    Square,
+}
+
+impl From<PresetArg> for Preset {
+    fn from(p: PresetArg) -> Preset {
+        match p {
+            PresetArg::Vertical => Preset::Vertical,
+            PresetArg::Horizontal => Preset::Horizontal,
+            PresetArg::Square => Preset::Square,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli.command) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(command: Command) -> Result<ExitCode> {
+    match command {
+        Command::New { name, preset, fps } => new(&name, preset.into(), fps),
+        Command::Validate { file, json } => validate(file, json),
+        Command::Schema => {
+            print!("{}", tandemcut_core::schema_string());
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn new(name: &str, preset: Preset, fps: f64) -> Result<ExitCode> {
+    let name = name.strip_suffix(".tandem.json").unwrap_or(name);
+    if name.is_empty() {
+        bail!("the project name cannot be empty");
+    }
+    let path = PathBuf::from(format!("{name}.tandem.json"));
+    if path.exists() {
+        bail!("{} already exists; pick another name", path.display());
+    }
+    let project = Project::new(preset, fps);
+    let issues = tandemcut_core::validate(&project);
+    if let Some(issue) = issues.first() {
+        bail!("{issue}");
+    }
+    tandemcut_core::write_file(&path, &project)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    let (w, h) = preset.size();
+    println!("Created {} ({w}x{h}, {fps} fps).", path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn validate(file: Option<PathBuf>, json: bool) -> Result<ExitCode> {
+    let path = match file {
+        Some(path) => path,
+        None => find_project(Path::new("."))?,
+    };
+    let issues: Vec<Issue> = match tandemcut_core::read_file(&path) {
+        Ok(project) => tandemcut_core::validate(&project),
+        Err(tandemcut_core::LoadError::Io { source, .. }) => {
+            return Err(source).with_context(|| format!("cannot read {}", path.display()));
+        }
+        Err(e) => vec![e.to_issue()],
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&issues)?);
+    } else if issues.is_empty() {
+        println!("{} is valid.", path.display());
+    } else {
+        for issue in &issues {
+            println!("{issue}");
+        }
+        let n = issues.len();
+        println!(
+            "{} has {n} problem{}.",
+            path.display(),
+            if n == 1 { "" } else { "s" }
+        );
+    }
+    Ok(if issues.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The single `*.tandem.json` in `dir`, or a clear error when there are none or several.
+fn find_project(dir: &Path) -> Result<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("cannot list {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".tandem.json"))
+        })
+        .collect();
+    found.sort();
+    match found.len() {
+        0 => bail!(
+            "no *.tandem.json file in this folder. Give the file, or create one with `tandemcut new <name>`"
+        ),
+        1 => Ok(found.remove(0)),
+        _ => {
+            let names: Vec<String> = found
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            bail!(
+                "several project files in this folder ({}); give the one to use",
+                names.join(", ")
+            )
+        }
+    }
 }
