@@ -1,0 +1,14 @@
+[package]
+name = "tandemcut-render"
+description = "The streaming render pipeline: a CPU reference path first, then the wgpu compositor, plus the audio mixer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

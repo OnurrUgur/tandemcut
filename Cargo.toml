@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Spikes are throwaway experiments with their own dependencies; build them on their own.
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OnurrUgur/tandemcut"
+publish = false
+
+[workspace.dependencies]
+tandemcut-core = { path = "crates/tandemcut-core" }
+tandemcut-media = { path = "crates/tandemcut-media" }
+tandemcut-render = { path = "crates/tandemcut-render" }
+tandemcut-ass = { path = "crates/tandemcut-ass" }
+tandemcut-whisper = { path = "crates/tandemcut-whisper" }
+tandemcut-mcp = { path = "crates/tandemcut-mcp" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

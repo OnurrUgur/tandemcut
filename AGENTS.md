@@ -1,0 +1,50 @@
+# Working on TandemCut (for AI agents and people)
+
+TandemCut is a video editor where a person on a timeline and an AI agent edit the same JSON project
+file. Read the README first, then the docs linked at the end of this file.
+
+## Build and test
+
+```sh
+cargo build                                        # all crates; the toolchain is pinned in rust-toolchain.toml
+cargo test                                         # all tests
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo deny check                                   # licenses and sources (install: cargo install --locked cargo-deny)
+cargo run -p tandemcut-cli -- --help               # the `tandemcut` binary
+```
+
+CI runs the same commands; the macOS job must be green before a merge.
+
+## Crates
+
+| Crate | What belongs there |
+|---|---|
+| `tandemcut-core` | Project model, validation, edit operations, change log, file lock |
+| `tandemcut-media` | FFmpeg wrapper: probe, decode, encode |
+| `tandemcut-render` | Render pipeline (CPU reference, then wgpu) and audio mixer |
+| `tandemcut-ass` | libass bindings |
+| `tandemcut-whisper` | whisper.cpp wrapper and model download |
+| `tandemcut-mcp` | MCP server (library, started by `tandemcut mcp`) |
+| `tandemcut-cli` | The `tandemcut` binary |
+| `tandemcut-app` | The GPUI desktop app |
+
+`spikes/` holds throwaway experiments (not workspace members); `bench/` holds benchmark scripts.
+
+## Rules
+
+- **Every project change goes through `tandemcut-core` operations.** The CLI, MCP server and app are
+  thin wrappers. Never write the project JSON from another crate.
+- **Keep unknown JSON fields.** A tool writes back fields it does not understand, unchanged.
+- **Licenses:** no GPL, AGPL or LGPL Rust dependencies. LGPL is allowed only for dynamically linked C
+  libraries (FFmpeg, FriBidi). `cargo deny check` enforces this.
+- **Never copy code from AGPL projects such as Cap or OpenChatCut.** Reading their design is fine.
+- **Small pull requests with tests**, one topic each, branched from `main`. Explain what you checked.
+- Record every important technical choice, with its reason, in `docs/decisions.md`. Ask the
+  maintainer before a big one.
+
+## Docs
+
+- [docs/decisions.md](docs/decisions.md): technical decisions and why (wins over the other docs)
+- [docs/project-format.md](docs/project-format.md): the project file format
+- [docs/v1-plan.md](docs/v1-plan.md): the 12-week plan and milestones
