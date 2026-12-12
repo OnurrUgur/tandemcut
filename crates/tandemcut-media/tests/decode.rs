@@ -274,7 +274,7 @@ fn make_1080p_with_sound(dir: &Path, name: &str, seconds: u32) -> std::path::Pat
 #[test]
 fn skipped_packets_of_another_stream_are_not_kept() {
     let Some(dir) = fixtures() else { return };
-    let path = make_1080p_with_sound(&dir, "short-1080p-aac.mp4", 20);
+    let path = make_1080p_with_sound(dir, "short-1080p-aac.mp4", 20);
     let growth = measure_audio(&path);
     assert!(growth < 15, "memory grew by {growth} MB");
 }
@@ -286,7 +286,7 @@ fn skipped_packets_of_another_stream_are_not_kept() {
 #[ignore = "makes and decodes ten minutes of 1080p; run with --ignored"]
 fn ten_minutes_of_1080p_decode_in_flat_memory() {
     let Some(dir) = fixtures() else { return };
-    let path = make_1080p_with_sound(&dir, "long-1080p-aac.mp4", 600);
+    let path = make_1080p_with_sound(dir, "long-1080p-aac.mp4", 600);
     measure(&path, PixelFormat::Nv12);
     let growth = measure_audio(&path);
     assert!(growth < 20, "audio: memory grew by {growth} MB");
