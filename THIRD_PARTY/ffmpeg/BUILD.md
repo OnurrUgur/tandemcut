@@ -58,4 +58,6 @@ scripts/build-ffmpeg-lgpl.sh
 PKG_CONFIG_PATH="$PWD/vendor/ffmpeg/9.1/lib/pkgconfig" cargo test --release -p tandemcut-media
 ```
 
-The libraries keep their absolute install path as their install name. The app bundle (issue #41) rewrites it with `install_name_tool` when it copies them into `Contents/Frameworks`.
+The libraries keep their absolute install path as their install name. The signed app bundle (issue #40) rewrites it with `install_name_tool` when it copies them into `Contents/Frameworks`.
+
+FFmpeg also embeds the configure line, including the absolute `--prefix`, in `libavutil` (`avutil_configuration()`). A build on a developer's machine therefore carries that machine's home path. Release libraries are built in CI (issue #40), where the path is the runner's.
