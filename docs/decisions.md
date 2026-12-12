@@ -10,7 +10,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D2 | Decode / encode | FFmpeg 9.x, LGPL build, dynamic, through `ffmpeg-next` | Accepted |
 | D3 | Composition | wgpu; FFmpeg filtergraph render as Demo 1 insurance only | Accepted |
 | D4 | Text and subtitles | libass with our own bindings | Accepted |
-| D5 | Speech to text | whisper.cpp, behind a thin wrapper | Accepted |
+| D5 | Speech to text | whisper.cpp 1.9.6 behind our own thin wrapper; `small`, DTW word times, our own VAD step | Accepted; spike passed on synthetic speech, real recordings pending |
 | D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | Accepted, spike in weeks 1–2 |
 | D7 | Sync between app and agent | `rev` + content hash + operation log with preconditions | Accepted |
 | D8 | Undo of agent changes | From the operation log, works across processes | Accepted |
@@ -70,6 +70,14 @@ As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFm
 **Decision.** whisper.cpp 1.9.6 (MIT, Metal and Core ML on Apple Silicon). We wrap it in our own thin crate. `whisper-rs` 0.16 (Unlicense) is a starting point, but it lags upstream. Models are downloaded on first use, never shipped in the repo.
 
 **Risk.** Word-level timestamps are still marked "experimental" upstream. We test them in week 2 on real talking-head clips. If they are not good enough, we align words with a separate forced-alignment step later; sentence-level captions still work.
+
+**Spike (2026-12-12, #11, [report](spikes/whisper.md)).** On synthetic speech in English and Turkish, `small` with DTW word times and a fixed 150 ms offset gives a median word-start error of 40–65 ms and a p90 of 97–151 ms, at 0.05–0.08× real time and under 600 MB. Plain token timestamps miss the 120 ms target. So the wrapper stays our own, pinned to 1.9.6:
+
+- Not `whisper-rs` 0.16: it ignores VAD without a warning (it calls `whisper_full_with_state`, which skips VAD), and it bundles whisper.cpp 1.8.3, which mis-times words after a silence.
+- Not a `whisper-cli` sidecar: one more binary to sign and ship, and no clean progress or cancel.
+- We run VAD ourselves and transcribe each speech block on its own, because 1.9.6 does not map DTW times back after its own VAD.
+
+The check on the maintainer's real recordings is still open on #11; it sets the final DTW offsets.
 
 ## D6. Desktop app and preview
 
