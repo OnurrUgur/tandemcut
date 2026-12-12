@@ -34,7 +34,11 @@ if [ ! -f "$TARBALL" ]; then
     curl -fL --retry 3 -o "$TARBALL.part" "$URL"
     mv "$TARBALL.part" "$TARBALL"
 fi
-echo "$SHA256  $TARBALL" | shasum -a 256 -c -
+if ! echo "$SHA256  $TARBALL" | shasum -a 256 -c -; then
+    rm -f "$TARBALL"
+    echo "The tarball does not match the pinned SHA-256; deleted it. Not building." >&2
+    exit 1
+fi
 
 rm -rf "$WORK/src"
 mkdir -p "$WORK/src"

@@ -107,6 +107,25 @@ fn ffmpeg_lines_tracing_does_not_want_are_dropped() {
     assert_eq!(captured.text(), "");
 }
 
+#[test]
+fn a_cut_long_line_does_not_swallow_the_next_one() {
+    tandemcut_media::init().unwrap();
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    let long = "x".repeat(1500);
+    tracing::subscriber::with_default(subscriber, || {
+        tandemcut_media::log_through_ffmpeg(ffmpeg::util::log::Level::Warning, &long);
+        tandemcut_media::log_through_ffmpeg(ffmpeg::util::log::Level::Error, "second line");
+    });
+    let text = captured.text();
+    assert!(text.contains("ERROR ffmpeg: second line"), "got: {text:?}");
+    assert_eq!(text.lines().count(), 2, "got: {text:?}");
+}
+
 /// A `tracing_subscriber` writer that keeps what it gets.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
