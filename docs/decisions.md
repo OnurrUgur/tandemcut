@@ -144,7 +144,7 @@ Rules:
 **Decision.**
 
 - Every edit is a named operation in `tandemcut-core`. The CLI and the MCP server are thin wrappers over the same operations, so the agent can do everything a person can.
-- MCP server with `rmcp` 3.13 (official Rust SDK, Apache-2.0), stdio transport.
+- MCP server with `rmcp` 3.13 (official Rust SDK, Apache-2.0), stdio transport, started by `tandemcut mcp`. Tool input schemas come from the `tandemcut-core` model types through `schemars`, so a new field reaches the agent without a second copy; no `rmcp` macros. One connection is one session, logged as `agent:<client name>`; edits default to the last revision the connection saw, so a skipped `base` cannot overwrite a person's change.
 - **Check without rendering:** `preview_frame(time, width ≤ 960)` returns a JPEG; `summary` returns a short text timeline. Claude Code shows tool images inline.
 - **Render with progress:** `render` runs as an MCP task where the client supports the tasks extension, with progress notifications. Always also `render_start` → job id and `render_status(job)` (percent, fps, time left, peak memory). Job state lives in a file next to the project, so the CLI can read it too. This covers clients without task support.
 

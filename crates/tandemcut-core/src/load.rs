@@ -215,3 +215,37 @@ fn json_path(serde_path: &str) -> String {
         format!("$.{serde_path}")
     }
 }
+
+/// The single `*.tandem.json` in `dir`, the project every tool uses when none is named. The error
+/// says what to do when there is none or there are several.
+pub fn find_project(dir: &Path) -> Result<PathBuf, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .map(|p| p.strip_prefix("./").map(Path::to_path_buf).unwrap_or(p))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".tandem.json"))
+        })
+        .collect();
+    found.sort();
+    match found.len() {
+        0 => Err(
+            "no *.tandem.json file in this folder. Give the file, or create one with `tandemcut new <name>`"
+                .to_owned(),
+        ),
+        1 => Ok(found.remove(0)),
+        _ => {
+            let names: Vec<String> = found
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            Err(format!(
+                "several project files in this folder ({}); give the one to use",
+                names.join(", ")
+            ))
+        }
+    }
+}

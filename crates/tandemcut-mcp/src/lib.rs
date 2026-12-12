@@ -1,2 +1,775 @@
-//! The MCP server (library, started by `tandemcut mcp`): every `tandemcut-core` operation as a
-//! tool, plus `summary`, `preview_frame` and render jobs. Built on `rmcp`. See decision D9.
+//! The TandemCut MCP server (D9): every `tandemcut-core` operation as a tool, plus `summary`,
+//! `get_project`, `history`, `undo` and `redo`, over stdio.
+//!
+//! One connection is one [`Session`]: its changes are logged as `agent:<client name>` (or
+//! `TANDEMCUT_ACTOR`) under one session ID, so `undo {"session": "this"}` takes back everything
+//! the agent did. Edits go through the same write protocol as the CLI and the app (D7), so a
+//! stale edit is a `CONFLICT` tool error that shows the other side's change, never an overwrite.
+//!
+//! Tool results stay small: a line or two of text for the model, and the same facts as
+//! `structuredContent` (`{"ok": true, ...}` or `{"ok": false, "error": {"code", "message", ...}}`).
+//! Media tools (`add_media`, `transcribe`, `preview_frame`, `contact_sheet`) come with the media
+//! and render crates.
+
+mod tools;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ErrorData, ServerHandler, ServiceExt};
+use serde_json::{Map, Value, json};
+use tandemcut_core::canonical::normalize_numbers;
+use tandemcut_core::summary::summarize;
+use tandemcut_core::{
+    Actor, ActorFilter, Applied, ApplyError, Change, Conflict, Issue, LoadError, Op, Preset,
+    Project, Selector, Session, history,
+};
+
+pub use tools::OP_TOOLS;
+
+/// Longest text `get_project` returns; past it, the agent should ask for one item or use
+/// `summary`, so one call cannot fill its context.
+pub const MAX_OUTPUT_CHARS: usize = 60_000;
+
+const INSTRUCTIONS: &str = "TandemCut edits a video project file (*.tandem.json) that a person \
+may be editing at the same time in the TandemCut app. Start with `summary`: it shows the tracks, \
+clips and captions with their IDs, and the current `rev`. Times in tool arguments are seconds. \
+Pass the `rev` you read as `base` on every edit. If the person changed the same thing since, the \
+edit fails with CONFLICT and shows their change: read the project again and decide again, rather \
+than redoing your edit over theirs. A locked track belongs to the person; ask before unlocking \
+it. Use `apply_batch` for several edits that belong together, so they undo as one. Your changes \
+are logged under your name; `undo {\"session\": \"this\"}` takes back everything you did.";
+
+/// Where the server finds its project and who it says made the changes.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The folder the server runs in: `new_project` creates files here, relative paths start
+    /// here, and without `project` the only `*.tandem.json` here is used.
+    pub dir: PathBuf,
+    /// The project file to work on. Default: the only `*.tandem.json` in `dir`.
+    pub project: Option<PathBuf>,
+    /// The author in the log. Default: `agent:<the client's name>`.
+    pub actor: Option<Actor>,
+}
+
+/// Serves the tools on stdin and stdout until the client disconnects.
+pub fn run_stdio(options: Options) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let service = Server::new(options).serve(rmcp::transport::stdio()).await?;
+        service.waiting().await?;
+        Ok(())
+    })
+}
+
+/// The MCP server. Cheap to clone; clones share one session.
+#[derive(Clone)]
+pub struct Server {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    tools: Vec<Tool>,
+    state: Mutex<State>,
+}
+
+impl Server {
+    pub fn new(options: Options) -> Server {
+        Server {
+            inner: Arc::new(Inner {
+                tools: tools::all(),
+                state: Mutex::new(State {
+                    dir: options.dir,
+                    path: options.project,
+                    actor: options.actor,
+                    session: None,
+                }),
+            }),
+        }
+    }
+}
+
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("tandemcut", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.inner.tools.clone()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.to_string();
+        if !self.inner.tools.iter().any(|t| t.name == name) {
+            return Err(ErrorData::invalid_params(
+                format!("unknown tool {name:?}"),
+                None,
+            ));
+        }
+        let args = request.arguments.unwrap_or_default();
+        let client = context.client_info().map(|info| info.name);
+        let inner = Arc::clone(&self.inner);
+        // Edits take the file lock and may wait for it, so they run off the async thread.
+        let result = tokio::task::spawn_blocking(move || {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.call(&name, args, client.as_deref())
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match result {
+            Ok(reply) => {
+                let mut result = CallToolResult::success(vec![ContentBlock::text(reply.text)]);
+                let mut data = Map::new();
+                data.insert("ok".into(), json!(true));
+                data.extend(reply.data);
+                result.structured_content = Some(Value::Object(data));
+                result
+            }
+            Err(failure) => {
+                let mut result = CallToolResult::error(vec![ContentBlock::text(failure.text)]);
+                result.structured_content = Some(json!({"ok": false, "error": failure.error}));
+                result
+            }
+        }
+        .into())
+    }
+}
+
+/// A successful tool call: text for the model and the same facts as structured content.
+struct Reply {
+    text: String,
+    data: Map<String, Value>,
+}
+
+impl Reply {
+    fn new(text: impl Into<String>) -> Reply {
+        Reply {
+            text: text.into(),
+            data: Map::new(),
+        }
+    }
+
+    fn with(mut self, key: &str, value: Value) -> Reply {
+        self.data.insert(key.to_owned(), value);
+        self
+    }
+}
+
+/// A failed tool call: `error` is `{"code", "message", ...}`; `text` explains it to the model.
+struct Failure {
+    text: String,
+    error: Value,
+}
+
+impl Failure {
+    fn new(code: &str, message: impl Into<String>) -> Failure {
+        let message = message.into();
+        Failure {
+            text: message.clone(),
+            error: json!({"code": code, "message": message}),
+        }
+    }
+
+    fn bad_input(message: impl Into<String>) -> Failure {
+        Failure::new("BAD_INPUT", message)
+    }
+}
+
+type Outcome = Result<Reply, Failure>;
+
+struct State {
+    dir: PathBuf,
+    path: Option<PathBuf>,
+    actor: Option<Actor>,
+    session: Option<Session>,
+}
+
+impl State {
+    fn call(&mut self, name: &str, args: Map<String, Value>, client: Option<&str>) -> Outcome {
+        let args = Args(args);
+        match name {
+            "apply_batch" => self.apply_batch(args, client),
+            "new_project" => self.new_project(&args),
+            "open_project" => self.open_project(&args, client),
+            "summary" => self.summary(client),
+            "get_project" => self.get_project(&args, client),
+            "validate" => self.validate(),
+            "history" => self.history(&args, client),
+            "undo" => self.undo(&args, client),
+            "redo" => self.take_back(client, "Redid", Session::redo),
+            op => self.edit(op, args, client),
+        }
+    }
+
+    /// The project file: the one opened or created, `--project`, or the only one in the folder.
+    fn path(&self) -> Result<PathBuf, Failure> {
+        if let Some(path) = &self.path {
+            return Ok(path.clone());
+        }
+        tandemcut_core::find_project(&self.dir).map_err(|e| {
+            Failure::new(
+                "NO_PROJECT",
+                format!("{e}. Call open_project with a file, or new_project to start one."),
+            )
+        })
+    }
+
+    fn session(&mut self, client: Option<&str>) -> Result<&mut Session, Failure> {
+        if self.session.is_none() {
+            let path = self.path()?;
+            let actor = self.actor.clone().unwrap_or_else(|| client_actor(client));
+            let session = Session::open(&path, actor).map_err(|e| apply_failure(e, None))?;
+            self.path = Some(path);
+            self.session = Some(session);
+        }
+        Ok(self.session.as_mut().expect("opened above"))
+    }
+
+    fn edit(&mut self, op: &str, args: Args, client: Option<&str>) -> Outcome {
+        let (op, base) = parse_op(op, args.0)?;
+        self.apply(vec![op], base, client)
+    }
+
+    fn apply_batch(&mut self, args: Args, client: Option<&str>) -> Outcome {
+        let base = args.base()?;
+        let Some(Value::Array(items)) = args.0.get("ops") else {
+            return Err(Failure::bad_input(
+                "ops must be a list of {\"op\": ..., \"args\": {...}}",
+            ));
+        };
+        if items.is_empty() {
+            return Err(Failure::bad_input("ops is empty; give at least one"));
+        }
+        let mut ops = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let at = |f: Failure| Failure::bad_input(format!("ops[{i}]: {}", f.text));
+            let name = item.get("op").and_then(Value::as_str).unwrap_or_default();
+            if !OP_TOOLS.contains(&name) {
+                return Err(at(Failure::bad_input(format!(
+                    "unknown op {name:?}; use one of the edit tool names, such as trim_clip"
+                ))));
+            }
+            let Some(Value::Object(op_args)) = item.get("args") else {
+                return Err(at(Failure::bad_input("args must be an object")));
+            };
+            if op_args.contains_key("base") {
+                return Err(at(Failure::bad_input(
+                    "give base once, next to ops, not inside each operation",
+                )));
+            }
+            ops.push(parse_op(name, op_args.clone()).map_err(at)?.0);
+        }
+        self.apply(ops, base, client)
+    }
+
+    fn apply(&mut self, ops: Vec<Op>, base: Option<u64>, client: Option<&str>) -> Outcome {
+        let session = self.session(client)?;
+        let base = base.unwrap_or(session.project().rev);
+        let path = session.path().to_owned();
+        let Applied { rev, created_ids } = session
+            .apply(ops, base)
+            .map_err(|e| apply_failure(e, Some((&path, false))))?;
+        let warnings = tandemcut_core::validate(session.project());
+        let mut text = format!("Done (rev {rev}).");
+        if !created_ids.is_empty() {
+            text.push_str(&format!(" Created {}.", created_ids.join(", ")));
+        }
+        for w in &warnings {
+            text.push_str(&format!("\nWarning: {w}"));
+        }
+        Ok(Reply::new(text)
+            .with("rev", json!(rev))
+            .with("created_ids", json!(created_ids))
+            .with("warnings", json!(warnings)))
+    }
+
+    fn new_project(&mut self, args: &Args) -> Outcome {
+        let name = args.string("name")?.unwrap_or_default();
+        let name = name.strip_suffix(".tandem.json").unwrap_or(&name);
+        if name.is_empty() {
+            return Err(Failure::bad_input("name cannot be empty"));
+        }
+        if name.contains(['/', '\\']) || name == "." || name == ".." {
+            return Err(Failure::bad_input(format!(
+                "{name:?} is not a plain name: projects are created in the folder the server \
+                 runs in ({})",
+                self.dir.display()
+            )));
+        }
+        let preset = match args.string("preset")?.as_deref() {
+            None | Some("vertical") => Preset::Vertical,
+            Some("horizontal") => Preset::Horizontal,
+            Some("square") => Preset::Square,
+            Some(other) => {
+                return Err(Failure::bad_input(format!(
+                    "unknown preset {other:?}; use vertical, horizontal or square"
+                )));
+            }
+        };
+        let fps = match args.0.get("fps") {
+            None | Some(Value::Null) => 30.0,
+            Some(v) => v
+                .as_f64()
+                .ok_or_else(|| Failure::bad_input("fps must be a number"))?,
+        };
+        let project = Project::new(preset, fps);
+        if let Some(issue) = tandemcut_core::validate(&project).first() {
+            return Err(Failure::bad_input(issue.to_string()));
+        }
+        let file = format!("{name}.tandem.json");
+        let path = self.dir.join(&file);
+        match tandemcut_core::write_new_file(&path, &project) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Failure::new(
+                    "EXISTS",
+                    format!(
+                        "{file} already exists; open it with open_project or pick another name"
+                    ),
+                ));
+            }
+            Err(e) => return Err(Failure::new("ERROR", format!("cannot write {file}: {e}"))),
+        }
+        self.path = Some(path);
+        self.session = None;
+        let (w, h) = preset.size();
+        Ok(Reply::new(format!(
+            "Created and opened {file} ({w}x{h}, {fps} fps, rev 0)."
+        ))
+        .with("path", json!(file))
+        .with("rev", json!(0)))
+    }
+
+    fn open_project(&mut self, args: &Args, client: Option<&str>) -> Outcome {
+        let Some(given) = args.string("path")? else {
+            return Err(Failure::bad_input("path is required"));
+        };
+        let path = self.dir.join(&given);
+        let (old_path, old_session) = (self.path.take(), self.session.take());
+        self.path = Some(path);
+        match self.session(client) {
+            Ok(session) => {
+                let rev = session.project().rev;
+                Ok(Reply::new(format!(
+                    "Opened {given} (rev {rev}). Call summary to see what is in it."
+                ))
+                .with("path", json!(given))
+                .with("rev", json!(rev)))
+            }
+            Err(failure) => {
+                self.path = old_path;
+                self.session = old_session;
+                Err(failure)
+            }
+        }
+    }
+
+    fn summary(&mut self, client: Option<&str>) -> Outcome {
+        let session = self.session(client)?;
+        session.reload().map_err(|e| apply_failure(e, None))?;
+        let path = session.path().to_owned();
+        let changes = history::read(&path)
+            .map_err(|e| Failure::new("ERROR", format!("cannot read the change log: {e}")))?;
+        let summary = summarize(session.project(), &changes);
+        let text = tandemcut_core::summary::text(&file_name(&path), &summary, "get_project");
+        Ok(Reply::new(text).with("rev", json!(session.project().rev)))
+    }
+
+    fn get_project(&mut self, args: &Args, client: Option<&str>) -> Outcome {
+        let id = args.string("id")?;
+        let session = self.session(client)?;
+        let project = session.reload().map_err(|e| apply_failure(e, None))?;
+        let rev = project.rev;
+        let text = match &id {
+            None => tandemcut_core::to_canonical_string(project),
+            Some(id) => {
+                let found = find_item(project, id).ok_or_else(|| {
+                    Failure::new(
+                        "NOT_FOUND",
+                        format!("no track, clip, caption, asset or marker has the ID {id:?}"),
+                    )
+                })?;
+                let mut out = Map::new();
+                out.insert("rev".into(), json!(rev));
+                out.extend(found);
+                serde_json::to_string_pretty(&Value::Object(out)).expect("JSON always serializes")
+            }
+        };
+        if text.len() > MAX_OUTPUT_CHARS {
+            return Err(Failure::new(
+                "TOO_LARGE",
+                format!(
+                    "that is {} characters, more than this tool returns at once ({MAX_OUTPUT_CHARS}). \
+                     Call summary for an overview, then get_project with the ID of one track or clip.",
+                    text.len()
+                ),
+            ));
+        }
+        Ok(Reply::new(text).with("rev", json!(rev)))
+    }
+
+    fn validate(&mut self) -> Outcome {
+        let path = self.path()?;
+        let file = file_name(&path);
+        let issues: Vec<Issue> = match tandemcut_core::read_file(&path) {
+            Ok(project) => tandemcut_core::validate(&project),
+            Err(LoadError::Io { source, .. }) => {
+                return Err(Failure::new(
+                    "ERROR",
+                    format!("cannot read {file}: {source}"),
+                ));
+            }
+            Err(e) => vec![e.to_issue()],
+        };
+        let text = if issues.is_empty() {
+            format!("{file} is valid.")
+        } else {
+            let mut lines: Vec<String> = issues.iter().map(ToString::to_string).collect();
+            lines.push(format!("{file} has {} problem(s).", issues.len()));
+            lines.join("\n")
+        };
+        Ok(Reply::new(text)
+            .with("valid", json!(issues.is_empty()))
+            .with("issues", json!(issues)))
+    }
+
+    fn history(&mut self, args: &Args, client: Option<&str>) -> Outcome {
+        let by = args.actor_filter("by")?;
+        let last = match args.0.get("last") {
+            None | Some(Value::Null) => 20,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .ok_or_else(|| Failure::bad_input("last must be a whole number from 1 to 100"))?
+                as usize,
+        };
+        let session = self.session(client)?;
+        let changes = history::read(session.path())
+            .map_err(|e| Failure::new("ERROR", format!("cannot read the change log: {e}")))?;
+        let mut shown: Vec<Change> = changes
+            .into_iter()
+            .filter(|c| by.as_ref().is_none_or(|f| f.matches(&c.by)))
+            .collect();
+        let skip = shown.len().saturating_sub(last);
+        shown.drain(..skip);
+        let mut lines = vec![format!(
+            "This connection's session: {} (undo {{\"session\": \"this\"}} takes back all of it).",
+            session.id()
+        )];
+        if shown.is_empty() {
+            lines.push("No changes logged yet.".to_owned());
+        }
+        lines.extend(shown.iter().map(change_line));
+        Ok(Reply::new(lines.join("\n"))
+            .with("session", json!(session.id()))
+            .with("changes", json!(shown)))
+    }
+
+    fn undo(&mut self, args: &Args, client: Option<&str>) -> Outcome {
+        let by = args.actor_filter("by")?;
+        let rev = match args.0.get("rev") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| Failure::bad_input("rev must be a revision number"))?,
+            ),
+        };
+        let wanted = args.string("session")?;
+        if [by.is_some(), rev.is_some(), wanted.is_some()]
+            .iter()
+            .filter(|&&given| given)
+            .count()
+            > 1
+        {
+            return Err(Failure::bad_input(
+                "give at most one of by, rev and session",
+            ));
+        }
+        let this = self.session(client)?.id().to_owned();
+        let selector = match (rev, wanted) {
+            (Some(rev), _) => Selector::Rev(rev),
+            (_, Some(s)) if s == "this" => Selector::Session(this),
+            (_, Some(s)) => Selector::Session(s),
+            _ => Selector::Last(by),
+        };
+        self.take_back(client, "Undid", |s| s.undo(selector))
+    }
+
+    fn take_back(
+        &mut self,
+        client: Option<&str>,
+        verb: &str,
+        run: impl FnOnce(&mut Session) -> Result<Applied, ApplyError>,
+    ) -> Outcome {
+        let session = self.session(client)?;
+        let path = session.path().to_owned();
+        let before = session.project().rev;
+        let applied = run(session).map_err(|e| apply_failure(e, Some((&path, true))))?;
+        let taken: Vec<Change> = history::read(&path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.rev > before)
+            .collect();
+        let mut lines = vec![format!("{verb} (rev {}):", applied.rev)];
+        lines.extend(taken.iter().map(change_line));
+        Ok(Reply::new(lines.join("\n"))
+            .with("rev", json!(applied.rev))
+            .with("changes", json!(taken)))
+    }
+}
+
+/// A tool's arguments.
+struct Args(Map<String, Value>);
+
+impl Args {
+    fn string(&self, key: &str) -> Result<Option<String>, Failure> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(Failure::bad_input(format!("{key} must be a string"))),
+        }
+    }
+
+    fn base(&self) -> Result<Option<u64>, Failure> {
+        match self.0.get("base") {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                Failure::bad_input("base must be the revision number (rev) you read")
+            }),
+        }
+    }
+
+    fn actor_filter(&self, key: &str) -> Result<Option<ActorFilter>, Failure> {
+        self.string(key)?
+            .map(|s| s.parse().map_err(Failure::bad_input))
+            .transpose()
+    }
+}
+
+/// An edit tool's arguments as an operation, and the `base` given with it.
+fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>), Failure> {
+    let base = Args(args.clone()).base()?;
+    args.remove("base");
+    if args.contains_key("prune") {
+        return Err(Failure::bad_input("prune is not an argument of this tool"));
+    }
+    let mut value = Value::Object(args);
+    normalize_numbers(&mut value);
+    let op =
+        Op::from_parts(name, &value).map_err(|e| Failure::bad_input(format!("{name}: {e}")))?;
+    Ok((op, base))
+}
+
+/// The author for a client that did not set one: `agent:<its name>`, in the characters the log
+/// allows.
+fn client_actor(client: Option<&str>) -> Actor {
+    let name: String = client
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter_map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                Some(c)
+            } else if c.is_whitespace() {
+                Some('-')
+            } else {
+                None
+            }
+        })
+        .collect();
+    Actor::Agent(if name.is_empty() {
+        "mcp".to_owned()
+    } else {
+        name
+    })
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |f| f.to_string_lossy().into_owned(),
+    )
+}
+
+/// `#18 12:04 agent:claude-code trimmed c_12 (out 10.2 → 9.4)`
+fn change_line(c: &Change) -> String {
+    let time = c.at.get(11..16).unwrap_or(&c.at);
+    let undone = if c.undone { "  (undone)" } else { "" };
+    format!("#{} {time} {} {}{undone}", c.rev, c.by, c.summary)
+}
+
+/// One track, clip, caption, asset or marker by ID, as `{"<kind>": item}`, with `"track"` for
+/// clips and captions.
+fn find_item(project: &Project, id: &str) -> Option<Map<String, Value>> {
+    let one = |kind: &str, item: Value, track: Option<&str>| {
+        let mut out = Map::new();
+        if let Some(track) = track {
+            out.insert("track".into(), json!(track));
+        }
+        out.insert(kind.to_owned(), item);
+        Some(out)
+    };
+    for track in &project.tracks {
+        if track.id == id {
+            return one("track", json!(track), None);
+        }
+        if let Some(clip) = track.clips.iter().flatten().find(|c| c.id == id) {
+            return one("clip", json!(clip), Some(&track.id));
+        }
+        if let Some(caption) = track.captions.iter().flatten().find(|c| c.id == id) {
+            return one("caption", json!(caption), Some(&track.id));
+        }
+    }
+    if let Some(asset) = project.assets.iter().find(|a| a.id == id) {
+        return one("asset", json!(asset), None);
+    }
+    if let Some(marker) = project.markers.iter().flatten().find(|m| m.id == id) {
+        return one("marker", json!(marker), None);
+    }
+    None
+}
+
+/// What a failed edit, undo or read tells the agent. `log` is the project and whether this was
+/// an undo or redo, for conflicts.
+fn apply_failure(e: ApplyError, log: Option<(&Path, bool)>) -> Failure {
+    match e {
+        ApplyError::Conflict(c) => conflict_failure(c, log),
+        ApplyError::Rejected {
+            op_index,
+            op,
+            error,
+        } => {
+            let mut text = error.message.clone();
+            if error.code == "TRACK_LOCKED" {
+                text.push_str(" The person locked it; ask them before unlocking it.");
+            }
+            Failure {
+                text,
+                error: json!({
+                    "code": error.code,
+                    "message": error.message,
+                    "op_index": op_index,
+                    "op": op,
+                }),
+            }
+        }
+        ApplyError::Invalid(issues) => issues_failure(
+            "INVALID",
+            "the change would make the project invalid; nothing was changed:",
+            issues,
+        ),
+        ApplyError::EditedInvalid(issues) => issues_failure(
+            "EDITED_INVALID",
+            "the file was edited directly and is now invalid; nothing was changed until it is \
+             fixed:",
+            issues,
+        ),
+        e @ ApplyError::BaseUnavailable { .. } => Failure::new(
+            "BASE_UNAVAILABLE",
+            format!("{e}. Call summary or get_project and pass the rev it shows as base."),
+        ),
+        ApplyError::NothingToUndo(message) => Failure::new("NOTHING_TO_UNDO", message),
+        e @ ApplyError::LockTimeout => Failure::new("LOCK_TIMEOUT", format!("{e}; try again")),
+        e => Failure::new("ERROR", e.to_string()),
+    }
+}
+
+fn issues_failure(code: &str, first: &str, issues: Vec<Issue>) -> Failure {
+    let mut lines = vec![first.to_owned()];
+    lines.extend(issues.iter().map(|i| format!("  {i}")));
+    Failure {
+        text: lines.join("\n"),
+        error: json!({"code": code, "message": first.trim_end_matches(':'), "issues": issues}),
+    }
+}
+
+fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
+    let undo = log.is_some_and(|(_, undo)| undo);
+    // The other side's changes in plain words, read from the whole log so undo records name
+    // what they undid.
+    let theirs_revs: Vec<u64> = c.theirs.iter().map(|r| r.rev).collect();
+    let all = log
+        .and_then(|(path, _)| history::read(path).ok())
+        .unwrap_or_else(|| history::changes(&c.theirs));
+    let theirs: Vec<Change> = all
+        .into_iter()
+        .filter(|ch| theirs_revs.contains(&ch.rev))
+        .collect();
+    let message = ApplyError::Conflict(c.clone()).to_string();
+    let mut lines = vec![if c.external_edit {
+        "CONFLICT: the file was edited directly since your revision, so what you read cannot be \
+         checked against it."
+            .to_owned()
+    } else if undo {
+        "CONFLICT: a later change touched the same things.".to_owned()
+    } else {
+        "CONFLICT: what this edit touches changed since your revision.".to_owned()
+    }];
+    for m in &c.mismatches {
+        lines.push(format!(
+            "  {}: {} {}, the file now has {}",
+            m.path,
+            if undo { "undo expects" } else { "you read" },
+            shown(&m.expected),
+            shown(&m.found)
+        ));
+    }
+    for ch in &theirs {
+        lines.push(format!("  changed by {}", change_line(ch)));
+    }
+    lines.push(if undo && !c.external_edit {
+        let revs: Vec<String> = theirs.iter().map(|ch| format!("#{}", ch.rev)).collect();
+        format!(
+            "Nothing was changed. Undo {} first, or keep both.",
+            if revs.is_empty() {
+                "the later change".to_owned()
+            } else {
+                revs.join(", ")
+            }
+        )
+    } else {
+        "Nothing was changed. Read the project again (summary or get_project), decide again \
+         with their change in mind, and pass the new rev as base."
+            .to_owned()
+    });
+    Failure {
+        text: lines.join("\n"),
+        error: json!({
+            "code": "CONFLICT",
+            "message": message,
+            "op_index": c.op_index,
+            "op": c.op,
+            "mismatches": c.mismatches,
+            "external_edit": c.external_edit,
+            "theirs": theirs,
+        }),
+    }
+}
+
+fn shown(v: &Value) -> String {
+    if v.is_null() {
+        "nothing".to_owned()
+    } else {
+        v.to_string()
+    }
+}

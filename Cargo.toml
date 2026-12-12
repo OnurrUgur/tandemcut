@@ -27,9 +27,12 @@ schemars = { version = "1.2", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 json-patch = "5"
+# MCP server (D9). No chrono (RUSTSEC-2026-0543) and no macros: tools are built from the core types.
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io"] }
 serde_path_to_error = "0.1"
 sha2 = "0.11"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "io-std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

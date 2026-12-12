@@ -186,3 +186,49 @@ fn help_has_examples() {
         assert!(stdout(&out).contains("Example"), "{cmd}: {}", stdout(&out));
     }
 }
+
+#[test]
+fn mcp_serves_tools_over_stdio_and_logs_the_env_actor() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = Scratch::new("mcp");
+    assert!(tandemcut(&dir.0, &["new", "film"]).status.success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tandemcut"))
+        .arg("mcp")
+        .current_dir(&dir.0)
+        .env("TANDEMCUT_ACTOR", "agent:stdio-test")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = |message: serde_json::Value| writeln!(stdin, "{message}").unwrap();
+    send(
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "someone", "version": "1"}}}),
+    );
+    send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    send(
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "add_track", "arguments": {"track": {"kind": "text"}}}}),
+    );
+    let mut reply = |id: u64| loop {
+        let line = lines.next().unwrap().unwrap();
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if message["id"] == id {
+            return message;
+        }
+    };
+    assert_eq!(reply(1)["result"]["serverInfo"]["name"], "tandemcut");
+    let added = reply(2);
+    assert_eq!(
+        added["result"]["structuredContent"]["created_ids"][0],
+        "t_1"
+    );
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let log = stdout(&tandemcut(&dir.0, &["log"]));
+    assert!(log.contains("agent:stdio-test added track t_1"), "{log}");
+}
