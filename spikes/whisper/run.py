@@ -2,6 +2,7 @@
 
     python3 -I run.py [clips/*.wav ...]
     DTW=1 python3 -I run.py      # whisper-cli with DTW token times instead; writes runs/matrix-dtw.json
+    PIPELINE=1 python3 -I run.py # whisper-rs, DTW, our own VAD blocks; writes runs/matrix-pipeline.json
 
 For every clip, model and VAD setting it runs both engines:
 - `whisper-rs` 0.16 (whisper.cpp 1.8.3) through `target/release/whisper-spike`,
@@ -52,6 +53,21 @@ def run_rs(model, wav, lang, vad, name):
         d = json.load(f)
     return {"transcribe_s": d["transcribe_s"], "load_s": d["load_ms"] / 1000, "peak_mb": d["peak_footprint_mb"],
             "cpu_percent": d["cpu_percent_of_one_core"], "words": d["words"], "text": d["text"]}
+
+
+def run_rs_pipeline(model, wav, lang, vad, name):
+    """`whisper-rs` with the recommended pipeline: DTW word times and, with `vad`, our own VAD
+    blocks (`--vad-blocks`), each block transcribed on its own."""
+    out = os.path.join(RUNS, name + ".json")
+    args = [RS, os.path.join(MODELS, MODEL_FILES[model]), wav, out, "--lang", lang, "--dtw", model]
+    if vad:
+        args += ["--vad-blocks", VAD]
+    subprocess.run(args, check=True, capture_output=True, timeout=1800)
+    with open(out) as f:
+        d = json.load(f)
+    return {"transcribe_s": d["transcribe_s"], "load_s": d["load_ms"] / 1000, "peak_mb": d["peak_footprint_mb"],
+            "cpu_percent": d["cpu_percent_of_one_core"], "words": d["words"], "text": d["text"],
+            "vad_blocks": d["vad_blocks"]}
 
 
 def run_cli(model, wav, lang, vad, name):
@@ -130,6 +146,8 @@ def main():
                 engines = [("whisper-rs", run_rs), ("whisper-cli", run_cli)]
                 if os.environ.get("DTW"):
                     engines = [("whisper-cli-dtw", run_cli_dtw)]
+                if os.environ.get("PIPELINE"):
+                    engines = [("whisper-rs-dtw", run_rs_pipeline)]
                 for engine, fn in engines:
                     name = "%s-%s-%s-%s" % (os.path.basename(wav)[:-4], model, "vad" if vad else "novad", engine)
                     r = fn(model, wav, lang, vad, name)
@@ -139,6 +157,8 @@ def main():
                     print("%-38s %5.2fx  %6.0f MB  %4d words" % (name, r["real_time_factor"], r["peak_mb"] or -1,
                                                                  len(r["words"])), flush=True)
     out = "matrix-dtw.json" if os.environ.get("DTW") else "matrix.json"
+    if os.environ.get("PIPELINE"):
+        out = "matrix-pipeline.json"
     with open(os.path.join(RUNS, out), "w") as f:
         json.dump(results, f, indent=1, ensure_ascii=False)
 

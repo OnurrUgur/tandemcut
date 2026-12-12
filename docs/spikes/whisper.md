@@ -4,18 +4,24 @@ Issue #11, decision D5. Code: [`spikes/whisper/`](../../spikes/whisper/). Measur
 
 ## Result
 
-**With the `small` model, all three pass criteria hold on synthetic speech. The word timing passes only with whisper.cpp's DTW timestamps and a fixed offset; the plain token timestamps fail.** On five clips (English, Turkish, fast Turkish, Turkish over music, two English speakers), DTW gives a median start error of 40–65 ms and a p90 of 97–151 ms once a constant 150 ms lag is taken off. `small` runs at 0.05–0.08× real time and peaks under 600 MB.
+**With the `small` model, all three pass criteria hold on synthetic speech. The word timing passes only with whisper.cpp's DTW timestamps and a fixed offset; the plain token timestamps fail.** The recommended setup is:
+
+- `whisper-rs` 0.16;
+- DTW word times;
+- our own VAD step that transcribes each speech block on its own.
+
+Across six clips (English, Turkish, fast Turkish, Turkish over music, two English speakers, Turkish after 20 s of silence), this setup gives a median start error of 43–65 ms and a p90 of 96–166 ms, once a constant lag of about 150 ms is taken off. It runs at 0.08–0.13× real time and peaks under 600 MB.
 
 The speech is from the macOS synthesizer, which reports the exact start of each word. Real speech is harder, so these errors are a lower bound. The check on the maintainer's recordings is still open (see [What is left](#what-is-left)).
 
-**Recommendation:** our own thin wrapper over whisper.cpp 1.9.6, not `whisper-rs` and not a `whisper-cli` sidecar. Default `small`, DTW timestamps with a per-model offset, and our own VAD step that cuts the audio into speech blocks. The reasons are in [Findings](#findings).
+**Recommendation:** the `tandemcut-whisper` crate wraps `whisper-rs` 0.16, which bundles whisper.cpp 1.8.3. We don't need our own bindings or a `whisper-cli` sidecar. `whisper-rs` has the VAD and DTW calls the setup needs, and DTW timing measured the same on 1.8.3, 1.8.4 and 1.9.6. Two traps need care; see [Decision](#decision).
 
 | Pass criterion (`small`, M1 Pro) | Target | Result |
 |---|---|---|
-| Median word-start error | ≤ 120 ms | **40–65 ms** with DTW and the offset (per clip). Token timestamps: 85–195 ms, over the limit on 4 of 5 clips with either engine |
-| p90 word-start error | ≤ 300 ms | **97–151 ms** with DTW and the offset. Token timestamps: 191–457 ms |
-| Speed | ≤ 0.3× real time | **0.05–0.08×** with DTW (a minute of audio in 3–5 s); 0.04–0.07× without |
-| Peak memory | < 1.5 GB | **552–594 MB** with DTW; 509–546 MB without |
+| Median word-start error | ≤ 120 ms | **43–65 ms** with DTW and the offset, per clip. Token timestamps: 85–195 ms, over the limit on 4 of 5 clips with either engine |
+| p90 word-start error | ≤ 300 ms | **96–166 ms** with DTW and the offset. Token timestamps: 191–457 ms |
+| Speed | ≤ 0.3× real time | **0.08–0.13×** (a minute of audio in 5–8 s). `whisper-cli` 1.9.6 with DTW: 0.05–0.08× |
+| Peak memory | < 1.5 GB | **540–572 MB** |
 
 ## Machine
 
@@ -23,12 +29,12 @@ The speech is from the macOS synthesizer, which reports the exact start of each 
 |---|---|
 | Computer | MacBook Pro, Apple M1 Pro (6 performance + 2 efficiency cores), 16 GB |
 | System | macOS 27.2.1, on AC power |
-| Engines | `whisper-rs` **0.16.0** (bundles whisper.cpp **1.8.3**), Metal, flash attention on. `whisper-cli` from whisper.cpp **1.9.6** (`96ec4d9`), Metal and Accelerate, built with cmake 4.5.1 |
+| Engines | `whisper-rs` **0.16.0** (bundles whisper.cpp **1.8.3**), Metal. `whisper-cli` from whisper.cpp **1.9.6** (`96ec4d9`), Metal and Accelerate, built with cmake 4.5.1. Homebrew's `whisper-cli` 1.8.4 for cross-checks |
 | Models | `base` q5_1 (57 MB), `small` q5_1 (181 MB), `medium` q5_0 (514 MB), multilingual; Silero VAD v5.1.2. Core ML and q8 were not tried |
-| Settings | 4 threads, beam search 5, language given (`en` or `tr`), split on word, one word per segment |
+| Settings | 4 threads, beam search 5, language given (`en` or `tr`). Token timestamps: split on word, one word per segment, flash attention on. DTW: the model's preset, flash attention off |
 | Toolchain | Rust 1.100.0, release build; Swift 6.4.2 for the answer keys |
 
-Every run is its own process, one at a time, with nothing else heavy running.
+Every run is its own process, one at a time. The speed numbers come from runs with nothing else heavy on the machine.
 
 ## Method
 
@@ -41,6 +47,8 @@ Every run is its own process, one at a time, with nothing else heavy running.
 | `tr-fast` | the Turkish text spoken fast (rate 0.62) | 53.3 s | 164 of 164 |
 | `tr-music` | `tr` with a synthetic music bed (chords, a pulse, noise) 10 dB under the voice | 88.5 s | 164 of 164 |
 | `en-two` | English, a woman and a man taking turns by sentence | 70.4 s | 228 of 231 |
+| `tr-silence` | 20 s of silence, then `tr-fast` | 73.3 s | 164 of 164 |
+| `tr-pauses` | `tr-fast` with 4 s of silence before every third sentence | 73.3 s | 164 of 164 |
 
 **Answer key.** `AVSpeechSynthesizer` reports a marker for each word with its position in the audio it generates. That gives the exact start of every word, not 50 hand-labelled ones. Two things had to be measured first:
 
@@ -49,27 +57,40 @@ Every run is its own process, one at a time, with nothing else heavy running.
 
 As a check, for words that follow a pause, the audio's energy rises a median of 10 ms (English) and 20 ms (Turkish) after the marker. So the markers sit at the real onsets.
 
-**Scoring.** `score.py` matches whisper's words to the answer key in order (case, punctuation and Turkish i/ı ignored) and measures `whisper start − true start` for every matched word. It reports the median and p90 of the absolute error, the mean signed error (positive means whisper is late), and how many of the key's words were matched. The match count also gives a rough idea of how well the text was recognized.
+**Scoring.** `score.py` matches whisper's words to the answer key in order, ignoring case, punctuation and Turkish i/ı. For every matched word it measures `whisper start − true start`. It reports:
 
-**Offset.** DTW times lag the true start by a nearly constant amount. To judge an offset fairly, each clip is corrected with the median signed error of the same setup on the other four clips, never with its own data.
+- the median and p90 of the absolute error;
+- the mean signed error (positive means whisper is late);
+- how many of the key's words were matched. This also gives a rough idea of how well the text was recognized.
+
+**Offset.** DTW times lag the true start by a nearly constant amount. To judge an offset fairly, each clip is corrected with the median signed error of the same setup on the other clips, never with its own data. `tr-silence` and `tr-fast` share their audio, so neither is used for the other.
+
+The clips are still not fully independent: `tr-music` and `tr-fast` reuse the `tr` text and voice, and `en-two` reuses the `en` voice for half its sentences. The offsets agree across both languages and all three voices (130–164 ms for `small`), so the effect is small, but the real recordings must confirm them.
+
+**What is not scored.** Only words that whisper got right are timed. Misrecognized words (4–11 of 164 in Turkish with `small`) and made-up words are left out, and they are likely the hardest ones to time. The "words recognized" table shows how many were left out.
 
 ## Numbers
 
-### Word start error with DTW timestamps (`whisper-cli` 1.9.6, VAD off)
+### Recommended setup: `whisper-rs`, DTW, own VAD blocks
 
-Median / p90 in ms after the leave-one-out offset; the offset learned is in brackets.
+Median / p90 in ms after the leave-one-out offset; the offset learned is in brackets. Every clip came out as one VAD block (pauses under 2 s are merged), except `tr-pauses` below.
 
 | Clip | `base` | `small` | `medium` |
 |---|---|---|---|
-| `en` | 72 / 172 (+163) | **65 / 139** (+152) | 79 / 172 (+290) |
-| `tr` | 55 / 188 (+150) | **40 / 125** (+141) | 80 / 232 (+263) |
+| `en` | 65 / 187 (+149) | **56 / 153** (+137) | 65 / 196 (+264) |
+| `tr` | 58 / 197 (+141) | **43 / 136** (+130) | 94 / 246 (+247) |
 | `tr-fast` | 69 / 120 (+180) | **65 / 97** (+164) | 101 / 161 (+303) |
-| `tr-music` | 59 / 242 (+151) | **42 / 132** (+141) | 72 / 241 (+264) |
-| `en-two` | 73 / 185 (+163) | **57 / 151** (+152) | 75 / 185 (+290) |
+| `tr-music` | 61 / 238 (+143) | **48 / 143** (+130) | 87 / 251 (+247) |
+| `en-two` | 68 / 199 (+148) | **54 / 166** (+136) | 62 / 209 (+264) |
+| `tr-silence` | 64 / 116 (+180) | **64 / 96** (+164) | 102 / 161 (+303) |
 
-Without the offset, DTW with `small` gives medians of 101–176 ms and p90s of 168–303 ms, with a mean lag of 111–191 ms.
+Without the offset, `small` gives medians of 101–176 ms and p90s of 168–303 ms, with a mean lag of 111–191 ms.
 
-### Word start error with token timestamps (VAD off, no offset)
+**Several blocks.** `tr-pauses` came out as 6 VAD blocks. With `small` and the 164 ms offset, the error is 66 / 100 ms and 153 of 164 words are matched. That is the same as without VAD (64 / 97 ms, 153 words), so cutting into blocks lost nothing here.
+
+**Same timing in every version.** With `small`, the raw DTW numbers through `whisper-rs` (1.8.3) equal those of `whisper-cli` 1.9.6 to the millisecond on all five shared clips; for example, `en` is 148 / 291 ms raw in both. With `base` and `medium` they differ by at most 2 ms. Homebrew's 1.8.4 scores `tr` the same too (40 / 125 ms with the offset).
+
+### Token timestamps (VAD off, no offset)
 
 Median / p90 in ms. A constant offset does not help these: the lag changes sign from clip to clip.
 
@@ -89,65 +110,86 @@ Median / p90 in ms. A constant offset does not help these: the lag changes sign 
 | `small` | 228 / 228 | 158 / 164 | 153–155 / 164 | 152–153 / 164 |
 | `medium` | 228 / 228 | 160 / 164 | 157 / 164 | 158–159 / 164 |
 
-### Speed and memory (all five clips, VAD off)
+### Speed and memory
 
-| Model | Engine | Real-time factor | Peak memory | Model load | CPU (one core = 100%) |
+| Model | Engine and timestamps | Real-time factor | Peak memory | Model load | CPU (one core = 100%) |
 |---|---|---|---|---|---|
-| `base` | `whisper-rs` | 0.022–0.034× | 250–260 MB | 0.10 s | 78–81% |
-| `base` | `whisper-cli` | 0.022–0.034× | 272–283 MB | 0.04 s | 86–90% |
-| `small` | `whisper-rs` | 0.041–0.063× | 509–515 MB | 0.15 s | 44–47% |
-| `small` | `whisper-cli` | 0.042–0.063× | 533–538 MB | 0.08 s | 51–55% |
-| `small` | `whisper-cli`, DTW | **0.051–0.080×** | **552–583 MB** | 0.08 s | – |
-| `medium` | `whisper-rs` | 0.094–0.137× | 1,152–1,161 MB | 0.27 s | 22–25% |
-| `medium` | `whisper-cli` | 0.099–0.145× | 1,176–1,181 MB | 0.19 s | 28–31% |
+| `base` | `whisper-rs`, token | 0.022–0.034× | 250–260 MB | 0.10 s | 78–81% |
+| `base` | `whisper-cli`, token | 0.022–0.034× | 272–283 MB | 0.04 s | 86–90% |
+| `small` | `whisper-rs`, token | 0.041–0.063× | 509–515 MB | 0.15 s | 44–47% |
+| `small` | `whisper-cli`, token | 0.042–0.063× | 533–538 MB | 0.08 s | 51–55% |
+| `small` | **`whisper-rs`, DTW, VAD blocks** | **0.078–0.128×** | **540–572 MB** | 0.15 s | 46–48% |
+| `small` | `whisper-cli`, DTW | 0.051–0.080× | 552–583 MB | 0.08 s | – |
+| `medium` | `whisper-rs`, token | 0.094–0.137× | 1,152–1,161 MB | 0.27 s | 22–25% |
+| `medium` | `whisper-cli`, token | 0.099–0.145× | 1,176–1,181 MB | 0.19 s | 28–31% |
 | `medium` | `whisper-cli`, DTW | 0.120–0.172× | 1,189–1,206 MB | 0.19 s | – |
 
-The two engines are equally fast: both run the same Metal kernels. In `whisper-cli`, VAD changes the time by −0.004 to +0.006× and adds 3–12 MB. DTW takes 18–43% longer, because it needs flash attention off.
+With token timestamps the two engines are equally fast: both run the same Metal kernels. DTW needs flash attention off. That costs 18–43% in 1.9.6, and about twice the time in 1.8.3. The slowest clip is `tr-fast`, which has the most words per second. In `whisper-cli`, VAD changes the time by −0.004 to +0.006× and adds 3–12 MB.
 
 ## Findings
 
-### 1. `whisper-rs` runs without VAD, whatever its settings say
+### 1. `whisper-rs`'s VAD setting does nothing
 
-whisper.cpp applies VAD only inside `whisper_full()` and `whisper_full_parallel()`, which use the context's own state. `whisper_full_with_state()` skips it, in 1.8.3 and in 1.9.6. `whisper-rs` 0.16 always calls `whisper_full_with_state()` (`WhisperState::full`), so `enable_vad(true)` does nothing: every VAD-on run above gave exactly the same words and times as VAD off. Nothing warns about it.
+whisper.cpp applies VAD only inside `whisper_full()` and `whisper_full_parallel()`, which use the context's own state. `whisper_full_with_state()` skips it, in 1.8.3 and in 1.9.6. `whisper-rs` 0.16 always calls `whisper_full_with_state()` (`WhisperState::full`), so `FullParams::enable_vad(true)` does nothing: every VAD-on run gave exactly the same words and times as VAD off, and nothing warns about it. `whisper-rs`'s separate VAD API (`WhisperVadContext`) does work, and the recommended setup uses that.
 
-### 2. `whisper-rs` is pinned to whisper.cpp 1.8.3, which mis-times words after a silence
+### 2. Token timestamps mis-time words after a long silence, in every version
 
-`whisper-rs-sys` 0.15 copies its bundled whisper.cpp 1.8.3 in its build script, with no way to point it at another version. On the `tr-fast` clip after 20 s of silence, 1.8.3 (and Homebrew's 1.8.4) put the first word at 0.0 s instead of 20.0 s and spread the next words across the silence (`videoyu` at 5.9 s, `keseceğimizi` at 14.4 s). 1.9.6 places it at 19.9 s. With working VAD, both versions get it right (20.0 s).
+On `tr-silence` with token timestamps and no VAD, the first word comes out at 0.0 s instead of 20.0 s, and the next words are spread across the silence:
 
-### 3. Without VAD, 1.9.6 makes up text in silence
+| Engine, model | First words (start in s) |
+|---|---|
+| `whisper-rs` (1.8.3), `base` | Bu 0.0, gün 0.19, size 0.57 … videoyu 5.94, nasıl 10.47, keseceğimizi 14.36 |
+| `whisper-cli` 1.8.4, `small` | Bugün 0.0, size 2.95, ağır 4.92, bir 7.87 |
+| `whisper-cli` 1.9.6, `small` | Bugün 0.0, size 2.77, ağır 4.99, bir 7.20 |
 
-On the same clip, 1.9.6 without VAD wrote `[...müzik çalıyor...]` ("music playing") over the 20 s of silence. With VAD it wrote nothing there. Talking-head footage has pauses, so VAD stays on.
+DTW puts the first word at 20.1 s in 1.8.3, 1.8.4 and 1.9.6, and so does working VAD. (1.9.6 with `base` got 19.9 s, but only because it filled the silence with made-up text; see finding 3.) So this argues for DTW and VAD, not for one version over another.
 
-### 4. DTW timestamps break when VAD is on
+### 3. Without VAD, Whisper can make up text in silence
 
-whisper.cpp maps segment and token times back to the original timeline after VAD, but not the DTW times (`t_dtw`). With VAD on, DTW times run early by up to 2.6 s and drift further with every removed pause (mean −0.3 to −1.1 s in the runs). This is an upstream bug in 1.9.6.
+On the same clip, 1.9.6 with `base` and no VAD wrote `[...müzik çalıyor...]` ("music playing") over the 20 s of silence. `small` did not in this test, and 1.8.4 with `base` did not either, so it depends on the model and the run. With our VAD blocks, nothing is written there, and `small` matches 160 words of 164 instead of 152 without VAD. Talking-head footage has pauses, so VAD stays on.
 
-**Workaround, tested:** run VAD ourselves, transcribe each speech block on its own, and add the block's start. On the 20 s silence clip, with one block from 19.77 s to 73.19 s, `small` with DTW put the first word at 20.09 s and matched 160 of 164 words, with a median error of 54 ms and a p90 of 89 ms after the `small` offset. No text was made up.
+### 4. whisper.cpp's own VAD breaks DTW times
+
+whisper.cpp maps segment and token times back to the original timeline after its VAD, but not the DTW times (`t_dtw`). With VAD on in `whisper-cli` 1.9.6, DTW times run early by up to 2.6 s, and they drift further with every removed pause (mean −0.3 to −1.1 s in the runs). This is an upstream bug.
+
+Running VAD ourselves avoids it: each speech block is transcribed on its own, and the block's start is added. This is the recommended setup above.
 
 ### 5. DTW lags by a near-constant amount that depends on the model
 
-The lag is about 150 ms for `small` (141–164 ms across clips), 150–180 ms for `base` and 260–300 ms for `medium`. Taking it off leaves errors well inside the target. Token timestamps lag by −150 to +190 ms depending on the clip, so no fixed offset fixes them. DTW also needs flash attention off: with it on, whisper.cpp 1.9.6 returns `t_dtw = -1` for every token without a warning.
+The lag is about 150 ms for `small` (130–164 ms across clips), 140–180 ms for `base`, and 245–305 ms for `medium`. Taking it off leaves errors well inside the target. Token timestamps lag by −150 to +190 ms depending on the clip, so no fixed offset fixes them.
+
+DTW needs flash attention off. With it on, whisper.cpp logs `dtw_token_timestamps is not supported with flash_attn - disabling` and returns `t_dtw = -1` for every token. That warning is easy to miss: `whisper-rs` drops whisper.cpp's log unless a logger is installed, and `whisper-cli` prints it among the load messages.
 
 ### 6. `medium` is not better at timing
 
-`medium` recognizes 2–7 more Turkish words than `small`, but its DTW timing is a little worse and it uses twice the memory and time. `base` misses 14–29 of the 164 Turkish words. `small` is the default.
+`medium` recognizes 2–7 more Turkish words than `small`, but its DTW timing is worse (median 62–102 ms against 43–65 ms), and it uses twice the memory and time. `base` misses 14–29 of the 164 Turkish words. `small` is the default.
 
 ## Decision
 
-**D5 stays as decided: our own thin wrapper around whisper.cpp, now pinned to 1.9.6.** The `tandemcut-whisper` crate (#15) should:
+**D5 stays as decided: our own thin crate around whisper.cpp. It is built on `whisper-rs` 0.16, so we write no bindings of our own.** The `tandemcut-whisper` crate (#15) should:
 
-1. Build whisper.cpp 1.9.6 from source with cmake (Metal on, Core ML off), with bindings to `whisper.h` only.
-2. Run VAD itself with whisper.cpp's VAD API (`whisper_vad_segments_from_samples`), merge speech segments less than about 2 s apart into blocks, and pad each block by 0.2 s.
-3. Transcribe each block with DTW on (`dtw_aheads_preset` for the model), flash attention off, beam 5, language from the project or auto. Take each word's start from its first token's `t_dtw`, minus the model's offset, plus the block's start.
-4. Use `small` by default, with offsets of 150 ms for `small`, 165 ms for `base` and 280 ms for `medium`, until the real recordings refine them.
+1. **Depend on `whisper-rs` 0.16** with the `metal` feature. It bundles whisper.cpp 1.8.3 (MIT) and is Unlicense, both on our allow-list.
+2. **Run VAD itself.** Use `WhisperVadContext::segments_from_samples` with Silero v5.1.2. Merge segments less than 2 s apart into blocks, and pad each block by 0.2 s; these are starting values. **Never** use `FullParams::enable_vad`: it does nothing (finding 1).
+3. **Transcribe each block on its own** with DTW: `DtwParameters` with the model's preset, flash attention off, beam 5, the language from the project or `auto`. A word starts at its first token's `t_dtw`, minus the model's offset, plus the block's start.
+4. **Default to `small`.** Use offsets of 150 ms for `small`, 155 ms for `base` and 270 ms for `medium` until the real recordings refine them.
+5. **Route whisper.cpp's log into ours,** through `whisper-rs`'s `log_backend` feature, so warnings like the flash-attention one (finding 5) are seen.
+
+The spike's `whisper-spike --dtw small --vad-blocks <vad model>` is this setup; the VAD blocks and the DTW words take about 85 lines (`spikes/whisper/src/main.rs`).
 
 Why not the others:
 
-- **`whisper-rs` 0.16:** VAD silently does nothing (finding 1), it is pinned to 1.8.3 with the silence bug (finding 2), and it cannot be moved to 1.9.6 without forking `whisper-rs-sys`. It is a good reference for the bindings.
-- **`whisper-cli` sidecar:** it works, but it is one more binary to sign and ship (#40). Progress would come from parsing its log, and the DTW and VAD bug (finding 4) still needs our own VAD step, which means cutting temporary files. In-process, we get a progress callback and can stop a job cleanly.
+- **Our own bindings to whisper.cpp 1.9.6:** they would give the same timing. The only gain measured is speed (DTW in 1.9.6 takes about 35% less time), and every setup is already far below the limit. If `whisper-rs` falls behind on something we need, the crate's API stays the same and only its insides change.
+- **A `whisper-cli` sidecar:** it is one more binary to sign and ship (#40). Progress would come from parsing its log, and its built-in VAD breaks DTW (finding 4), so it would still need our own VAD step with temporary files. In-process, we get a progress callback and can stop a job cleanly.
 
 ## What is left
 
-- **Real recordings (#11 stays open).** Five clips of 1–2 minutes recorded by the maintainer, as the issue asks: English, Turkish, a fast speaker, music under the voice, two speakers. Label about 50 word starts each, and score them with `score.py` (it takes any answer key in the same format). This confirms the error numbers and the DTW offsets on real voices. Synthetic speech is clean and regular, so expect larger errors.
-- **Upstream:** finding 4 (DTW times not remapped after VAD) and finding 1 (VAD ignored by `whisper_full_with_state`) are worth reporting to whisper.cpp.
-- **Not measured:** Core ML encoder, q8 models, `large-v3-turbo`, language detection (`auto`), and audio longer than 90 s. #15 handles long sources in 10-minute chunks.
+- **Real recordings (#11 stays open).** The issue asks for five clips of 1–2 minutes recorded by the maintainer: English, Turkish, a fast speaker, music under the voice, two speakers. Label about 50 word starts in each, and score them with `score.py`, which takes any answer key in the same format. This confirms the error numbers and the DTW offsets on real voices. Synthetic speech is clean and regular, so expect larger errors.
+- **For #15, not measured here:**
+  - language detection (`auto`);
+  - sources longer than 90 s, and memory for a 30-minute source;
+  - word end times;
+  - context lost between VAD blocks on real speech (none was lost on `tr-pauses`);
+  - Core ML, q8 models and `large-v3-turbo`.
+- **Upstream.** Two issues are worth reporting to whisper.cpp:
+  - DTW times are not mapped back after VAD (finding 4);
+  - `whisper_full_with_state` ignores the VAD setting (finding 1).

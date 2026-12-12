@@ -8,6 +8,8 @@ Writes clips/<name>.wav (16 kHz mono) and clips/<name>.truth.json for:
 - tr-fast   the Turkish text spoken fast
 - tr-music  the Turkish text with a synthetic music bed 10 dB under the voice
 - en-two    English, two voices taking turns sentence by sentence (a man and a woman)
+- tr-silence  20 s of silence, then tr-fast: word times after a long pause, made-up text in silence
+- tr-pauses   tr-fast with 4 s of silence before every third sentence: several VAD blocks
 
 Word times come from the speech synthesizer's own word markers (tts_truth.swift), so they are
 exact for this audio. Synthetic speech is cleaner than a real person: errors measured on these
@@ -88,6 +90,30 @@ def write(name, samples, words, text_words):
     print("%-9s %6.1f s  %3d of %3d words timed" % (name, len(samples) / RATE, len(words), text_words))
 
 
+def silence_then(samples, words, text_words, seconds=20):
+    """Writes tr-silence: `seconds` of silence, then the given clip."""
+    pad = array.array("h", [0]) * (seconds * RATE)
+    write("tr-silence", pad + samples, [(w, t + seconds) for w, t in words], text_words)
+
+
+def with_pauses(samples, words, text_words, every=3, seconds=4):
+    """Writes tr-pauses: `seconds` of silence before every `every`-th sentence. A sentence starts
+    at a word after one that ends in . ! or ?; the cut goes 0.1 s before it, inside the gap
+    between sentences."""
+    starts = [t for (prev, _), (_, t) in zip(words, words[1:]) if prev[-1] in ".!?"]
+    cuts = [int((t - 0.1) * RATE) for t in starts[every - 1::every]]
+    pad = array.array("h", [0]) * (seconds * RATE)
+    out, last, shifted = array.array("h"), 0, []
+    for cut in cuts:
+        out.extend(samples[last:cut])
+        out.extend(pad)
+        last = cut
+    out.extend(samples[last:])
+    for w, t in words:
+        shifted.append((w, t + seconds * sum(1 for c in cuts if c / RATE < t)))
+    write("tr-pauses", out, shifted, text_words)
+
+
 def music_bed(n):
     """A synthetic stand-in for music: changing chords, a pulse and a little noise."""
     rnd = random.Random(11)
@@ -118,6 +144,8 @@ def main():
     speech, words = s, w
     s, w, _ = speak_text(["Yelda"], tr, "tr-fast", rate=0.62)
     write("tr-fast", s, w, len(tr.split()))
+    silence_then(s, w, len(tr.split()))
+    with_pauses(s, w, len(tr.split()))
 
     bed = music_bed(len(speech))
     gain = rms(speech) / rms(bed) * 10 ** (-10 / 20)

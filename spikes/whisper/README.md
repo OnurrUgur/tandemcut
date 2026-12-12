@@ -8,16 +8,18 @@ It is not a workspace member. It has its own `Cargo.toml` and lockfile; build it
 
 | File | What it does |
 |---|---|
-| `src/main.rs` | `whisper-spike`: transcribes a 16 kHz mono WAV through `whisper-rs` 0.16 (Metal) and writes the words with their start times, the speed and the peak memory as JSON. |
+| `src/main.rs` | `whisper-spike`: transcribes a 16 kHz mono WAV through `whisper-rs` 0.16 (Metal) and writes the words with their start times, the speed and the peak memory as JSON. `--dtw` and `--vad-blocks` run the recommended pipeline. |
 | `tts_truth.swift` | Speaks a text with a macOS voice and writes the audio plus the exact start of every word, from the synthesizer's own word markers. |
-| `make_clips.py` | Makes the five test clips and their answer keys with `tts_truth.swift`. |
-| `run.py` | Runs every clip through both engines, three models, VAD on and off, each in its own process. |
+| `make_clips.py` | Makes the six test clips and their answer keys with `tts_truth.swift`. |
+| `run.py` | Runs every clip through each engine setup, three models, VAD on and off, each in its own process. |
 | `score.py` | Matches the words to the answer key and reports the start-time error. |
 | `texts/` | The English and Turkish texts the clips are spoken from. |
 
 `clips/`, `runs/`, `bin/` and `target/` are gitignored.
 
 ## Set up
+
+Needs `ffmpeg`, `cmake` (Homebrew), and Swift from the Xcode command line tools.
 
 Models go in `~/.cache/whisper-cpp/`, never in the repo. They come from the official repositories on Hugging Face; check each SHA-256 against the repository's file list.
 
@@ -31,7 +33,8 @@ Models go in `~/.cache/whisper-cpp/`, never in the repo. They come from the offi
 ```sh
 cd ~/.cache/whisper-cpp
 curl -fLO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
-shasum -a 256 ggml-small-q5_1.bin
+curl -fLO https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
+shasum -a 256 ggml-small-q5_1.bin ggml-silero-v5.1.2.bin
 ```
 
 `whisper-cli` 1.9.6 with Metal, built here (needs `cmake`):
@@ -51,19 +54,22 @@ cargo build --release
 ## Run
 
 ```sh
-python3 -I make_clips.py               # clips/*.wav and clips/*.truth.json
-python3 -I run.py                      # runs/matrix.json: token timestamps, both engines
-DTW=1 python3 -I run.py                # runs/matrix-dtw.json: whisper-cli with DTW timestamps
-python3 -I score.py                    # runs/scores.json
-python3 -I score.py matrix-dtw.json    # runs/scores-dtw.json
+python3 -I make_clips.py                  # clips/*.wav and clips/*.truth.json
+python3 -I run.py                         # runs/matrix.json: token timestamps, both engines
+DTW=1 python3 -I run.py                   # runs/matrix-dtw.json: whisper-cli with DTW timestamps
+PIPELINE=1 python3 -I run.py              # runs/matrix-pipeline.json: whisper-rs, DTW, own VAD blocks
+python3 -I score.py                       # runs/scores.json
+python3 -I score.py matrix-dtw.json       # runs/scores-dtw.json
+python3 -I score.py matrix-pipeline.json  # runs/scores-pipeline.json
 ```
 
-`run.py` waits until no `rustc` or `cargo` is running, so a build doesn't skew the timings. The whole matrix takes about 15 minutes on an M1 Pro.
+`run.py` waits until no `rustc` or `cargo` is running, so a build doesn't skew the timings. The three matrices take about 25 minutes together on an M1 Pro.
 
 One clip by hand:
 
 ```sh
-target/release/whisper-spike ~/.cache/whisper-cpp/ggml-small-q5_1.bin clips/tr.wav out.json --lang tr
+target/release/whisper-spike ~/.cache/whisper-cpp/ggml-small-q5_1.bin clips/tr.wav runs/one.json --lang tr \
+    --dtw small --vad-blocks ~/.cache/whisper-cpp/ggml-silero-v5.1.2.bin
 ```
 
 Other WAVs must be 16 kHz mono: `ffmpeg -i in.mp4 -ar 16000 -ac 1 -c:a pcm_s16le out.wav`.

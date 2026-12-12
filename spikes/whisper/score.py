@@ -16,6 +16,12 @@ import unicodedata
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.path.join(HERE, "runs")
 CLIPS = os.path.join(HERE, "clips")
+# Clips made from the same audio; one is never corrected with the other's data.
+SAME_AUDIO = [{"tr-fast.wav", "tr-silence.wav"}]
+
+
+def related(a, b):
+    return a == b or any(a in group and b in group for group in SAME_AUDIO)
 
 
 def norm(word):
@@ -51,12 +57,13 @@ def score(truth, words):
 
 def corrected(out):
     """Leave-one-clip-out offset correction: each clip is shifted by the median signed error of
-    the same setup on the other clips, so no clip is corrected with its own data."""
+    the same setup on the other clips, so no clip is corrected with its own data (or with a clip
+    made from the same audio)."""
     print("\nWith a constant offset learned from the other clips:")
     rows = []
     for s in out:
         others = [e for o in out if (o["model"], o["vad"], o["engine"]) == (s["model"], s["vad"], s["engine"])
-                  and o["clip"] != s["clip"] for e in o["errors_ms"]]
+                  and not related(o["clip"], s["clip"]) for e in o["errors_ms"]]
         if not others:
             continue
         shift = statistics.median(others)
