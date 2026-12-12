@@ -382,6 +382,7 @@ async fn an_edit_needs_a_base_until_the_agent_has_read_the_project() {
     let client = connect(&scratch.0).await;
     let blind = call(&client, "add_track", json!({"track": {"kind": "video"}})).await;
     assert_eq!(data(&blind)["error"]["code"], "READ_FIRST");
+    assert!(text(&blind).contains("open_project"), "{}", text(&blind));
     ok(
         &client,
         "add_track",
@@ -498,4 +499,268 @@ async fn a_save_from_an_older_revision_that_clashes_tells_the_agent_to_ask_the_p
     );
     assert!(said.contains("next to the file as .film."), "{said}");
     assert!(!said.contains("<name>"), "{said}");
+}
+
+/// The changes an undo or a conflict lists, as (rev, author).
+fn listed(changes: &Value) -> Vec<(u64, String)> {
+    changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["rev"].as_u64().unwrap(),
+                c["by"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn undo_and_redo_need_a_read_first() {
+    let scratch = Scratch::new("undo-blind");
+    let path = scratch.path("film.tandem.json");
+    let project = tandemcut_core::Project::new(tandemcut_core::Preset::Square, 30.0);
+    tandemcut_core::write_new_file(&path, &project).unwrap();
+    person(&scratch, "add_track", json!({"track": {"kind": "video"}}));
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let client = connect(&scratch.0).await;
+    for tool in ["undo", "redo"] {
+        let blind = call(&client, tool, json!({})).await;
+        assert_eq!(data(&blind)["error"]["code"], "READ_FIRST", "{tool}");
+        assert!(text(&blind).contains("open_project"), "{}", text(&blind));
+    }
+    let named = call(&client, "undo", json!({"by": "human"})).await;
+    assert_eq!(data(&named)["error"]["code"], "READ_FIRST");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_undo_takes_back_the_agents_own_change_not_the_persons_newer_one() {
+    let scratch = Scratch::new("undo-own");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let mine = ok(&client, "set_clip", json!({"id": "c_1", "volume": 0.5})).await;
+    let theirs = person(&scratch, "add_track", json!({"track": {"kind": "audio"}}));
+    ok(&client, "summary", json!({})).await;
+
+    let undone = ok(&client, "undo", json!({})).await;
+    assert_eq!(
+        listed(&undone["changes"]),
+        [(
+            undone["rev"].as_u64().unwrap(),
+            "agent:test-agent".to_owned()
+        )],
+        "{undone}"
+    );
+    assert!(
+        text(&call(&client, "history", json!({})).await)
+            .contains(&format!("undid #{}", mine["rev"]))
+    );
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(project["tracks"].as_array().unwrap().len(), 2, "{project}");
+    assert!(
+        project["tracks"][0]["clips"][0].get("volume").is_none(),
+        "{project}"
+    );
+    assert!(theirs < undone["rev"].as_u64().unwrap());
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_undo_conflict_lists_only_other_authors_changes() {
+    let scratch = Scratch::new("undo-theirs");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let mine = ok(&client, "set_clip", json!({"id": "c_1", "volume": 0.5})).await;
+    ok(&client, "undo", json!({})).await;
+    ok(&client, "redo", json!({})).await;
+    let theirs = person(&scratch, "set_clip", json!({"id": "c_1", "volume": 0.3}));
+
+    let refused = call(&client, "undo", json!({"rev": mine["rev"]})).await;
+    assert_eq!(
+        data(&refused)["error"]["code"],
+        "CONFLICT",
+        "{}",
+        text(&refused)
+    );
+    assert_eq!(
+        listed(&data(&refused)["error"]["theirs"]),
+        [(theirs, "human:app".to_owned())]
+    );
+    let said = text(&refused);
+    assert!(
+        said.contains(&format!("Undo #{theirs} first, or keep both.")),
+        "{said}"
+    );
+    assert_eq!(said.matches("changed by").count(), 1, "{said}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_undo_conflict_with_only_the_agents_own_later_change_says_so() {
+    let scratch = Scratch::new("undo-mine");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let first = ok(&client, "set_clip", json!({"id": "c_1", "volume": 0.5})).await;
+    ok(&client, "set_clip", json!({"id": "c_1", "volume": 0.4})).await;
+
+    let refused = call(&client, "undo", json!({"rev": first["rev"]})).await;
+    assert_eq!(
+        data(&refused)["error"]["code"],
+        "CONFLICT",
+        "{}",
+        text(&refused)
+    );
+    let said = text(&refused);
+    assert!(
+        said.ends_with(
+            &format!(
+                "A later change made over this connection (#{}) touched the same things; undo that one first.",
+                first["rev"].as_u64().unwrap() + 1
+            )
+        ),
+        "{said}"
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn numbers_that_are_not_finite_or_far_too_large_are_refused_in_plain_words() {
+    let scratch = Scratch::new("numbers");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let before = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+
+    let cases = [
+        (
+            "trim_clip",
+            json!({"id": "c_1", "out": 1e308}),
+            "out is 1e308, out of range",
+        ),
+        (
+            "trim_clip",
+            json!({"id": "c_1", "in": -1e308}),
+            "in is -1e308, out of range",
+        ),
+        (
+            "apply_batch",
+            json!({"ops": [{"op": "set_clip", "args": {"id": "c_1", "volume": 1e300}}]}),
+            "ops[0]: volume is 1e300, out of range",
+        ),
+        // JSON has no infinity or NaN, so they come as text, which is not a number.
+        (
+            "trim_clip",
+            json!({"id": "c_1", "out": "inf"}),
+            "out must be a number, got the text \"inf\"",
+        ),
+        (
+            "set_clip",
+            json!({"id": "c_1", "volume": "NaN"}),
+            "volume must be a number, got the text \"NaN\"",
+        ),
+    ];
+    for (tool, args, expected) in cases {
+        let refused = call(&client, tool, args).await;
+        let said = text(&refused);
+        assert_eq!(refused.is_error, Some(true), "{tool}: {said}");
+        assert_eq!(data(&refused)["error"]["code"], "BAD_INPUT", "{said}");
+        assert!(said.contains(expected), "{said}");
+        assert!(!said.contains("inf ") && said.len() < 200, "{said}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap(),
+        before
+    );
+
+    let huge = call(
+        &client,
+        "new_project",
+        json!({"name": "huge", "fps": 1e300}),
+    )
+    .await;
+    assert_eq!(data(&huge)["error"]["code"], "BAD_INPUT");
+    assert_eq!(
+        text(&huge),
+        "fps is 1e300, out of range: numbers must be between -1e9 and 1e9"
+    );
+    let fast = call(&client, "new_project", json!({"name": "fast", "fps": 1e8})).await;
+    assert!(
+        text(&fast).contains("fps must be above 0 and at most 240, got 100000000"),
+        "{}",
+        text(&fast)
+    );
+    assert!(!scratch.path("huge.tandem.json").exists());
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_agent_can_still_take_back_the_persons_change_when_it_names_it() {
+    let scratch = Scratch::new("undo-named");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let theirs = person(&scratch, "set_clip", json!({"id": "c_1", "volume": 0.3}));
+    ok(&client, "summary", json!({})).await;
+
+    // Kept as the CLI has it, by the maintainer's choice in #63.
+    let undone = ok(&client, "undo", json!({"by": "human"})).await;
+    assert!(text(&call(&client, "history", json!({})).await).contains(&format!("undid #{theirs}")));
+    assert_eq!(listed(&undone["changes"]).len(), 1, "{undone}");
+    client.cancel().await.unwrap();
+}
+
+/// Fields the format does not know are kept as they are, large numbers included: only the
+/// operations' own number fields are range-checked (project format, rule 4). A known field
+/// inside `animation`, whose `in` and `out` are names, is not mistaken for a time.
+#[tokio::test]
+async fn unknown_fields_keep_any_number() {
+    let scratch = Scratch::new("unknown-numbers");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    ok(
+        &client,
+        "add_asset",
+        json!({"asset": {"id": "a_big", "kind": "video", "path": "m.mp4", "bytes": 5_000_000_000_u64,
+                         "meta": {"start": 1.7e12}}}),
+    )
+    .await;
+    ok(
+        &client,
+        "set_clip",
+        json!({"id": "c_1", "transform": {"scale": 1.5, "recorded_at_ms": 1_765_550_000_000_u64, "lens": {"x": 3e10}}}),
+    )
+    .await;
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap())
+            .unwrap();
+    let asset = &project["assets"][1];
+    assert_eq!(asset["bytes"], json!(5_000_000_000_u64), "{asset}");
+    assert_eq!(
+        asset["meta"],
+        json!({"start": 1_700_000_000_000_u64}),
+        "{asset}"
+    );
+    let clip = &project["tracks"][0]["clips"][0];
+    assert_eq!(
+        clip["transform"],
+        json!({"scale": 1.5, "recorded_at_ms": 1_765_550_000_000_u64, "lens": {"x": 30_000_000_000_u64}}),
+        "{clip}"
+    );
+
+    // A known field inside a known object is still checked.
+    let refused = call(
+        &client,
+        "set_clip",
+        json!({"id": "c_1", "transform": {"scale": -2e9}}),
+    )
+    .await;
+    assert_eq!(
+        text(&refused),
+        "transform.scale is -2e9, out of range: numbers must be between -1e9 and 1e9"
+    );
+    client.cancel().await.unwrap();
 }

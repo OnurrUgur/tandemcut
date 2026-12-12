@@ -122,7 +122,7 @@ pub fn undo(args: UndoArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
             Selector::Batch(id) => c.batch.as_deref() == Some(id.as_str()),
             Selector::Rev(rev) => c.rev == *rev,
             Selector::Session(id) => c.session.as_deref() == Some(id.as_str()),
-            Selector::Last(_) => false,
+            Selector::Last(_) | Selector::LastInSession(_) => false,
         });
         if let Some(other) = named.into_iter().find(|c| !filter.matches(&c.by)) {
             let wanted = match filter {

@@ -102,7 +102,10 @@ impl<'a> Validator<'a> {
             self.push(
                 "$.settings.fps",
                 "OUT_OF_RANGE",
-                format!("fps must be above 0 and at most 240, got {}", s.fps),
+                format!(
+                    "fps must be above 0 and at most 240, got {}",
+                    short_number(s.fps)
+                ),
             );
         }
         if s.sample_rate == Some(0) {
@@ -737,4 +740,14 @@ fn above(value: f64, limit: f64) -> bool {
 /// `value >= limit`, false for NaN.
 fn at_least(value: f64, limit: f64) -> bool {
     value >= limit
+}
+
+/// A number as a message shows it: plain when it is of a usable size, `1e300` when it is not,
+/// so an absurd value never fills a line with hundreds of digits (#63).
+fn short_number(x: f64) -> String {
+    if x.is_finite() && x.abs() >= 1e9 {
+        format!("{x:e}")
+    } else {
+        x.to_string()
+    }
 }
