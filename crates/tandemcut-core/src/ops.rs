@@ -18,6 +18,7 @@ pub const CLIP_FIELDS: &[&str] = &[
     "volume",
     "opacity",
     "transform",
+    "framing",
     "fade_in",
     "fade_out",
     "transition_in",

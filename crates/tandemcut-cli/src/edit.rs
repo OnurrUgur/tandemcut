@@ -12,8 +12,10 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
-use tandemcut_core::ops::{CLIP_FIELDS, SetArgs, TEXT_FIELDS};
-use tandemcut_core::{Actor, ApplyError, Issue, Op, Project, Record, Session, TrackKind, srt};
+use tandemcut_core::ops::{CLIP_FIELDS, SetArgs, SettingsArgs, TEXT_FIELDS};
+use tandemcut_core::{
+    Actor, ApplyError, Issue, Op, Preset, Project, Record, Session, TrackKind, srt,
+};
 
 use crate::time::{format_time, parse_time};
 
@@ -138,6 +140,9 @@ pub enum ClipCmd {
         /// Text clips: the text shown.
         #[arg(long)]
         text: Option<String>,
+        /// Video and image clips with another shape than the project: fill or fit.
+        #[arg(long, value_enum)]
+        framing: Option<FramingArg>,
         /// Any field as KEY=JSON, for example transform={"scale":1.2}. Repeat for several.
         #[arg(long = "set", value_name = "KEY=JSON", value_parser = field_arg)]
         fields: Vec<(String, Value)>,
@@ -249,6 +254,45 @@ impl From<KindArg> for TrackKind {
     }
 }
 
+/// Output size presets, for `tandemcut new` and `tandemcut settings`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PresetArg {
+    Vertical,
+    Horizontal,
+    Square,
+}
+
+impl From<PresetArg> for Preset {
+    fn from(p: PresetArg) -> Preset {
+        match p {
+            PresetArg::Vertical => Preset::Vertical,
+            PresetArg::Horizontal => Preset::Horizontal,
+            PresetArg::Square => Preset::Square,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SettingsCmd {
+    /// Output size: vertical 1080x1920 (9:16), horizontal 1920x1080 (16:9), square 1080x1080.
+    #[arg(long, value_enum)]
+    pub preset: Option<PresetArg>,
+    /// Frames per second.
+    #[arg(long)]
+    pub fps: Option<f64>,
+    /// Background color as #RRGGBB, shown where no clip covers the frame.
+    #[arg(long)]
+    pub background: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FramingArg {
+    /// Cover the frame and crop the edges (default for video).
+    Fill,
+    /// Show the whole picture, with bars in the background color (default for images).
+    Fit,
+}
+
 /// What to edit, as parsed from the command line.
 pub enum Edit {
     Clip(ClipCmd),
@@ -257,6 +301,7 @@ pub enum Edit {
     Subs(SubsCmd),
     /// A JSON file of operations, or `-` for standard input.
     Apply(PathBuf),
+    Settings(SettingsCmd),
 }
 
 /// Builds the human line from the IDs a change created.
@@ -363,6 +408,7 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         }
         Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
         Edit::Apply(file) => plan_apply(&file)?,
+        Edit::Settings(cmd) => plan_settings(cmd)?,
     })
 }
 
@@ -540,6 +586,7 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             fade_in,
             fade_out,
             text,
+            framing,
             fields: extra,
         } => {
             let mut all = fields([
@@ -550,6 +597,13 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             ]);
             if let Some(t) = text {
                 all.insert("text".into(), json!(t));
+            }
+            if let Some(f) = framing {
+                let name = match f {
+                    FramingArg::Fill => "fill",
+                    FramingArg::Fit => "fit",
+                };
+                all.insert("framing".into(), json!(name));
             }
             for (k, v) in extra {
                 all.insert(k, v);
@@ -584,6 +638,39 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
                 describe: Box::new(move |_| format!("Updated clip {id}: {summary}")),
             }
         }
+    })
+}
+
+fn plan_settings(cmd: SettingsCmd) -> Result<Plan> {
+    let mut fields = Map::new();
+    if let Some(preset) = cmd.preset {
+        let (w, h) = Preset::from(preset).size();
+        fields.insert("width".into(), json!(w));
+        fields.insert("height".into(), json!(h));
+    }
+    if let Some(fps) = cmd.fps {
+        fields.insert("fps".into(), json!(fps));
+    }
+    if let Some(bg) = cmd.background {
+        fields.insert("background".into(), json!(bg));
+    }
+    if fields.is_empty() {
+        bail!("nothing to change; give --preset, --fps or --background");
+    }
+    let mut parts = Vec::new();
+    if let (Some(w), Some(h)) = (fields.get("width"), fields.get("height")) {
+        parts.push(format!("{w}x{h}"));
+    }
+    if let Some(fps) = fields.get("fps") {
+        parts.push(format!("{fps} fps"));
+    }
+    if let Some(bg) = fields.get("background").and_then(Value::as_str) {
+        parts.push(format!("background {bg}"));
+    }
+    let summary = parts.join(", ");
+    Ok(Plan {
+        ops: vec![Op::SetSettings(SettingsArgs { fields })],
+        describe: Box::new(move |_| format!("Updated settings: {summary}")),
     })
 }
 

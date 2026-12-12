@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand};
 use tandemcut_core::{Issue, Preset, Project};
 
 mod edit;
@@ -14,7 +14,7 @@ mod history;
 mod summary;
 mod time;
 
-use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, SubsCmd, TrackCmd};
+use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
 
 /// TandemCut: a video editor where you and your AI agent edit the same project.
 ///
@@ -110,6 +110,16 @@ enum Command {
         #[command(flatten)]
         opts: EditOpts,
     },
+    /// Change the output size, frame rate or background color.
+    #[command(
+        after_help = "Examples:\n  tandemcut settings --preset horizontal\n  tandemcut settings --fps 25 --background \"#101010\"\n\nChanging the size keeps every clip on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it."
+    )]
+    Settings {
+        #[command(flatten)]
+        cmd: SettingsCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
     /// Apply a list of operations from a JSON file as one change (one undo step).
     #[command(
         after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
@@ -120,23 +130,6 @@ enum Command {
         #[command(flatten)]
         opts: EditOpts,
     },
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum PresetArg {
-    Vertical,
-    Horizontal,
-    Square,
-}
-
-impl From<PresetArg> for Preset {
-    fn from(p: PresetArg) -> Preset {
-        match p {
-            PresetArg::Vertical => Preset::Vertical,
-            PresetArg::Horizontal => Preset::Horizontal,
-            PresetArg::Square => Preset::Square,
-        }
-    }
 }
 
 const COMPLETIONS_HELP: &str = "\
@@ -186,6 +179,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Track { cmd, opts } => Ok(edit_run(Edit::Track(cmd), &opts)),
         Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
         Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
+        Command::Settings { cmd, opts } => Ok(edit_run(Edit::Settings(cmd), &opts)),
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),

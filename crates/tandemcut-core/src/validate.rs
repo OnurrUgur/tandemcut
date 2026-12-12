@@ -15,6 +15,8 @@ const EPSILON: f64 = 1e-6;
 
 /// Transition types v1 can render. A data-driven list, so more can be added later (D11).
 pub const TRANSITION_TYPES: &[&str] = &["fade"];
+/// Values of a clip's `framing` (#29).
+pub const FRAMINGS: &[&str] = &["fill", "fit"];
 /// Text animations v1 can render.
 pub const ANIMATIONS: &[&str] = &["none", "fade"];
 
@@ -206,6 +208,26 @@ impl<'a> Validator<'a> {
             }
             if let Some(y) = t.y {
                 self.range(y, 0.0, 1.0, format!("{tpath}.y"), "y");
+            }
+        }
+        if let Some(framing) = &clip.framing {
+            let fpath = format!("{path}.framing");
+            if track.kind != TrackKind::Video {
+                self.push(
+                    fpath.clone(),
+                    "WRONG_FIELD",
+                    "framing is only for clips on video tracks",
+                );
+            }
+            if !FRAMINGS.contains(&framing.as_str()) {
+                self.push(
+                    fpath,
+                    "UNKNOWN_VALUE",
+                    format!(
+                        "unknown framing {framing:?}; use one of: {}",
+                        FRAMINGS.join(", ")
+                    ),
+                );
             }
         }
         if let Some(tr) = &clip.transition_in {

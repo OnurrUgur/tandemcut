@@ -19,7 +19,7 @@
           "start": 0.8,
           "in": 1,
           "out": 3,
-          "framing": { "mode": "face", "padding": 0.1 },
+          "smart_crop": { "mode": "face", "padding": 0.1 },
           "transform": { "scale": 1, "skew": 0 },
           "transition_in": { "type": "fade", "duration": 0.2, "curve": "ease" }
         }

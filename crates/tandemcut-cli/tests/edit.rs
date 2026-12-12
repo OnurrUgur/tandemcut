@@ -510,6 +510,7 @@ fn every_help_shows_an_example() {
         &["subs", "import"],
         &["subs", "export"],
         &["apply"],
+        &["settings"],
     ] {
         let mut args = cmd.to_vec();
         args.push("--help");
@@ -662,4 +663,54 @@ fn image_clips_take_a_duration() {
         ok(&dir.0, &["clip", "trim", "c_1", "--duration", "2"]),
         "Trimmed clip c_1: duration 0:02.000 (rev 6).\n"
     );
+}
+
+/// `settings --preset` changes the size through `set_settings`, and `clip set --framing` picks
+/// fill or fit; captions keep their place because positions are proportions (#29).
+#[test]
+fn settings_preset_and_framing() {
+    let dir = Scratch::project("preset");
+    ok(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--in", "0", "--out", "4",
+        ],
+    );
+    std::fs::write(
+        dir.0.join("s.srt"),
+        "1\n00:00:00,000 --> 00:00:02,000\nHello there\n",
+    )
+    .unwrap();
+    ok(&dir.0, &["subs", "import", "s.srt"]);
+
+    assert_eq!(
+        ok(&dir.0, &["settings", "--preset", "vertical"]),
+        "Updated settings: 1080x1920 (rev 7).\n"
+    );
+    assert_eq!(
+        ok(&dir.0, &["clip", "set", "c_1", "--framing", "fit"]),
+        "Updated clip c_1: framing \"fit\" (rev 8).\n"
+    );
+    assert_eq!(ok(&dir.0, &["validate"]), "film.tandem.json is valid.\n");
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(file["settings"]["width"], 1080);
+    assert_eq!(file["settings"]["height"], 1920);
+    assert_eq!(file["tracks"][0]["clips"][0]["framing"], "fit");
+
+    // Undo takes the size back as one step.
+    ok(&dir.0, &["undo", "--rev", "7"]);
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(file["settings"]["width"], 1920);
+
+    let out = tandemcut(&dir.0, &["settings"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let out = tandemcut(
+        &dir.0,
+        &["clip", "set", "c_1", "--set", "framing=\"stretch\""],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }

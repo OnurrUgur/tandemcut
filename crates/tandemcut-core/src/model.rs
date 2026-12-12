@@ -175,6 +175,11 @@ pub struct Clip {
     pub position: Option<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<Transform>,
+    /// Video and image clips whose picture has another shape than the project: `fill` covers
+    /// the frame and crops the edges (default for video), `fit` shows the whole picture with
+    /// bars in the background color (default for images). A `transform` still applies on top.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<String>,
     /// 0 to 1, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
