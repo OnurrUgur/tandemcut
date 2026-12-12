@@ -166,6 +166,20 @@ impl Session {
     }
 
     /// This session's ID in the log.
+    /// Logs this session's changes under `id` instead of a fresh one, so several connections
+    /// (for example one CLI run per command) form one session that `undo --session` takes back
+    /// together (#55). Empty IDs, whitespace and IDs over 64 characters are refused.
+    pub fn set_id(&mut self, id: &str) -> Result<(), String> {
+        if id.is_empty() || id.len() > 64 || id.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "{id:?} is not a session ID: use 1 to 64 characters without spaces"
+            ));
+        }
+        self.id = id.to_owned();
+        Ok(())
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

@@ -237,6 +237,9 @@ pub enum SubsCmd {
         /// Shift every cue later by this much, or earlier when negative (`--offset -1.5`).
         #[arg(long, value_parser = signed_time_arg, allow_negative_numbers = true)]
         offset: Option<f64>,
+        /// Accept a file with no cues, which removes every caption from the track.
+        #[arg(long)]
+        allow_empty: bool,
     },
     /// Write a subtitle track's captions to a .srt file.
     #[command(after_help = "Example:\n  tandemcut subs export talk.srt --track t_subs")]
@@ -351,8 +354,7 @@ fn try_run(
         }
         edit => edit,
     };
-    let actor = actor().map_err(Failure::input)?;
-    let mut session = Session::open(&path, actor).map_err(Failure::apply)?;
+    let mut session = open_session(&path)?;
     let project = session.project().clone();
     let plan = plan(edit, &project).map_err(Failure::input)?;
     let base = opts.base.unwrap_or(project.rev);
@@ -396,6 +398,7 @@ fn try_run(
             applied.rev
         );
     } else {
+        hint_unsigned();
         println!(
             "{} (rev {}).",
             (plan.describe)(&applied.created_ids),
@@ -406,6 +409,29 @@ fn try_run(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Opens the project as the author `TANDEMCUT_ACTOR` names, in the session `TANDEMCUT_SESSION`
+/// names, if set (#55).
+pub(crate) fn open_session(path: &Path) -> Result<Session, Failure> {
+    let mut session =
+        Session::open(path, actor().map_err(Failure::input)?).map_err(Failure::apply)?;
+    match std::env::var("TANDEMCUT_SESSION") {
+        Ok(id) if !id.is_empty() => session
+            .set_id(&id)
+            .map_err(|e| Failure::input(anyhow!("TANDEMCUT_SESSION: {e}")))?,
+        _ => {}
+    }
+    Ok(session)
+}
+
+/// After a change logged as `cli`: a hint that agents sign their changes (#55).
+pub(crate) fn hint_unsigned() {
+    if !matches!(std::env::var("TANDEMCUT_ACTOR"), Ok(s) if !s.is_empty()) {
+        eprintln!(
+            "note: logged as cli; an agent sets TANDEMCUT_ACTOR (for example agent:claude-code), the app human:app"
+        );
+    }
 }
 
 /// The author recorded in the log: `TANDEMCUT_ACTOR`, or `cli`.
@@ -423,9 +449,12 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         Edit::Clip(cmd) => plan_clip(cmd, project)?,
         Edit::Track(cmd) => plan_track(cmd),
         Edit::Marker(cmd) => plan_marker(cmd),
-        Edit::Subs(SubsCmd::Import { file, into, offset }) => {
-            plan_subs_import(&file, into, offset.unwrap_or(0.0), project)?
-        }
+        Edit::Subs(SubsCmd::Import {
+            file,
+            into,
+            offset,
+            allow_empty,
+        }) => plan_subs_import(&file, into, offset.unwrap_or(0.0), allow_empty, project)?,
         Edit::Subs(SubsCmd::Export { .. }) => unreachable!("export changes nothing"),
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
@@ -863,12 +892,20 @@ fn plan_subs_import(
     file: &Path,
     into: Option<String>,
     offset: f64,
+    allow_empty: bool,
     project: &Project,
 ) -> Result<Plan> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
     let cues = srt::parse(&text)
         .with_context(|| format!("{} is not a valid .srt file", file.display()))?;
+    if cues.is_empty() && !allow_empty {
+        bail!(
+            "{} has no subtitles; importing it would remove every caption from the track. \
+             Give --allow-empty if that is what you want",
+            file.display()
+        );
+    }
     if let Some((i, c)) = cues
         .iter()
         .enumerate()

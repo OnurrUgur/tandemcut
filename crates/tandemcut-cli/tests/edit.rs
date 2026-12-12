@@ -550,10 +550,12 @@ fn demo1_script_builds_a_project_from_scratch() {
         .arg(dir.0.join("demo"))
         .env("TANDEMCUT", env!("CARGO_BIN_EXE_tandemcut"))
         .env_remove("TANDEMCUT_ACTOR")
+        .env_remove("TANDEMCUT_SESSION")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
     assert!(stdout(&out).ends_with("demo.tandem.json is valid.\n"));
+    let built = std::fs::read_to_string(dir.0.join("demo/demo.tandem.json")).unwrap();
 
     let project: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.0.join("demo/demo.tandem.json")).unwrap(),
@@ -571,8 +573,28 @@ fn demo1_script_builds_a_project_from_scratch() {
     let log = std::fs::read_to_string(dir.0.join("demo/demo.tandem.log.jsonl")).unwrap();
     assert!(
         log.lines()
-            .all(|l| l.contains("\"by\":\"agent:demo-script\""))
+            .all(|l| l.contains("\"by\":\"agent:demo-script\"")
+                && l.contains("\"session\":\"demo1\""))
     );
+
+    // One command takes the whole demo back (#55), and redo brings it back.
+    let demo = dir.0.join("demo");
+    let out = tandemcut(&demo, &["undo", "--session", "demo1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let undone: Value =
+        serde_json::from_str(&std::fs::read_to_string(demo.join("demo.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(undone["tracks"], json!([]));
+    assert_eq!(undone["assets"], json!([]));
+    ok(&demo, &["redo"]);
+    let content = |text: &str| {
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        v.as_object_mut().unwrap().remove("rev");
+        v.as_object_mut().unwrap().remove("head");
+        v
+    };
+    let redone = std::fs::read_to_string(demo.join("demo.tandem.json")).unwrap();
+    assert_eq!(content(&redone), content(&built));
 }
 
 #[test]
@@ -878,4 +900,23 @@ fn the_schema_lists_the_framings() {
         text.contains(r#""enum":["fill","fit",null]"#),
         "framing is not an enum"
     );
+}
+
+#[test]
+fn an_empty_srt_is_refused_unless_allowed() {
+    let dir = Scratch::project("empty-srt");
+    std::fs::write(
+        dir.0.join("talk.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+    )
+    .unwrap();
+    ok(&dir.0, &["subs", "import", "talk.srt"]);
+    std::fs::write(dir.0.join("empty.srt"), "").unwrap();
+    let out = tandemcut(&dir.0, &["subs", "import", "empty.srt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: empty.srt has no subtitles; importing it would remove every caption from the track. Give --allow-empty if that is what you want\n"
+    );
+    ok(&dir.0, &["subs", "import", "empty.srt", "--allow-empty"]);
 }

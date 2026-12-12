@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::log::{ABORTED, EXTERNAL_EDIT, Record};
 
-/// Whose changes to look at: `agent` (any agent), `human` (the app or the CLI by hand), or one
+/// Whose changes to look at: `agent` (any agent), `human` (`human:app`, the app), or one
 /// exact author such as `agent:claude-code`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActorFilter {
@@ -28,7 +28,9 @@ impl ActorFilter {
     pub fn matches(&self, by: &str) -> bool {
         match self {
             ActorFilter::Agent => by.starts_with("agent:"),
-            ActorFilter::Human => by == "cli" || by.starts_with("human:"),
+            // `cli` is a command run without TANDEMCUT_ACTOR: it may be a person or an agent
+            // that forgot to sign, so neither filter claims it (#55).
+            ActorFilter::Human => by.starts_with("human:"),
             ActorFilter::Exact(actor) => by == actor,
         }
     }

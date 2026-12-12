@@ -19,7 +19,9 @@ use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, 
 ///
 /// Edit commands exit with 0 when the change was made, 1 for invalid input, 2 when the change
 /// would make the project invalid, 3 on a conflict with another change, and 4 when a track is
-/// locked. Set TANDEMCUT_ACTOR (for example agent:claude-code) to sign your changes in the log.
+/// locked. Set TANDEMCUT_ACTOR (for example agent:claude-code) to sign your changes in the log;
+/// unsigned changes are logged as cli. Set TANDEMCUT_SESSION (any ID you choose, such as one per
+/// task) to log several commands as one session that `tandemcut undo --session <ID>` takes back.
 #[derive(Debug, Parser)]
 #[command(name = "tandemcut", version, about, long_about)]
 struct Cli {

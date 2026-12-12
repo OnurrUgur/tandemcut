@@ -9,6 +9,8 @@ dir=${1:-demo1}
 mkdir -p "$dir"
 cd "$dir"
 export TANDEMCUT_ACTOR=${TANDEMCUT_ACTOR:-agent:demo-script}
+# One session for the whole script, so `tandemcut undo --session demo1` takes it all back.
+export TANDEMCUT_SESSION=${TANDEMCUT_SESSION:-demo1}
 
 "$tc" new demo --preset vertical --fps 30
 

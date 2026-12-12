@@ -8,15 +8,15 @@ use clap::Args;
 use serde_json::json;
 use tandemcut_core::{ActorFilter, ApplyError, Change, Selector, Session, history};
 
-use crate::edit::{Failure, actor, print_json};
+use crate::edit::{Failure, hint_unsigned, open_session, print_json};
 
 #[derive(Debug, Args)]
 pub struct LogArgs {
     /// The project file. Default: the only *.tandem.json in the current folder.
     #[arg(long, value_name = "FILE")]
     pub project: Option<PathBuf>,
-    /// Only changes by `agent` (any agent), `human` (the app or the CLI by hand), or one author
-    /// such as `agent:claude-code`.
+    /// Only changes by `agent` (any agent), `human` (human:app, the app), or one
+    /// author such as `agent:claude-code` or `cli` (a command run without TANDEMCUT_ACTOR).
     #[arg(long, value_name = "WHO")]
     pub by: Option<ActorFilter>,
     /// How many of the newest changes to show.
@@ -159,8 +159,7 @@ fn take_back(
 ) -> ExitCode {
     let result = (|| {
         let path = project.map_or_else(&find, Ok).map_err(Failure::input)?;
-        let mut session =
-            Session::open(&path, actor().map_err(Failure::input)?).map_err(Failure::apply)?;
+        let mut session = open_session(&path)?;
         let before = session.project().rev;
         let applied = run(&mut session).map_err(|e| match e {
             ApplyError::Conflict(c) => Failure::UndoConflict(c),
@@ -189,7 +188,10 @@ fn take_back(
     };
     if json {
         print_json(&json!({"ok": true, "rev": applied.rev, key: taken}));
-    } else if let [one] = taken.as_slice() {
+        return ExitCode::SUCCESS;
+    }
+    hint_unsigned();
+    if let [one] = taken.as_slice() {
         println!("{}. Now at rev {}.", capitalized(&one.summary), applied.rev);
     } else {
         println!(

@@ -50,6 +50,18 @@ libx265 or OpenH264.
 - Record every important technical choice, with its reason, in `docs/decisions.md`. Ask the
   maintainer before a big one.
 
+## Editing a project as an agent
+
+- Sign your changes: `export TANDEMCUT_ACTOR=agent:<your name>`. Unsigned changes are logged as
+  `cli`, which `--by agent` and `--by human` both leave out.
+- Group your work: `export TANDEMCUT_SESSION=<an ID per task>`. Every command then logs into that
+  session, and `tandemcut undo --session <ID>` takes the whole task back in one step.
+- Editing the JSON with your own file tools is fine: the next command logs it as a direct edit by
+  `external` and builds on it. Run `tandemcut validate` afterwards.
+- The author name is not authenticated. Any program on the computer can write `human:app` or
+  `agent:<name>`, as it can change any file on disk; the log says who claimed a change, not who
+  proved it.
+
 ## Docs
 
 - [docs/decisions.md](docs/decisions.md): technical decisions and why (wins over the other docs)

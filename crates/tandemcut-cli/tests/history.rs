@@ -449,3 +449,123 @@ fn log_last_0_prints_nothing_and_settings_show_their_values() {
         "{last}"
     );
 }
+
+fn with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tandemcut"));
+    cmd.args(args)
+        .current_dir(dir)
+        .env_remove("TANDEMCUT_ACTOR")
+        .env_remove("TANDEMCUT_SESSION");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+/// The agent flow of Demo 1 (#55): an agent edits the JSON with its own tools, then goes on
+/// with the CLI.
+#[test]
+fn after_a_hand_edit_the_next_command_needs_no_base() {
+    let dir = Scratch::project("hand-then-cli");
+    let file = dir.0.join("film.tandem.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"fps\": 30", "\"fps\": 24")).unwrap();
+
+    // Without --base the hand edit is logged first and the command builds on it.
+    let out = with_env(
+        &dir.0,
+        &["marker", "add", "--at", "2"],
+        &[("TANDEMCUT_ACTOR", "agent:x")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        log_without_times(&dir.0)[3..],
+        [
+            "#4 external edited the file directly (1 change)",
+            "#5 agent:x added marker m_1"
+        ]
+    );
+
+    // With an explicit older --base, a change to what the hand edit touched is a conflict.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"fps\": 24", "\"fps\": 25")).unwrap();
+    let out = with_env(&dir.0, &["settings", "--fps", "60", "--base", "5"], &[]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+}
+
+#[test]
+fn a_hand_edit_is_nobody_s_change_for_undo_by() {
+    let dir = Scratch::project("hand-author");
+    let agent = [("TANDEMCUT_ACTOR", "agent:x")];
+    with_env(&dir.0, &["marker", "add", "--at", "1"], &agent);
+    let file = dir.0.join("film.tandem.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"Main\"", "\"Interview\"")).unwrap();
+
+    // The agent's command notices the edit; it is logged as `external`, and undoing the agent's
+    // newest change skips it.
+    let out = with_env(&dir.0, &["undo", "--by", "agent"], &agent);
+    assert_eq!(
+        stdout(&out),
+        "Undid #4: removed marker m_1. Now at rev 6.\n",
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("\"Interview\"")
+    );
+}
+
+#[test]
+fn tandemcut_session_makes_several_commands_one_session() {
+    let dir = Scratch::project("one-session");
+    let env = [
+        ("TANDEMCUT_ACTOR", "agent:x"),
+        ("TANDEMCUT_SESSION", "task-42"),
+    ];
+    with_env(&dir.0, &["marker", "add", "--at", "1"], &env);
+    with_env(&dir.0, &["marker", "add", "--at", "2"], &env);
+    let out = with_env(&dir.0, &["undo", "--session", "task-42"], &[]);
+    assert_eq!(
+        stdout(&out),
+        "Undid 2 changes in one step, now at rev 7:\n  undid #5: removed marker m_2\n  undid #4: removed marker m_1\n",
+        "{}",
+        stderr(&out)
+    );
+
+    let out = with_env(
+        &dir.0,
+        &["marker", "add", "--at", "3"],
+        &[("TANDEMCUT_SESSION", "two words")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: TANDEMCUT_SESSION: \"two words\" is not a session ID: use 1 to 64 characters without spaces\n"
+    );
+}
+
+#[test]
+fn an_unsigned_command_is_neither_human_nor_agent() {
+    let dir = Scratch::project("unsigned");
+    let out = with_env(&dir.0, &["marker", "add", "--at", "1"], &[]);
+    assert_eq!(
+        stderr(&out),
+        "note: logged as cli; an agent sets TANDEMCUT_ACTOR (for example agent:claude-code), the app human:app\n"
+    );
+    let signed = with_env(
+        &dir.0,
+        &["marker", "add", "--at", "2"],
+        &[("TANDEMCUT_ACTOR", "human:app")],
+    );
+    assert_eq!(stderr(&signed), "");
+
+    let human = ok(&dir.0, &["log", "--by", "human"]);
+    assert!(human.ends_with("human:app added marker m_2\n"), "{human}");
+    assert_eq!(human.lines().count(), 1, "{human}");
+    let out = with_env(&dir.0, &["undo", "--by", "agent"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(ok(&dir.0, &["log", "--by", "cli"]).contains("cli added marker m_1"));
+}
