@@ -17,6 +17,7 @@ use tandemcut_core::{
     Actor, ApplyError, Issue, Op, Preset, Project, Record, Session, TrackKind, srt,
 };
 
+use tandemcut_core::log::EXTERNAL_EDIT;
 use tandemcut_core::time::{format_time, parse_time};
 
 pub const EXIT_INVALID_INPUT: u8 = 1;
@@ -1037,6 +1038,35 @@ impl Failure {
                 json!({"code": "BAD_INPUT", "message": format!("{e:#}")}),
                 vec![format!("{e:#}")],
             ),
+            Failure::Apply(ApplyError::Conflict(c)) if c.op == EXTERNAL_EDIT => {
+                let mut lines = vec![
+                    "conflict: the file was saved from an older revision and changes what was changed since".to_owned(),
+                ];
+                for m in &c.mismatches {
+                    lines.push(format!(
+                        "  {}: {} in the revision it was opened at, {} now",
+                        m.path,
+                        shown(&m.expected),
+                        shown(&m.found)
+                    ));
+                }
+                for r in &c.theirs {
+                    lines.push(format!("  changed by {}", describe_record(r)));
+                }
+                lines.push(
+                    "Nothing was logged. Reload the file in your editor (the newest version is kept next to it as .<name>.last) and make your edit again."
+                        .to_owned(),
+                );
+                (
+                    EXIT_CONFLICT,
+                    json!({
+                        "code": "CONFLICT",
+                        "message": ApplyError::Conflict(c.clone()).to_string(),
+                        "conflict": c,
+                    }),
+                    lines,
+                )
+            }
             Failure::Apply(ApplyError::Conflict(c)) => {
                 let mut lines =
                     vec!["conflict: what this edit touches changed since your revision".to_owned()];

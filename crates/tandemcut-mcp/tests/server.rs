@@ -451,3 +451,49 @@ async fn open_project_only_opens_project_files_in_the_server_folder() {
     ok(&client, "add_track", json!({"track": {"kind": "video"}})).await;
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_save_from_an_older_revision_that_clashes_tells_the_agent_to_ask_the_person() {
+    let scratch = Scratch::new("stale-save");
+    let client = connect(&scratch.0).await;
+    let rev = talk(&client).await;
+    // An editor opens the file, then the agent renames the track.
+    let opened = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+    let renamed = ok(
+        &client,
+        "set_track",
+        json!({"id": "t_1", "name": "Talk", "base": rev}),
+    )
+    .await;
+
+    // The person saves a different name from the older copy (#58).
+    let mut save: Value = serde_json::from_str(&opened).unwrap();
+    save["tracks"][0]["name"] = json!("Interview");
+    std::fs::write(
+        scratch.path("film.tandem.json"),
+        serde_json::to_string_pretty(&save).unwrap(),
+    )
+    .unwrap();
+
+    let out = call(
+        &client,
+        "add_marker",
+        json!({"marker": {"time": 1}, "base": renamed["rev"]}),
+    )
+    .await;
+    assert_eq!(data(&out)["error"]["code"], "CONFLICT", "{}", text(&out));
+    assert_eq!(data(&out)["error"]["op"], "external_edit");
+    let said = text(&out);
+    assert!(
+        said.starts_with("CONFLICT: the person saved the file from an older revision"),
+        "{said}"
+    );
+    assert!(
+        said.contains("tracks.t_1.name: their copy had \"Main\", the file now has \"Talk\""),
+        "{said}"
+    );
+    assert!(
+        said.contains("tell the person to reload the file"),
+        "{said}"
+    );
+}

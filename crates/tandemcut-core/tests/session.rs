@@ -595,6 +595,20 @@ fn child() {
             );
             unreachable!("the session ends the process after writing the log");
         }
+        "crash-absorb" => {
+            // A hand edit, noticed by the next change; the process ends once the edit is logged.
+            let mut s = Session::open(&path, Actor::Cli).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
+            s.crash_after_log_for_tests();
+            let _ = s.apply(
+                vec![op(
+                    json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+                )],
+                0,
+            );
+            unreachable!("the session ends the process after logging the hand edit");
+        }
         "worker" => {
             let name = std::env::var("TANDEMCUT_TEST_NAME").unwrap();
             let secs: f64 = std::env::var("TANDEMCUT_TEST_SECS")
@@ -1002,4 +1016,111 @@ fn theirs_lists_changes_to_the_track_that_holds_the_thing() {
     );
     assert_eq!(c.theirs.len(), 1, "{:?}", c.theirs);
     assert_eq!(c.theirs[0].op, "remove_clip");
+}
+
+/// A person opens the file in a text editor, the agent changes it, then the person saves their
+/// older buffer (#58).
+fn stale_buffer_save(name: &str, edit: impl FnOnce(String) -> String) -> (Scratch, PathBuf) {
+    let dir = Scratch::new(name);
+    let path = dir.example();
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
+            )],
+            0,
+        )
+        .unwrap();
+    std::fs::write(&path, edit(buffer)).unwrap();
+    (dir, path)
+}
+
+#[test]
+fn a_save_from_a_stale_buffer_keeps_the_agent_change() {
+    let (_dir, path) = stale_buffer_save("stale-buffer", |text| {
+        text.replace("\"Main\"", "\"Talking head\"")
+    });
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    let log = records(&path);
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].op, "external_edit");
+    assert_eq!(
+        log[1].args,
+        json!({"patch": [{"op": "replace", "path": "/tracks/0/name", "value": "Talking head"}]})
+    );
+}
+
+#[test]
+fn a_save_from_a_stale_buffer_that_changes_the_same_thing_is_a_conflict() {
+    let (_dir, path) = stale_buffer_save("stale-buffer-conflict", |text| {
+        text.replace("\"volume\": 0.25", "\"volume\": 0.5")
+    });
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let err = Session::open(&path, Actor::Cli).err().expect("a conflict");
+    let ApplyError::Conflict(conflict) = err else {
+        panic!("expected a conflict, got {err}");
+    };
+    assert_eq!(conflict.mismatches[0].path, "clips.c_5.volume");
+    assert_eq!(conflict.mismatches[0].expected, json!(0.25));
+    assert_eq!(conflict.mismatches[0].found, json!(0.9));
+    let theirs: Vec<u64> = conflict.theirs.iter().map(|r| r.rev).collect();
+    assert_eq!(theirs, [1]);
+    // Nothing was written: the file is the person's save, and the log has only the agent's change.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    assert_eq!(records(&path).len(), 1);
+}
+
+#[test]
+fn undoing_a_hand_edit_names_the_later_change_to_the_same_clip() {
+    let dir = Scratch::new("undo-hand-theirs");
+    let path = dir.example();
+    // The first open keeps a copy of the state, so the hand edit is logged with its patch.
+    Session::open(&path, Actor::Cli).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"volume\": 0.25", "\"volume\": 0.4")).unwrap();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    assert!(
+        records(&path)[0].inv.is_some(),
+        "the hand edit can be undone"
+    );
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.6}}),
+        )],
+        1,
+    )
+    .unwrap();
+    let Err(ApplyError::Conflict(conflict)) = s.undo(Selector::Rev(1)) else {
+        panic!("expected a conflict");
+    };
+    let theirs: Vec<(u64, &str)> = conflict
+        .theirs
+        .iter()
+        .map(|r| (r.rev, r.op.as_str()))
+        .collect();
+    assert_eq!(theirs, [(2, "set_clip")]);
+}
+
+#[test]
+fn a_crash_while_logging_a_hand_edit_logs_it_once() {
+    let dir = Scratch::new("crash-absorb");
+    let path = dir.example();
+    assert!(
+        !spawn_child("crash-absorb", &path, &[])
+            .wait()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(records(&path).len(), 1, "the hand edit was logged");
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().rev, 1);
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    let ops: Vec<String> = records(&path).into_iter().map(|r| r.op).collect();
+    assert_eq!(ops, ["external_edit"]);
+    assert_eq!(read_file(&path).unwrap().rev, 1);
 }

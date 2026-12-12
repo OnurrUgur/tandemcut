@@ -714,3 +714,45 @@ fn settings_preset_and_framing() {
     );
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
+
+#[test]
+fn a_save_from_an_older_revision_keeps_later_changes_or_says_what_clashed() {
+    let dir = Scratch::project("stale-save");
+    let file = dir.0.join("film.tandem.json");
+    // An editor opens the file at rev 3, then the agent changes the frame rate.
+    let opened: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let fps = opened["settings"]["fps"].clone();
+    tandemcut_env(
+        &dir.0,
+        &["settings", "--fps", "25"],
+        Some("agent:claude-code"),
+    );
+
+    // The person saves a change to something else: the agent's frame rate stays (#58).
+    let mut save = opened.clone();
+    save["settings"]["background"] = json!("#202020");
+    std::fs::write(&file, serde_json::to_string_pretty(&save).unwrap()).unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "1"]);
+    let now: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(now["settings"]["fps"], json!(25));
+    assert_eq!(now["settings"]["background"], json!("#202020"));
+
+    // A save that changes the frame rate the agent changed is a conflict, and nothing is logged.
+    let before = log_lines(&dir.0).len();
+    let mut save = opened;
+    save["settings"]["fps"] = json!(24);
+    std::fs::write(&file, serde_json::to_string_pretty(&save).unwrap()).unwrap();
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "2"]);
+    assert_eq!(out.status.code(), Some(3));
+    let err = stderr(&out);
+    assert!(
+        err.starts_with(&format!(
+            "error: conflict: the file was saved from an older revision and changes what was \
+             changed since\n  settings.fps: {fps} in the revision it was opened at, 25 now\n  \
+             changed by agent:claude-code at rev 4: "
+        )),
+        "{err}"
+    );
+    assert!(err.contains("Reload the file in your editor"), "{err}");
+    assert_eq!(log_lines(&dir.0).len(), before);
+}

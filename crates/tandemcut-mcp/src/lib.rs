@@ -795,7 +795,12 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
         .filter(|ch| theirs_revs.contains(&ch.rev))
         .collect();
     let message = ApplyError::Conflict(c.clone()).to_string();
-    let mut lines = vec![if c.external_edit {
+    let stale_save = c.op == tandemcut_core::log::EXTERNAL_EDIT;
+    let mut lines = vec![if stale_save {
+        "CONFLICT: the person saved the file from an older revision, and their hand edit changes \
+         what was changed since."
+            .to_owned()
+    } else if c.external_edit {
         "CONFLICT: the file was edited directly since your revision, so what you read cannot be \
          checked against it."
             .to_owned()
@@ -808,7 +813,13 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
         lines.push(format!(
             "  {}: {} {}, the file now has {}",
             m.path,
-            if undo { "undo expects" } else { "you read" },
+            if stale_save {
+                "their copy had"
+            } else if undo {
+                "undo expects"
+            } else {
+                "you read"
+            },
             shown(&m.expected),
             shown(&m.found)
         ));
@@ -816,7 +827,11 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     for ch in &theirs {
         lines.push(format!("  changed by {}", change_line(ch)));
     }
-    lines.push(if undo && !c.external_edit {
+    lines.push(if stale_save {
+        "Nothing was changed. Their hand edit was not logged; tell the person to reload the file \
+         and make it again. The newest version is kept next to the file as .<name>.last."
+            .to_owned()
+    } else if undo && !c.external_edit {
         let revs: Vec<String> = theirs.iter().map(|ch| format!("#{}", ch.rev)).collect();
         format!(
             "Nothing was changed. Undo {} first, or keep both.",

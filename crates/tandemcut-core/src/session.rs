@@ -33,7 +33,9 @@ pub struct Applied {
 }
 
 /// An operation found the file changed under it: something it depends on is not what it was at
-/// the caller's revision.
+/// the caller's revision. With `op` `external_edit`, the operation is a hand edit saved from an
+/// older revision (an editor buffer opened before a later change) that changes the same things
+/// (#58): `expected` is the value at that revision, `found` the newest logged one.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Conflict {
     /// Position of the operation in the list passed to `apply`.
@@ -88,7 +90,13 @@ pub enum ApplyError {
 }
 
 fn conflict_reason(c: &Conflict) -> String {
-    if c.external_edit {
+    if c.op == EXTERNAL_EDIT {
+        let paths: Vec<&str> = c.mismatches.iter().map(|m| m.path.as_str()).collect();
+        format!(
+            "the file was saved from an older revision and changes {}, which changed since",
+            paths.join(", ")
+        )
+    } else if c.external_edit {
         "the file was edited directly since your revision; read it again".to_owned()
     } else {
         let paths: Vec<&str> = c.mismatches.iter().map(|m| m.path.as_str()).collect();
@@ -365,7 +373,9 @@ impl Session {
                 let theirs = history
                     .iter()
                     .filter(|r| {
-                        r.rev > base_rev && !targets.contains(&r.rev) && touches(r, &mismatches)
+                        r.rev > base_rev
+                            && !targets.contains(&r.rev)
+                            && touches(r, &mismatches, &state)
                     })
                     .cloned()
                     .collect();
@@ -456,6 +466,18 @@ impl Session {
         let last = history.iter().map(|r| r.rev).max().unwrap_or(project.rev);
         let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
         let at = log::now();
+
+        // A direct edit was logged and the writer stopped before rewriting the JSON: the file is
+        // that edit. Finish it, rather than cancel it and log the same edit again (#58).
+        if let [record] = pending.as_slice()
+            && record.op == EXTERNAL_EDIT
+            && let Ok(last_copy) = read_file(&log::last_path(&self.path))
+            && is_the_logged_edit(record, &last_copy, &project)
+        {
+            project.rev = record.rev;
+            self.write(&mut project)?;
+            return Ok(project);
+        }
 
         // The JSON was edited by hand after the crash: the logged change was made against a file
         // that no longer exists. Cancel it; the caller then logs the hand edit. Never re-apply
@@ -555,6 +577,21 @@ impl Session {
             }
             return Ok(());
         }
+        // A save from an editor buffer opened at an older revision: its `head` still names that
+        // revision. Diffing it against the newest state would silently take back everything
+        // logged since, so only the person's own edit is kept, and only if it does not touch
+        // what changed since (#58).
+        // A file that is exactly an older state (`head` still matches) is an old copy put back,
+        // which is logged as the change it is.
+        if !clean
+            && let Some(last) = &last
+            && last.rev == logged_rev
+            && !head_names(current.head.as_deref(), last)
+            && let Some(head) = current.head.clone()
+            && let Some((rev, base)) = named_state(&to_value(last), history, &head)
+        {
+            *current = merge_stale_edit(&base, rev, last, current, history)?;
+        }
         if let Some(last) = &last
             && content(last) == content(current)
         {
@@ -597,6 +634,9 @@ impl Session {
         });
         if !dry {
             log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+            if self.crash_after_log {
+                std::process::abort();
+            }
         }
         history.push(record);
         current.rev = rev;
@@ -649,6 +689,138 @@ impl Session {
             }
         }
     }
+}
+
+/// Whether `record`, a logged direct edit, turns `last` (the state before it) into `file`.
+fn is_the_logged_edit(record: &Record, last: &Project, file: &Project) -> bool {
+    let Ok(patch) = serde_json::from_value::<json_patch::Patch>(record.args["patch"].clone())
+    else {
+        return false;
+    };
+    let mut after = content(last);
+    json_patch::patch(&mut after, &patch).is_ok() && ops::same_value(&after, &content(file))
+}
+
+/// The logged state that `head` names, with its revision: the state some record produced, or
+/// the start of the log. `None` when it names none of them.
+fn named_state(newest: &Value, history: &[Record], head: &str) -> Option<(u64, Value)> {
+    let names = |state: &Value, rev: u64| {
+        let mut state = state.clone();
+        state["rev"] = json!(rev);
+        serde_json::from_value::<Project>(state)
+            .is_ok_and(|project| head_names(Some(head), &project))
+    };
+    let mut found = None;
+    let start = rebuild_with(newest, history, 0, |state, record| {
+        if found.is_none() && names(state, record.rev) {
+            found = Some((record.rev, state.clone()));
+        }
+        Some(())
+    });
+    if found.is_some() {
+        return found;
+    }
+    start
+        .filter(|start| names(start, 0))
+        .map(|start| (0, start))
+}
+
+/// A hand edit saved from a stale buffer, made against `base` (the state at revision `rev`), put
+/// on top of `last`, the newest logged state. Refused as a [`Conflict`] when the edit touches
+/// anything logged since `rev`; nothing is written then.
+fn merge_stale_edit(
+    base: &Value,
+    rev: u64,
+    last: &Project,
+    current: &Project,
+    history: &[Record],
+) -> Result<Project, ApplyError> {
+    let strip = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(map) = value.as_object_mut() {
+            map.remove("rev");
+            map.remove("head");
+        }
+        value
+    };
+    let (base, newest, theirs_now) = (strip(base), content(last), to_value(last));
+    let edit = json_patch::diff(&base, &content(current));
+    let since = json_patch::diff(&base, &newest);
+    let pointers = |patch: &json_patch::Patch| -> Vec<String> {
+        serde_json::to_value(patch)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|step| {
+                let op = step["op"].as_str().unwrap_or("");
+                ["path", "from"].into_iter().filter_map(move |key| {
+                    let pointer = step.get(key)?.as_str()?.to_owned();
+                    // Adding or removing an element shifts the rest of its list, so the whole
+                    // list counts as changed.
+                    let last_segment = pointer.rsplit('/').next().unwrap_or("");
+                    let shifts = matches!(op, "add" | "remove" | "move")
+                        && (last_segment == "-" || last_segment.parse::<usize>().is_ok());
+                    Some(match (shifts, pointer.rfind('/')) {
+                        (true, Some(at)) => pointer[..at].to_owned(),
+                        _ => pointer,
+                    })
+                })
+            })
+            .collect()
+    };
+    let (theirs, mine) = (pointers(&since), pointers(&edit));
+    let overlap = |a: &str, b: &str| {
+        a == b
+            || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
+            || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
+    };
+    let mut seen = HashSet::new();
+    let mismatches: Vec<Mismatch> = mine
+        .iter()
+        .filter(|p| theirs.iter().any(|t| overlap(p, t)))
+        .filter(|p| seen.insert((*p).clone()))
+        .map(|p| Mismatch {
+            path: ops::pointer_to_path(&theirs_now, p).unwrap_or_else(|| p.clone()),
+            expected: base.pointer(p).cloned().unwrap_or(Value::Null),
+            found: newest.pointer(p).cloned().unwrap_or(Value::Null),
+        })
+        .collect();
+    let conflict = |mismatches: Vec<Mismatch>| {
+        let theirs = history
+            .iter()
+            .filter(|r| r.rev > rev && r.op != ABORTED && touches(r, &mismatches, &theirs_now))
+            .cloned()
+            .collect();
+        ApplyError::Conflict(Conflict {
+            op_index: 0,
+            op: EXTERNAL_EDIT.to_owned(),
+            mismatches,
+            external_edit: false,
+            theirs,
+        })
+    };
+    if !mismatches.is_empty() {
+        return Err(conflict(mismatches));
+    }
+    let mut merged = newest;
+    json_patch::patch(&mut merged, &edit).map_err(|_| {
+        let all = mine
+            .iter()
+            .map(|p| Mismatch {
+                path: ops::pointer_to_path(&theirs_now, p).unwrap_or_else(|| p.clone()),
+                expected: base.pointer(p).cloned().unwrap_or(Value::Null),
+                found: Value::Null,
+            })
+            .collect();
+        conflict(all)
+    })?;
+    merged["rev"] = json!(last.rev);
+    let mut merged: Project = serde_json::from_value(merged).map_err(|e| {
+        ApplyError::EditedInvalid(vec![Issue::new("$", "BAD_SHAPE", e.to_string())])
+    })?;
+    merged.head = current.head.clone();
+    Ok(merged)
 }
 
 /// Problems in `next` that `before` did not have. Old problems do not block edits.
@@ -737,15 +909,27 @@ fn inverse_steps(state: &Value, inverse: Op) -> Option<Vec<(Map<String, Value>, 
 /// `tracks.t_subs.captions` for `replace_captions`). A path on a track covers every clip and
 /// caption whose ID appears in its values, before or after the change, so `theirs` lists the
 /// change in either direction (#51).
-fn touches(record: &Record, mismatches: &[Mismatch]) -> bool {
+///
+/// A patch names things by JSON Pointer (`/tracks/0/clips/1/volume`); both sides are read as
+/// named paths in `state` first, so a patch and a named operation on the same clip meet (#58).
+fn touches(record: &Record, mismatches: &[Mismatch], state: &Value) -> bool {
     if record.op == EXTERNAL_EDIT {
         return true;
     }
+    let named = |path: &str| {
+        if path.starts_with('/') {
+            ops::pointer_to_path(state, path).unwrap_or_else(|| path.to_owned())
+        } else {
+            path.to_owned()
+        }
+    };
+    let mismatched: Vec<String> = mismatches.iter().map(|m| named(&m.path)).collect();
     record.pre.iter().any(|(path, before)| {
-        mismatches.iter().any(|m| {
-            ops::paths_overlap(path, &m.path)
-                || covers(path, &[before, &record.args], &m.path)
-                || covers(&m.path, &[&m.expected, &m.found], path)
+        let path = named(path);
+        mismatches.iter().zip(&mismatched).any(|(m, m_path)| {
+            ops::paths_overlap(&path, m_path)
+                || covers(&path, &[before, &record.args], m_path)
+                || covers(m_path, &[&m.expected, &m.found], &path)
         })
     })
 }
