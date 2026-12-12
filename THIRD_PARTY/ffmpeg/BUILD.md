@@ -28,12 +28,12 @@ This file is our LGPL source offer. It names the exact source and configuration 
     --enable-videotoolbox --enable-audiotoolbox \
     --disable-everything \
     --enable-protocol=file,pipe \
-    --enable-demuxer=mov,matroska,mp3,wav,aac,flac,ogg,image2,image_png_pipe,image_jpeg_pipe \
+    --enable-demuxer=mov,matroska,mp3,wav,aiff,caf,aac,flac,ogg,gif,image2,image_png_pipe,image_jpeg_pipe,image_bmp_pipe,image_webp_pipe,image_tiff_pipe,image_gif_pipe \
     --enable-muxer=mp4,mov,wav,image2 \
-    --enable-decoder=h264,hevc,prores,vp9,png,mjpeg,aac,mp3,mp3float,flac,vorbis,opus,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_f32be \
+    --enable-decoder=h264,hevc,prores,vp9,png,mjpeg,bmp,webp,tiff,gif,aac,alac,mp3,mp3float,flac,vorbis,opus,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be \
     --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,prores_videotoolbox,vp9_videotoolbox \
     --enable-encoder=h264_videotoolbox,hevc_videotoolbox,aac,aac_at,png \
-    --enable-parser=h264,hevc,vp9,aac,mpegaudio,flac,vorbis,opus,png,mjpeg \
+    --enable-parser=h264,hevc,vp9,aac,mpegaudio,flac,vorbis,opus,png,mjpeg,bmp,webp,gif \
     --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc \
     --enable-filter=format,aformat,scale,aresample,null,anull
 ```

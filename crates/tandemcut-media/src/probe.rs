@@ -352,3 +352,78 @@ fn write_entry(entry: &Path, info: &MediaInfo) -> std::io::Result<()> {
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, entry)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::IMAGE_CODECS;
+
+    const SCRIPT: &str = include_str!("../../../scripts/build-ffmpeg-lgpl.sh");
+    const BUILD_MD: &str = include_str!("../../../THIRD_PARTY/ffmpeg/BUILD.md");
+
+    /// The names in a `NAME="a b c"` list of the build script.
+    fn script_list(name: &str) -> Vec<&'static str> {
+        let start = SCRIPT
+            .find(&format!("\n{name}=\""))
+            .unwrap_or_else(|| panic!("{name} not in the build script"))
+            + name.len()
+            + 3;
+        let end = start + SCRIPT[start..].find('"').unwrap();
+        SCRIPT[start..end].split_whitespace().collect()
+    }
+
+    /// The names after `--enable-<kind>=` in BUILD.md's configure line.
+    fn build_md_list(kind: &str) -> Vec<&'static str> {
+        let flag = format!("--enable-{kind}=");
+        let start = BUILD_MD
+            .find(&flag)
+            .unwrap_or_else(|| panic!("{flag} not in BUILD.md"))
+            + flag.len();
+        let end = start + BUILD_MD[start..].find([' ', '\n']).unwrap();
+        BUILD_MD[start..end].split(',').collect()
+    }
+
+    /// Every picture `probe` calls an image can be read by the release build, both from a file
+    /// (image2) and from its own piped demuxer.
+    #[test]
+    fn the_release_build_reads_every_image_probe_accepts() {
+        let decoders = script_list("DECODERS");
+        let demuxers = script_list("DEMUXERS");
+        assert!(demuxers.contains(&"image2"));
+        for codec in IMAGE_CODECS {
+            assert!(
+                decoders.contains(&codec),
+                "{codec} is in IMAGE_CODECS but not in the build script's DECODERS"
+            );
+            let pipe = match codec {
+                "mjpeg" => "image_jpeg_pipe".to_owned(),
+                other => format!("image_{other}_pipe"),
+            };
+            assert!(
+                demuxers.contains(&pipe.as_str()),
+                "{pipe} is not in the build script's DEMUXERS"
+            );
+        }
+    }
+
+    /// BUILD.md is the LGPL source offer: its configure line lists what the script enables.
+    #[test]
+    fn build_md_matches_the_build_script() {
+        for (kind, list) in [
+            ("protocol", "PROTOCOLS"),
+            ("demuxer", "DEMUXERS"),
+            ("muxer", "MUXERS"),
+            ("decoder", "DECODERS"),
+            ("hwaccel", "HWACCELS"),
+            ("encoder", "ENCODERS"),
+            ("parser", "PARSERS"),
+            ("bsf", "BSFS"),
+            ("filter", "FILTERS"),
+        ] {
+            assert_eq!(
+                build_md_list(kind),
+                script_list(list),
+                "--enable-{kind} in BUILD.md and {list} in the script differ"
+            );
+        }
+    }
+}
