@@ -606,12 +606,47 @@ fn inverse_of(record: &Record) -> Option<Op> {
 }
 
 /// Whether a log record touched any of the mismatched paths.
+///
+/// Operations name the same thing in two ways: one clip or caption (`clips.c_1.volume`,
+/// `captions.s_1`) or the track that holds it (`tracks.t_main` for `remove_track`,
+/// `tracks.t_subs.captions` for `replace_captions`). A path on a track covers every clip and
+/// caption whose ID appears in its values, before or after the change, so `theirs` lists the
+/// change in either direction (#51).
 fn touches(record: &Record, mismatches: &[Mismatch]) -> bool {
-    record.op == EXTERNAL_EDIT
-        || record
-            .pre
-            .keys()
-            .any(|p| mismatches.iter().any(|m| ops::paths_overlap(p, &m.path)))
+    if record.op == EXTERNAL_EDIT {
+        return true;
+    }
+    record.pre.iter().any(|(path, before)| {
+        mismatches.iter().any(|m| {
+            ops::paths_overlap(path, &m.path)
+                || covers(path, &[before, &record.args], &m.path)
+                || covers(&m.path, &[&m.expected, &m.found], path)
+        })
+    })
+}
+
+/// Whether `container`, a path on a whole track or one of its lists, holds the clip or caption
+/// that `item` is about. `values` are what the container held (and, for a record, its
+/// arguments), searched for the item's ID.
+fn covers(container: &str, values: &[&Value], item: &str) -> bool {
+    if !container.starts_with("tracks.") {
+        return false;
+    }
+    let mut parts = item.split('.');
+    let (Some("clips" | "captions"), Some(id)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    fn holds(value: &Value, id: &str) -> bool {
+        match value {
+            Value::Object(map) => {
+                map.get("id").and_then(Value::as_str) == Some(id)
+                    || map.values().any(|v| holds(v, id))
+            }
+            Value::Array(items) => items.iter().any(|v| holds(v, id)),
+            _ => false,
+        }
+    }
+    values.iter().any(|v| holds(v, id))
 }
 
 /// Every ID in the project and every ID the log ever mentioned.

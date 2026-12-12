@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tandemcut_core::log::{self, Actor};
 use tandemcut_core::ops::{self, Checks, Op};
-use tandemcut_core::{ApplyError, Project, Session, read_file, to_canonical_string};
+use tandemcut_core::{ApplyError, Conflict, Project, Session, read_file, to_canonical_string};
 
 struct Scratch(PathBuf);
 
@@ -579,4 +579,57 @@ fn two_processes_edit_one_file() {
         total_applied > 0 && total_conflicts > 0,
         "the test did not create any clash"
     );
+}
+
+/// A conflict lists the other side's change even when it names the same thing another way:
+/// a caption inside a track's caption list (#51).
+#[test]
+fn theirs_lists_changes_to_the_track_that_holds_the_thing() {
+    let rejected = |path: &Path, first: Value, second: Value| -> Conflict {
+        let mut app = Session::open(path, Actor::App).unwrap();
+        let mut agent = Session::open(path, Actor::Agent("claude-code".into())).unwrap();
+        let base = app.project().rev;
+        app.apply(vec![op(first)], base).unwrap();
+        match agent.apply(vec![op(second)], base) {
+            Err(ApplyError::Conflict(c)) => c,
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    };
+
+    // Their replace_captions, our set_caption.
+    let dir = Scratch::new("theirs-captions");
+    let path = dir.example();
+    let c = rejected(
+        &path,
+        json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": [
+            {"id": "s_9", "start": 0, "end": 1, "text": "new"}]}}),
+        json!({"op": "set_caption", "args": {"id": "s_1", "text": "fixed"}}),
+    );
+    assert_eq!(c.mismatches[0].path, "captions.s_1.text");
+    assert_eq!(c.theirs.len(), 1, "{:?}", c.theirs);
+    assert_eq!(c.theirs[0].op, "replace_captions");
+
+    // And the other way round: their set_caption, our replace_captions.
+    let dir = Scratch::new("theirs-captions-2");
+    let path = dir.example();
+    let c = rejected(
+        &path,
+        json!({"op": "set_caption", "args": {"id": "s_1", "text": "fixed"}}),
+        json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": []}}),
+    );
+    assert_eq!(c.mismatches[0].path, "tracks.t_subs.captions");
+    assert_eq!(c.theirs.len(), 1, "{:?}", c.theirs);
+    assert_eq!(c.theirs[0].op, "set_caption");
+
+    // A track is removed only once it is empty, so its clips conflict through remove_clip.
+    // Their remove_clip, our clip edit.
+    let dir = Scratch::new("theirs-clip");
+    let path = dir.example();
+    let c = rejected(
+        &path,
+        json!({"op": "remove_clip", "args": {"id": "c_3"}}),
+        json!({"op": "trim_clip", "args": {"id": "c_3", "out": 2}}),
+    );
+    assert_eq!(c.theirs.len(), 1, "{:?}", c.theirs);
+    assert_eq!(c.theirs[0].op, "remove_clip");
 }
