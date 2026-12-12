@@ -1403,3 +1403,144 @@ fn a_stale_save_after_a_crashed_hand_edit_keeps_the_hand_edit() {
         serde_json::from_str(&std::fs::read_to_string(&last_path).unwrap()).unwrap();
     assert_eq!(last["markers"][0]["label"], "HANDLABEL");
 }
+
+/// The `head` a project file carries, as written.
+fn file_head(path: &Path) -> String {
+    let value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    value["head"].as_str().unwrap().to_owned()
+}
+
+/// Every write logs the `head` the file then carries, on the last record of its batch: changes,
+/// undo and logged hand edits alike (#72).
+#[test]
+fn each_batch_logs_the_head_the_file_carries() {
+    let dir = Scratch::new("heads");
+    let path = dir.example();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .apply(
+            vec![
+                op(json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}})),
+                op(json!({"op": "set_clip", "args": {"id": "c_5", "fade_in": 0.5}})),
+            ],
+            0,
+        )
+        .unwrap();
+    let log = records(&path);
+    assert_eq!(log[0].head, None);
+    assert_eq!(log[1].head.as_deref(), Some(file_head(&path).as_str()));
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
+    drop(Session::open(&path, Actor::Cli).unwrap());
+    let log = records(&path);
+    assert_eq!(log[2].op, "external_edit");
+    assert_eq!(log[2].head.as_deref(), Some(file_head(&path).as_str()));
+}
+
+/// `.last` missing and a buffer opened before the agent's second change saved with `rev` raised
+/// by hand to the newest: the logged heads show it started from an older state, so it is a
+/// conflict and nothing is written. Taking the edit back (the old `rev` included) lets the next
+/// open add the logged change to it (#72).
+#[test]
+fn without_last_a_stale_save_with_a_raised_rev_is_a_conflict() {
+    let dir = Scratch::new("stale-raised-rev");
+    let path = dir.example();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
+            )],
+            0,
+        )
+        .unwrap();
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "fade_in": 0.5}}),
+            )],
+            1,
+        )
+        .unwrap();
+    drop(agent);
+    std::fs::remove_file(log::last_path(&path)).unwrap();
+    let edited = buffer
+        .replace("\"Main\"", "\"Talking head\"")
+        .replace("\"rev\": 1,", "\"rev\": 2,");
+    assert_ne!(edited, buffer.replace("\"Main\"", "\"Talking head\""));
+    std::fs::write(&path, &edited).unwrap();
+    let logged = std::fs::read(log::log_path(&path)).unwrap();
+
+    let err = Session::open(&path, Actor::Cli).err().expect("a conflict");
+    let ApplyError::Conflict(conflict) = err else {
+        panic!("expected a conflict, got {err}");
+    };
+    assert_eq!(conflict.op, "external_edit");
+    assert_eq!(conflict.mismatches[0].path, "rev");
+    assert_eq!(conflict.mismatches[0].expected, json!(1));
+    assert_eq!(conflict.mismatches[0].found, json!(2));
+    assert_eq!(conflict.theirs.len(), 1);
+    assert_eq!(conflict.theirs[0].rev, 2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(std::fs::read(log::log_path(&path)).unwrap(), logged);
+    assert!(!log::last_path(&path).exists());
+
+    // The person takes the edit back: the buffer as it was, at rev 1.
+    std::fs::write(&path, &buffer).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    let clip = &s.project().tracks[4].clips()[0];
+    assert_eq!((clip.volume, clip.fade_in), (Some(0.9), Some(0.5)));
+    assert_eq!(s.project().rev, 2);
+}
+
+/// A fresh clone has no `.last`: a hand edit of the newest state is still logged, without a
+/// patch, as before (#72).
+#[test]
+fn without_last_a_hand_edit_of_the_newest_state_is_logged() {
+    let (_dir, path) = stale_save_after(
+        "fresh-clone-edit",
+        json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
+        |text| text,
+    );
+    // The file is the agent's newest state; the person edits that.
+    drop(Session::open(&path, Actor::Cli).unwrap());
+    std::fs::remove_file(log::last_path(&path)).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    let log = records(&path);
+    assert_eq!(log.last().unwrap().op, "external_edit");
+    assert_eq!(log.last().unwrap().args, json!({}));
+}
+
+/// A log written before #72 has no heads: it still loads, and a stale save without `.last` is
+/// handled as before (logged without a patch).
+#[test]
+fn a_log_without_heads_still_works() {
+    let (_dir, path) = stale_buffer_save("old-log", |text| {
+        text.replace("\"Main\"", "\"Talking head\"")
+            .replace("\"rev\": 0", "\"rev\": 1")
+    });
+    std::fs::remove_file(log::last_path(&path)).unwrap();
+    let log_path = log::log_path(&path);
+    let old: String = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut v: Value = serde_json::from_str(line).unwrap();
+            v.as_object_mut().unwrap().remove("head");
+            format!("{}\n", serde_json::to_string(&v).unwrap())
+        })
+        .collect();
+    assert!(!old.contains("\"head\""));
+    std::fs::write(&log_path, old).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    let log = records(&path);
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].op, "external_edit");
+}

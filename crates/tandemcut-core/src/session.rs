@@ -456,6 +456,9 @@ impl Session {
         }
 
         // 6. Log first, then the JSON: a crash in between is repaired on the next open.
+        if let Some(last) = records.last_mut() {
+            last.head = Some(content_hash(&next));
+        }
         log::append(&log::log_path(&self.path), &records)?;
         if self.crash_after_log {
             std::process::abort();
@@ -568,7 +571,7 @@ impl Session {
                 Ok(next)
             }
             None => {
-                let record = self.record(
+                let mut record = self.record(
                     last + 1,
                     project.rev,
                     &at,
@@ -576,8 +579,9 @@ impl Session {
                     ABORTED,
                     json!({ "revs": revs }),
                 );
-                log::append(&log_path, &[record])?;
                 project.rev = last + 1;
+                record.head = Some(content_hash(&project));
+                log::append(&log_path, &[record])?;
                 self.write(&mut project)?;
                 Ok(project)
             }
@@ -610,7 +614,7 @@ impl Session {
             }
             None => {
                 let revs: Vec<u64> = past.iter().map(|r| r.rev).collect();
-                let record = self.record(
+                let mut record = self.record(
                     last + 1,
                     copy.rev,
                     &log::now(),
@@ -618,9 +622,10 @@ impl Session {
                     ABORTED,
                     json!({ "revs": revs }),
                 );
-                log::append(&log::log_path(&self.path), &[record])?;
                 copy.rev = last + 1;
                 copy.head = Some(content_hash(&copy));
+                record.head.clone_from(&copy.head);
+                log::append(&log::log_path(&self.path), &[record])?;
                 write_file(&last_path, &copy)?;
             }
         }
@@ -650,6 +655,11 @@ impl Session {
         let last_path = log::last_path(&self.path);
         let last = read_file(&last_path).ok();
         let logged_rev = history.last().map_or(0, |r| r.rev);
+        if last.is_none()
+            && let Some(conflict) = stale_by_heads(current, history)
+        {
+            return Err(ApplyError::Conflict(conflict));
+        }
         let clean = head_matches(current);
         if clean && current.rev >= logged_rev {
             // Keep the copy current: projects from before it existed, or a write that stopped
@@ -745,6 +755,9 @@ impl Session {
             normalize_numbers(&mut inv);
             inv
         });
+        let mut written = current.clone();
+        written.rev = rev;
+        record.head = Some(content_hash(&written));
         if !dry {
             log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
             if self.crash_after_log {
@@ -781,6 +794,7 @@ impl Session {
             pre: Map::new(),
             inv: None,
             undoes: None,
+            head: None,
         }
     }
 
@@ -1032,6 +1046,39 @@ pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<H
         since: project.rev,
         problem: issues.first().map(ToString::to_string),
     }))
+}
+
+/// Without `.last`, the log's `head`s tell a save from an older buffer apart from a hand edit
+/// of the newest state (#72): the file's `head` names an older record's state, not the newest.
+/// Its starting state is known, but the newest is not, so nothing can be merged: a conflict
+/// that names the revision to go back to. None for an edit of the newest state, a `head` no
+/// record names, or a log from before #72 (its newest record has no `head`).
+fn stale_by_heads(current: &Project, history: &[Record]) -> Option<Conflict> {
+    let newest = history.last()?;
+    let newest_head = newest.head.as_deref()?;
+    let head = current.head.as_deref()?;
+    if head == newest_head {
+        return None;
+    }
+    let started = history
+        .iter()
+        .rev()
+        .find(|r| r.head.as_deref() == Some(head))?;
+    Some(Conflict {
+        op_index: 0,
+        op: EXTERNAL_EDIT.to_owned(),
+        mismatches: vec![Mismatch {
+            path: "rev".to_owned(),
+            expected: json!(started.rev),
+            found: json!(newest.rev),
+        }],
+        external_edit: false,
+        theirs: history
+            .iter()
+            .filter(|r| r.rev > started.rev && r.op != ABORTED)
+            .cloned()
+            .collect(),
+    })
 }
 
 /// `project` with the logged `records` applied again, or None if one no longer fits: what it
