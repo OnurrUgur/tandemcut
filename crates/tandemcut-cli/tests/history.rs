@@ -279,6 +279,49 @@ fn an_invalid_hand_edit_exits_with_2() {
     ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
 }
 
+/// A hand edit that gives a field the wrong type is an invalid hand edit too: exit 2, not 1.
+#[test]
+fn a_hand_edit_with_a_wrong_type_exits_with_2() {
+    let dir = Scratch::project("hand-edit-type");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let broken = before.replace("\"fps\": 30", "\"fps\": \"thirty\"");
+    assert_ne!(broken, before);
+    std::fs::write(&file, &broken).unwrap();
+
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "1", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["error"]["code"], "EDITED_INVALID");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+}
+
+/// Undoing the session that noticed a hand edit keeps the hand edit (#57 review).
+#[test]
+fn undo_session_keeps_a_hand_edit() {
+    let dir = Scratch::project("hand-edit-session");
+    let file = dir.0.join("film.tandem.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, before.replace("\"Main\"", "\"Edited by hand\"")).unwrap();
+    let out = json_out(&tandemcut(
+        &dir.0,
+        &["marker", "add", "--at", "1", "--json"],
+    ));
+    assert_eq!(out["ok"], true, "{out}");
+    let session = log_session_of_last(&dir.0);
+
+    ok(&dir.0, &["undo", "--session", &session]);
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.contains("\"Edited by hand\""), "{after}");
+    assert!(!after.contains("\"markers\""), "{after}");
+}
+
+/// The session of the newest record in the log.
+fn log_session_of_last(dir: &Path) -> String {
+    let text = std::fs::read_to_string(dir.join("film.tandem.log.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    last["session"].as_str().unwrap().to_owned()
+}
+
 #[test]
 fn nothing_to_undo_or_redo_exits_with_1() {
     let dir = Scratch::new("nothing");

@@ -373,6 +373,91 @@ fn an_invalid_hand_edit_is_refused() {
     assert_eq!(records(&path)[0].op, "external_edit");
 }
 
+/// A hand edit that gives a field the wrong type (`"start": "1:02"`) is an invalid hand edit too,
+/// not an unreadable file.
+#[test]
+fn a_hand_edit_with_a_wrong_type_is_refused_as_invalid() {
+    let dir = Scratch::new("hand-edit-type");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let broken = text.replace("\"volume\": 0.25", "\"volume\": \"loud\"");
+    assert_ne!(broken, text);
+    std::fs::write(&path, &broken).unwrap();
+
+    let err = Session::open(&path, Actor::Cli).err().expect("refused");
+    let ApplyError::EditedInvalid(issues) = &err else {
+        panic!("expected EditedInvalid, got {err}");
+    };
+    assert_eq!(issues[0].code, "BAD_SHAPE");
+    assert!(issues[0].path.contains("volume"), "{}", issues[0]);
+    assert!(records(&path).is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+}
+
+/// After a crash, an invalid hand edit cancels the crashed change once; opening again while the
+/// file is still refused adds nothing to the log.
+#[test]
+fn a_crash_then_an_invalid_hand_edit_is_cancelled_once() {
+    let dir = Scratch::new("abort-invalid");
+    let path = dir.example();
+    assert!(!spawn_child("crash", &path, &[]).wait().unwrap().success());
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"volume\": 0.25", "\"volume\": 5")).unwrap();
+
+    for _ in 0..3 {
+        let err = Session::open(&path, Actor::Cli).err().expect("refused");
+        assert!(matches!(err, ApplyError::EditedInvalid(_)), "{err}");
+    }
+    let ops: Vec<String> = records(&path).into_iter().map(|r| r.op).collect();
+    assert_eq!(ops, ["set_clip", "aborted"]);
+
+    std::fs::write(&path, text.replace("\"volume\": 0.25", "\"volume\": 0.9")).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    let ops: Vec<String> = records(&path).into_iter().map(|r| r.op).collect();
+    assert_eq!(ops, ["set_clip", "aborted", "external_edit"]);
+}
+
+/// A file written before the width rule changed (#53) keeps its old layout and `head` until the
+/// next change; it is not taken for a hand edit.
+#[test]
+fn a_file_in_the_layout_before_53_is_not_a_hand_edit() {
+    let dir = Scratch::new("legacy-layout");
+    let path = dir.example();
+    let mut project = read_file(&path).unwrap();
+    project.markers = Some(vec![
+        serde_json::from_value(json!({"id": "m_1", "time": 1, "label": "ş".repeat(40)})).unwrap(),
+    ]);
+    let legacy = tandemcut_core::canonical::legacy_file_for_tests(&project);
+    project.head = None;
+    assert_ne!(
+        legacy,
+        tandemcut_core::to_canonical_string(&project),
+        "the layouts differ"
+    );
+    std::fs::write(&path, &legacy).unwrap();
+
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    assert!(records(&path).is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+
+    // The next change writes the current layout.
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+        )],
+        0,
+    )
+    .unwrap();
+    let written = read_file(&path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        tandemcut_core::to_canonical_string(&written)
+    );
+    assert_eq!(records(&path).len(), 1);
+}
+
 /// Changing only the layout of the file, or its `rev`, logs nothing.
 #[test]
 fn a_formatting_only_edit_logs_nothing() {

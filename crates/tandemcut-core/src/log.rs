@@ -67,6 +67,8 @@ pub struct Record {
     /// UTC time, such as `2026-12-12T10:04:11Z`.
     pub at: String,
     pub by: String,
+    /// The session that made the change. None for a direct edit of the file (`external_edit`):
+    /// it is a person's, not the session's that noticed it, so undo by session leaves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     /// Operations of one command share a batch; undo takes back a whole batch.

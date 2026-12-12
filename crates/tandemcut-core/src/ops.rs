@@ -661,12 +661,13 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
         Op::AddMarker { marker, .. } => put(format!("markers.{}", str_id(marker))),
         Op::RemoveMarker { id, .. } => put(format!("markers.{id}")),
         // Every place the patch writes or reads, by JSON Pointer: undoing a direct edit expects
-        // the values that edit left there.
+        // the values that edit left there. The patch names array elements by index, so it also
+        // expects each element to be the one it was (see [`patch_guards`]).
         Op::Patch { patch } => {
             for step in patch {
                 for key in ["path", "from"] {
                     if let Some(pointer) = step.get(key).and_then(Value::as_str) {
-                        put(pointer.to_owned());
+                        patch_guards(root, pointer).into_iter().for_each(&mut put);
                     }
                 }
             }
@@ -683,6 +684,63 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
                 }
             }
         }
+    }
+    out
+}
+
+/// The `pre` paths that make a JSON Patch step at `pointer` safe to apply later.
+///
+/// A patch names array elements by index (`/tracks/0/clips/1/start`), and a later change can
+/// shift or rewrite the element at that index. So every array element on the way is pinned:
+/// by its `id` when it has one, and whole when it has none. The element the step lands in is
+/// pinned whole when the step adds, removes or replaces it, or changes its `id`: then the patch
+/// turns one thing into another (a removed clip comes back by rewriting the clip that took its
+/// place), and any later change to that element would end up on the wrong thing (#57).
+/// Otherwise the step's own path is enough.
+fn patch_guards(root: &Value, pointer: &str) -> Vec<String> {
+    let segments: Vec<String> = pointer
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
+    // (pointer to the element, the element as it is now, segments after it)
+    let mut elements: Vec<(String, Option<&Value>, usize)> = Vec::new();
+    let mut prefix = String::new();
+    let mut node = Some(root);
+    for (i, segment) in segments.iter().enumerate() {
+        let in_array = node.is_some_and(Value::is_array);
+        node = node.and_then(|n| match n {
+            Value::Array(items) => segment.parse::<usize>().ok().and_then(|k| items.get(k)),
+            Value::Object(map) => map.get(segment.as_str()),
+            _ => None,
+        });
+        prefix.push('/');
+        prefix.push_str(&escape(segment));
+        if in_array && segment != "-" {
+            elements.push((prefix.clone(), node, i + 1));
+        }
+    }
+    let Some(((inner, inner_value, rest), outer)) = elements.split_last() else {
+        return vec![pointer.to_owned()];
+    };
+    let has_id = |v: &Option<&Value>| v.is_some_and(|v| v.get("id").is_some());
+    let mut out: Vec<String> = outer
+        .iter()
+        .map(|(path, value, _)| {
+            if has_id(value) {
+                format!("{path}/id")
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    let rest = &segments[*rest..];
+    if rest.is_empty() || rest[0] == "id" || !has_id(inner_value) {
+        out.push(inner.clone());
+    } else {
+        out.push(format!("{inner}/id"));
+        out.push(pointer.to_owned());
     }
     out
 }

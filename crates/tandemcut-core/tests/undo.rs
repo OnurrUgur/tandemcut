@@ -535,6 +535,97 @@ fn a_direct_edit_without_a_copy_cannot_be_undone() {
     assert_eq!(clip_field(&path, "c_1", "out"), json!(10.9));
 }
 
+/// Writes `edit` applied to the file's JSON, as a person editing it by hand would.
+fn hand_edit(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    edit(&mut value);
+    std::fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+}
+
+/// A direct edit names clips by their place in the list. Removing `c_1` by hand rewrites the
+/// first clip into `c_2`; undoing that edit after a later change to `c_2` must not move the change
+/// onto the clip that comes back (#57 review).
+#[test]
+fn undoing_a_direct_removal_does_not_move_a_later_change_to_another_clip() {
+    let dir = Scratch::new("external-shift");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.remove(0);
+        clips[0].as_object_mut().unwrap().remove("transition_in");
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_2", "volume": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let err = s.undo(Selector::Rev(1)).unwrap_err();
+    assert!(matches!(err, ApplyError::Conflict(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(clip_field(&path, "c_2", "volume"), json!(0.5));
+}
+
+/// The same direct removal can still be undone when later changes are elsewhere; `c_1` comes back
+/// as it was and `c_2` keeps what happened to it.
+#[test]
+fn undoing_a_direct_removal_after_an_unrelated_change() {
+    let dir = Scratch::new("external-shift-ok");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    let c1 = clip_field(&path, "c_1", "out");
+    hand_edit(&path, |v| {
+        let clips = v["tracks"][0]["clips"].as_array_mut().unwrap();
+        clips.remove(0);
+        clips[0].as_object_mut().unwrap().remove("transition_in");
+    });
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+        )],
+        1,
+    )
+    .unwrap();
+    s.undo(Selector::Rev(1)).unwrap();
+    assert_eq!(clip_field(&path, "c_1", "out"), c1);
+    assert_eq!(clip_field(&path, "c_2", "start"), json!(7.5));
+    assert_eq!(clip_field(&path, "c_3", "opacity"), json!(0.5));
+}
+
+/// A direct edit belongs to no session, so undoing the session that noticed it keeps it.
+#[test]
+fn undoing_a_session_keeps_a_direct_edit_it_noticed() {
+    let dir = Scratch::new("external-session");
+    let path = dir.example();
+    Session::open(&path, Actor::Cli).unwrap();
+    hand_edit(&path, |v| v["tracks"][0]["name"] = json!("Edited by hand"));
+    let mut s = Session::open(&path, agent()).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "add_marker", "args": {"marker": {"time": 1}}}),
+        )],
+        1,
+    )
+    .unwrap();
+    let log = records(&path);
+    assert_eq!(
+        (log[0].op.as_str(), log[0].session.as_deref()),
+        ("external_edit", None)
+    );
+
+    let id = s.id().to_owned();
+    s.undo(Selector::Session(id)).unwrap();
+    let project = read_file(&path).unwrap();
+    assert_eq!(project.tracks[0].name.as_deref(), Some("Edited by hand"));
+    assert!(project.markers.iter().flatten().all(|m| m.time != 1.0));
+}
+
 #[test]
 fn nothing_to_undo() {
     let dir = Scratch::new("nothing");

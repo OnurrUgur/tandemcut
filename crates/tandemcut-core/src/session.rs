@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::canonical::normalize_numbers;
+use crate::canonical::{head_matches, head_names};
 use crate::history::{Selector, View};
 use crate::log::{self, ABORTED, Actor, EXTERNAL_EDIT, Record};
 use crate::ops::{self, Checks, Op, OpError};
@@ -224,6 +225,7 @@ impl Session {
     }
 
     /// Test hook: end the process right after the log is written, before the JSON is.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn crash_after_log_for_tests(&mut self) {
         self.crash_after_log = true;
@@ -231,6 +233,7 @@ impl Session {
 
     /// Test hook: leave `path` out of every operation's `pre`, as a broken operation would, so
     /// the stress test can show it catches stale changes that get through (#50).
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn drop_pre_for_tests(&mut self, path: &str) {
         self.drop_pre = Some(path.to_owned());
@@ -243,7 +246,7 @@ impl Session {
     ) -> Result<(Applied, Project), ApplyError> {
         let _lock = self.lock()?;
         let mut current = if mode.dry {
-            read_file(&self.path)?
+            self.read_current()?
         } else {
             self.recover()?
         };
@@ -437,14 +440,35 @@ impl Session {
         Ok((applied, next))
     }
 
+    /// Reads the JSON. A file TandemCut has written before (it has a log or a copy of the last
+    /// saved state) that no longer reads as a project was edited by hand: a wrong type, say
+    /// `"start": "1:02"`, or broken JSON. That is [`ApplyError::EditedInvalid`], like any other
+    /// invalid hand edit.
+    fn read_current(&self) -> Result<Project, ApplyError> {
+        read_file(&self.path).map_err(|e| match e {
+            LoadError::Invalid(issue)
+                if log::log_path(&self.path).exists() || log::last_path(&self.path).exists() =>
+            {
+                ApplyError::EditedInvalid(vec![issue])
+            }
+            e => e.into(),
+        })
+    }
+
     /// Reads the JSON and finishes what a crashed writer left: log records past the file's
     /// revision are applied again if what they expected still holds, otherwise cancelled with an
     /// `aborted` record. Call with the lock held.
     fn recover(&mut self) -> Result<Project, ApplyError> {
-        let mut project = read_file(&self.path)?;
+        let mut project = self.read_current()?;
         let log_path = log::log_path(&self.path);
         let history = log::read(&log_path)?;
-        let pending: Vec<&Record> = history.iter().filter(|r| r.rev > project.rev).collect();
+        // Records already cancelled stay cancelled: while the file is refused (an invalid hand
+        // edit after a crash), every open would otherwise cancel them again.
+        let aborted = aborted_revs(&history);
+        let pending: Vec<&Record> = history
+            .iter()
+            .filter(|r| r.rev > project.rev && r.op != ABORTED && !aborted.contains(&r.rev))
+            .collect();
         if pending.is_empty() {
             return Ok(project);
         }
@@ -454,14 +478,14 @@ impl Session {
         if read_file(&log::last_path(&self.path)).is_ok_and(|last| last.rev > project.rev) {
             return Ok(project);
         }
-        let last = pending.iter().map(|r| r.rev).max().unwrap_or(project.rev);
+        let last = history.iter().map(|r| r.rev).max().unwrap_or(project.rev);
         let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
         let at = log::now();
 
         // The JSON was edited by hand after the crash: the logged change was made against a file
         // that no longer exists. Cancel it; the caller then logs the hand edit. Never re-apply
         // over it.
-        if project.head.as_deref() != Some(content_hash(&project).as_str()) {
+        if !head_matches(&project) {
             let aborted = self.record(
                 last + 1,
                 project.rev,
@@ -547,7 +571,7 @@ impl Session {
         let last_path = log::last_path(&self.path);
         let last = read_file(&last_path).ok();
         let logged_rev = history.last().map_or(0, |r| r.rev);
-        let clean = current.head.as_deref() == Some(content_hash(current).as_str());
+        let clean = head_matches(current);
         if clean && current.rev >= logged_rev {
             // Keep the copy current: projects from before it existed, or a write that stopped
             // between the file and the copy.
@@ -568,9 +592,8 @@ impl Session {
         }
         // `.last` must be the state the edit started from: the one the file's `head` names, or
         // the newest logged state. Otherwise the diff would be wrong.
-        let last = last.filter(|last| {
-            current.head.as_deref() == Some(content_hash(last).as_str()) || last.rev == logged_rev
-        });
+        let last =
+            last.filter(|last| head_names(current.head.as_deref(), last) || last.rev == logged_rev);
         let (args, inv) = match &last {
             Some(last) => {
                 let issues = new_issues(last, current);
@@ -590,7 +613,9 @@ impl Session {
         let rev = logged_rev.max(current.rev) + 1;
         let batch = new_token("b", &self.path);
         let mut record = self.record(rev, rev - 1, &log::now(), &batch, EXTERNAL_EDIT, args);
+        // Not part of the session that noticed it: undo by session never takes a person's edit.
         record.by = "external".to_owned();
+        record.session = None;
         record.inv = inv.map(|mut inv| {
             normalize_numbers(&mut inv);
             inv
@@ -678,12 +703,7 @@ fn rebuild_with(
     base_rev: u64,
     mut visit: impl FnMut(&Value, &Record) -> Option<()>,
 ) -> Option<Value> {
-    let aborted: HashSet<u64> = history
-        .iter()
-        .filter(|r| r.op == ABORTED)
-        .flat_map(|r| r.args["revs"].as_array().cloned().unwrap_or_default())
-        .filter_map(|v| v.as_u64())
-        .collect();
+    let aborted = aborted_revs(history);
     let mut state = current.clone();
     for record in history.iter().rev().filter(|r| r.rev > base_rev) {
         if (record.op == EXTERNAL_EDIT && record.inv.is_none())
@@ -697,6 +717,16 @@ fn rebuild_with(
         ops::apply(&mut state, &op, Checks { locks: false }).ok()?;
     }
     Some(state)
+}
+
+/// The revisions that `aborted` records cancelled.
+fn aborted_revs(history: &[Record]) -> HashSet<u64> {
+    history
+        .iter()
+        .filter(|r| r.op == ABORTED)
+        .flat_map(|r| r.args["revs"].as_array().cloned().unwrap_or_default())
+        .filter_map(|v| v.as_u64())
+        .collect()
 }
 
 fn inverse_of(record: &Record) -> Option<Op> {

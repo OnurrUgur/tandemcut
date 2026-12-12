@@ -27,20 +27,60 @@ pub fn to_canonical_string(project: &Project) -> String {
 
 /// Writes any JSON value in canonical form, with a trailing newline.
 pub fn value_to_canonical_string(value: &Value) -> String {
+    layout(value, Width::Current)
+}
+
+fn layout(value: &Value, width: Width) -> String {
     let mut out = String::new();
-    write_value(&mut out, value, 0, 0, 0);
+    write_value(&mut out, value, width, 0, 0, 0);
     out.push('\n');
     out
+}
+
+/// How the width of a one-line object or array is counted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Width {
+    /// Characters, counting a trailing comma (#53).
+    Current,
+    /// Bytes, without the comma: the rule before #53. Only used to recognise `head` hashes that
+    /// files written by earlier builds carry.
+    Legacy,
 }
 
 /// The content hash stored in `head`: the first 16 hex characters of the SHA-256 of the canonical
 /// file without its `head` field.
 pub fn content_hash(project: &Project) -> String {
+    hash(project, Width::Current)
+}
+
+/// Whether the project's `head` names its content: hashed under the current layout, or under the
+/// layout before #53, which files written by earlier builds still carry until their next write.
+pub fn head_matches(project: &Project) -> bool {
+    head_names(project.head.as_deref(), project)
+}
+
+/// Whether `head` is the content hash of `project`, under either layout (see [`head_matches`]).
+pub fn head_names(head: Option<&str>, project: &Project) -> bool {
+    head.is_some_and(|head| head == content_hash(project) || head == hash(project, Width::Legacy))
+}
+
+/// Test hook: the file an earlier build (before #53) would have written for `project`, with its
+/// `head`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn legacy_file_for_tests(project: &Project) -> String {
+    let mut project = project.clone();
+    project.head = Some(hash(&project, Width::Legacy));
+    let value = serde_json::to_value(&project).expect("a project always serializes to JSON");
+    layout(&value, Width::Legacy)
+}
+
+fn hash(project: &Project, width: Width) -> String {
     let mut value = serde_json::to_value(project).expect("a project always serializes to JSON");
     if let Value::Object(map) = &mut value {
         map.shift_remove("head");
     }
-    let digest = Sha256::digest(value_to_canonical_string(&value).as_bytes());
+    let digest = Sha256::digest(layout(&value, width).as_bytes());
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -64,8 +104,22 @@ pub fn normalize_numbers(value: &mut Value) {
 
 /// `prefix` is the number of characters already on the current line (indent and key); `tail` is
 /// the number that will follow the value on the same line (1 for a comma).
-fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize, tail: usize) {
-    let fits = |line: &str| prefix + line.chars().count() + tail <= LINE_WIDTH;
+fn write_value(
+    out: &mut String,
+    value: &Value,
+    width: Width,
+    indent: usize,
+    prefix: usize,
+    tail: usize,
+) {
+    let fits = |line: &str| match width {
+        Width::Current => prefix + line.chars().count() + tail <= LINE_WIDTH,
+        Width::Legacy => prefix + line.len() <= LINE_WIDTH,
+    };
+    let len = |key: &str| match width {
+        Width::Current => key.chars().count(),
+        Width::Legacy => key.len(),
+    };
     match value {
         Value::Object(map) if map.is_empty() => out.push_str("{}"),
         Value::Array(items) if items.is_empty() => out.push_str("[]"),
@@ -84,7 +138,7 @@ fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize, ta
                 out.push_str(&key);
                 out.push_str(": ");
                 let comma = usize::from(i + 1 < map.len());
-                write_value(out, item, inner, inner + key.chars().count() + 2, comma);
+                write_value(out, item, width, inner, inner + len(&key) + 2, comma);
                 if i + 1 < map.len() {
                     out.push(',');
                 }
@@ -105,7 +159,7 @@ fn write_value(out: &mut String, value: &Value, indent: usize, prefix: usize, ta
             for (i, item) in items.iter().enumerate() {
                 push_indent(out, inner);
                 let comma = usize::from(i + 1 < items.len());
-                write_value(out, item, inner, inner, comma);
+                write_value(out, item, width, inner, inner, comma);
                 if i + 1 < items.len() {
                     out.push(',');
                 }
