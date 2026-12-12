@@ -27,6 +27,13 @@ jobs:
           persist-credentials: false
       # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
       - run: rustup show active-toolchain || rustup toolchain install
+      # FFmpeg 9.1 for tandemcut-media (decision D2). Homebrew's build is GPL: fine for tests,
+      # never shipped. Its version is part of the cache key: ffmpeg-sys-next does not rebuild
+      # its bindings when Homebrew moves to a new FFmpeg.
+      - id: ffmpeg
+        run: |
+          brew install ffmpeg pkg-config
+          echo "version=$(pkg-config --modversion libavcodec)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -34,8 +41,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -59,6 +66,9 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
+      # Ubuntu packages an older FFmpeg than the 9.1 we target; tandemcut-media only needs its
+      # common API so far. A real Linux target comes with #41.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev pkg-config clang
       - run: cargo build --workspace --locked
 
   deny:
