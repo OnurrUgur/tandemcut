@@ -418,9 +418,10 @@ pub(crate) fn open_session(path: &Path) -> Result<Session, Failure> {
         Session::open(path, actor().map_err(Failure::input)?).map_err(|e| match e {
             ApplyError::Conflict(conflict) if conflict.op == EXTERNAL_EDIT => Failure::StaleSave {
                 conflict,
-                last_file: tandemcut_core::log::last_path(path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned()),
+                last_file: Some(tandemcut_core::log::last_path(path))
+                    .filter(|last| last.is_file())
+                    .and_then(|last| last.file_name().map(|n| n.to_string_lossy().into_owned())),
+                last_missing: !tandemcut_core::log::last_path(path).is_file(),
             },
             e => Failure::apply(e),
         })?;
@@ -1138,6 +1139,8 @@ pub(crate) enum Failure {
     StaleSave {
         conflict: tandemcut_core::Conflict,
         last_file: Option<String>,
+        /// No `.last` copy exists, so the newest state is only in the log (#66).
+        last_missing: bool,
     },
 }
 
@@ -1161,12 +1164,14 @@ impl Failure {
                 return Failure::StaleSave {
                     conflict: c,
                     last_file: None,
+                    last_missing: false,
                 }
                 .report(json);
             }
             Failure::StaleSave {
                 conflict: c,
                 last_file,
+                last_missing,
             } => {
                 // Saved at a revision whose state the log cannot rebuild: what the person
                 // changed is unknown, so nothing is merged.
@@ -1196,13 +1201,20 @@ impl Failure {
                 if c.theirs.len() > SHOWN {
                     lines.push(format!("  and {} more changes", c.theirs.len() - SHOWN));
                 }
-                let copy = match &last_file {
-                    Some(name) => format!("as {name}"),
-                    None => "in a hidden file ending in .last".to_owned(),
-                };
-                lines.push(format!(
-                    "Nothing was logged. Reload the file in your editor (the newest version is kept next to it {copy}) and make your edit again."
-                ));
+                lines.push(if last_missing {
+                    format!(
+                        "Nothing was logged. No copy of the newest version was found next to the file (its hidden .last file is missing), so the changes above are only in the log. Take your edit back in your editor and save, so the file is revision {} again: the next command then adds those changes to it. Then make your edit again.",
+                        shown(&c.mismatches[0].expected)
+                    )
+                } else {
+                    let copy = match &last_file {
+                        Some(name) => format!("as {name}"),
+                        None => "in a hidden file ending in .last".to_owned(),
+                    };
+                    format!(
+                        "Nothing was logged. Reload the file in your editor (the newest version is kept next to it {copy}) and make your edit again."
+                    )
+                });
                 (
                     EXIT_CONFLICT,
                     json!({

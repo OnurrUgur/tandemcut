@@ -511,9 +511,27 @@ impl Session {
             return Ok(project);
         }
 
-        // The JSON was edited by hand after the crash: the logged change was made against a file
-        // that no longer exists. Cancel it; the caller then logs the hand edit. Never re-apply
-        // over it.
+        // Edited by hand and older than the log, with no copy of the last written state. A crash
+        // before the file was written, then a hand edit, looks the same as an editor buffer
+        // opened before the logged changes and saved after them; cancelling them would silently
+        // undo finished work (#66). Nothing is written until the person sorts it out.
+        if !head_matches(&project) && read_file(&log::last_path(&self.path)).is_err() {
+            return Err(ApplyError::Conflict(Conflict {
+                op_index: 0,
+                op: EXTERNAL_EDIT.to_owned(),
+                mismatches: vec![Mismatch {
+                    path: "rev".to_owned(),
+                    expected: json!(project.rev),
+                    found: json!(last),
+                }],
+                external_edit: false,
+                theirs: pending.into_iter().cloned().collect(),
+            }));
+        }
+
+        // The JSON was edited by hand after the crash (the copy of the last written state is the
+        // file's own revision): the logged change was made against a file that no longer exists.
+        // Cancel it; the caller then logs the hand edit. Never re-apply over it.
         if !head_matches(&project) {
             let aborted = self.record(
                 last + 1,

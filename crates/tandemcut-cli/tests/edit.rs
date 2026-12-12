@@ -800,6 +800,45 @@ fn a_save_from_an_older_revision_keeps_later_changes_or_says_what_clashed() {
     assert_eq!(log_lines(&dir.0).len(), before);
 }
 
+/// A stale save with no `.last` copy next to the file never cancels a logged change (#66): the
+/// command stops, says how to get out, and the change is kept once the hand edit is taken back.
+#[test]
+fn a_stale_save_without_a_last_copy_stops_and_keeps_the_logged_change() {
+    let dir = Scratch::project("stale-no-last");
+    let file = dir.0.join("film.tandem.json");
+    let opened = std::fs::read_to_string(&file).unwrap();
+    tandemcut_env(
+        &dir.0,
+        &["settings", "--fps", "25"],
+        Some("agent:claude-code"),
+    );
+    std::fs::remove_file(dir.0.join(".film.tandem.last")).unwrap();
+
+    let mut save: Value = serde_json::from_str(&opened).unwrap();
+    save["settings"]["background"] = json!("#202020");
+    std::fs::write(&file, serde_json::to_string_pretty(&save).unwrap()).unwrap();
+    let before = log_lines(&dir.0);
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "1"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("No copy of the newest version was found"),
+        "{err}"
+    );
+    assert!(err.contains("so the file is revision 3 again"), "{err}");
+    assert_eq!(log_lines(&dir.0), before);
+
+    std::fs::write(&file, &opened).unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "1"]);
+    let now: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(now["settings"]["fps"], json!(25));
+    let ops: Vec<Value> = log_lines(&dir.0)
+        .into_iter()
+        .map(|l| l["op"].clone())
+        .collect();
+    assert!(!ops.contains(&json!("aborted")), "{ops:?}");
+}
+
 #[test]
 fn setting_what_is_already_there_logs_nothing() {
     let dir = Scratch::project("noop");
