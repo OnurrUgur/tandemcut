@@ -234,18 +234,21 @@ fn rss_kb() -> u64 {
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
 }
 
-/// Ten minutes of 1080p30 H.264, decoded through: memory must stay flat. Slow (it first makes the
-/// file), so it runs only when asked: `cargo test -p tandemcut-media --test decode -- --ignored
-/// --nocapture`. Prints the decode speed for the PR.
-#[test]
-#[ignore = "makes and decodes ten minutes of 1080p; run with --ignored"]
-fn ten_minutes_of_1080p_decode_in_flat_memory() {
-    let Some(dir) = fixtures() else { return };
-    let path = dir.join("long-1080p.mp4");
+/// Makes `name` in the fixtures folder if it is missing: 1080p30 H.264 with an AAC sine track,
+/// `seconds` long. The sound matters: each decoder must skip the other stream's packets without
+/// keeping them.
+fn make_1080p_with_sound(dir: &Path, name: &str, seconds: u32) -> std::path::PathBuf {
+    let path = dir.join(name);
     if !path.exists() {
         let ok = Command::new("ffmpeg")
             .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=1920x1080:rate=30:duration=600")
+            .arg(format!(
+                "testsrc2=size=1920x1080:rate=30:duration={seconds}"
+            ))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!(
+                "sine=frequency=440:sample_rate=48000:duration={seconds}"
+            ))
             .args([
                 "-c:v",
                 "libx264",
@@ -253,6 +256,9 @@ fn ten_minutes_of_1080p_decode_in_flat_memory() {
                 "ultrafast",
                 "-pix_fmt",
                 "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
             ])
             .arg(&path)
             .status()
@@ -260,7 +266,58 @@ fn ten_minutes_of_1080p_decode_in_flat_memory() {
             .success();
         assert!(ok, "could not make {}", path.display());
     }
+    path
+}
+
+/// Reading only the sound of a 1080p video skips about 2 MB of picture a second: none of it may
+/// stay in memory (a reused packet leaked every skipped one).
+#[test]
+fn skipped_packets_of_another_stream_are_not_kept() {
+    let Some(dir) = fixtures() else { return };
+    let path = make_1080p_with_sound(&dir, "short-1080p-aac.mp4", 20);
+    let growth = measure_audio(&path);
+    assert!(growth < 15, "memory grew by {growth} MB");
+}
+
+/// Ten minutes of 1080p30 H.264 with sound, decoded through by both decoders: memory must stay
+/// flat. Slow (it first makes the file), so it runs only when asked: `cargo test -p
+/// tandemcut-media --test decode -- --ignored --nocapture`. Prints the decode speed for the PR.
+#[test]
+#[ignore = "makes and decodes ten minutes of 1080p; run with --ignored"]
+fn ten_minutes_of_1080p_decode_in_flat_memory() {
+    let Some(dir) = fixtures() else { return };
+    let path = make_1080p_with_sound(&dir, "long-1080p-aac.mp4", 600);
     measure(&path, PixelFormat::Nv12);
+    let growth = measure_audio(&path);
+    assert!(growth < 20, "audio: memory grew by {growth} MB");
+}
+
+/// Reads all the sound of `path` and returns how many MB memory grew after the first second.
+fn measure_audio(path: &Path) -> u64 {
+    let mut decoder = AudioDecoder::open(path, 48_000).unwrap();
+    // Warm up: buffers are made with the first blocks.
+    for _ in 0..48 {
+        decoder.next_block().unwrap();
+    }
+    let before = rss_kb();
+    let mut peak = before;
+    let mut blocks = 0u64;
+    let mut end = 0.0;
+    while let Some(block) = decoder.next_block().unwrap() {
+        blocks += 1;
+        end = block.start + block.frames() as f64 / 48_000.0;
+        if blocks.is_multiple_of(200) {
+            peak = peak.max(rss_kb());
+        }
+    }
+    peak = peak.max(rss_kb());
+    let growth = peak.saturating_sub(before) / 1024;
+    println!(
+        "{}: sound to {end:.1} s, memory {} MB at the start, grew {growth} MB",
+        path.display(),
+        before / 1024,
+    );
+    growth
 }
 
 fn measure(path: &Path, format: PixelFormat) {

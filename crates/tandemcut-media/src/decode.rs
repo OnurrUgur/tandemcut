@@ -270,8 +270,10 @@ impl VideoDecoder {
 
     /// Sends the next packet of the stream to the decoder, or the end of the stream.
     fn feed(&mut self) -> Result<(), Error> {
-        let mut packet = ffmpeg::Packet::empty();
         loop {
+            // A fresh packet for every read: `av_read_frame` does not release what a reused
+            // packet holds, so each skipped packet of another stream would leak.
+            let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut self.input) {
                 Ok(()) if packet.stream() == self.stream => {
                     match self.decoder.send_packet(&packet) {
@@ -550,8 +552,10 @@ impl AudioDecoder {
     }
 
     fn feed(&mut self) -> Result<(), Error> {
-        let mut packet = ffmpeg::Packet::empty();
         loop {
+            // A fresh packet for every read: `av_read_frame` does not release what a reused
+            // packet holds, so each skipped packet of another stream would leak.
+            let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut self.input) {
                 Ok(()) if packet.stream() == self.stream => {
                     match self.decoder.send_packet(&packet) {
