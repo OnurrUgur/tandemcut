@@ -1,0 +1,1 @@
+$.tracks[3].clips[0].transition_in: transition_in is only for clips on video tracks

@@ -1,0 +1,1 @@
+$.tracks[0].clips[0].start: start cannot be negative, got -1

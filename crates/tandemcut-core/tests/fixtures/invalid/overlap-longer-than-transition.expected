@@ -1,0 +1,1 @@
+$.tracks[0].clips[1].start: clip c_2 overlaps clip c_1 by 1 s on track t_main; its transition_in allows 0.5 s

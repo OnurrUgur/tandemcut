@@ -1,0 +1,616 @@
+//! Checks a project beyond its JSON shape: unique IDs, references, overlaps, ranges.
+//!
+//! Every problem is an [`Issue`] with a JSON path, a stable code for programs and a plain-English
+//! message for people.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use serde::Serialize;
+
+use crate::model::{AssetKind, Caption, Clip, Project, Style, Track, TrackKind};
+
+/// Two times closer than this are treated as equal (float noise, not a real overlap).
+const EPSILON: f64 = 1e-6;
+
+/// Transition types v1 can render. A data-driven list, so more can be added later (D11).
+pub const TRANSITION_TYPES: &[&str] = &["fade"];
+/// Text animations v1 can render.
+pub const ANIMATIONS: &[&str] = &["none", "fade"];
+
+/// One problem found in a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Issue {
+    /// JSON path, such as `$.tracks[0].clips[1].out`.
+    pub path: String,
+    /// Stable code, such as `CLIP_OVERLAP`.
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Issue {
+    pub fn new(path: impl Into<String>, code: &'static str, message: impl Into<String>) -> Issue {
+        Issue {
+            path: path.into(),
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for Issue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+/// Returns every problem in the project; an empty list means it is valid.
+pub fn validate(project: &Project) -> Vec<Issue> {
+    let mut v = Validator {
+        project,
+        issues: Vec::new(),
+        ids: HashMap::new(),
+    };
+    v.run();
+    v.issues
+}
+
+struct Validator<'a> {
+    project: &'a Project,
+    issues: Vec<Issue>,
+    /// Every ID seen so far and the path where it was first used.
+    ids: HashMap<&'a str, String>,
+}
+
+impl<'a> Validator<'a> {
+    fn push(&mut self, path: impl Into<String>, code: &'static str, message: impl Into<String>) {
+        self.issues.push(Issue::new(path, code, message));
+    }
+
+    fn run(&mut self) {
+        self.settings();
+        let p = self.project;
+        for (i, asset) in p.assets.iter().enumerate() {
+            self.id(&asset.id, format!("$.assets[{i}].id"));
+        }
+        for (t, track) in p.tracks.iter().enumerate() {
+            self.track(t, track);
+        }
+        for (i, marker) in p.markers().iter().enumerate() {
+            let path = format!("$.markers[{i}]");
+            self.id(&marker.id, format!("{path}.id"));
+            self.non_negative(marker.time, format!("{path}.time"), "the marker time");
+        }
+    }
+
+    fn settings(&mut self) {
+        let s = &self.project.settings;
+        for (value, name) in [(s.width, "width"), (s.height, "height")] {
+            if value == 0 || value % 2 != 0 {
+                self.push(
+                    format!("$.settings.{name}"),
+                    "BAD_SIZE",
+                    format!(
+                        "{name} must be a positive even number (H.264 needs that), got {value}"
+                    ),
+                );
+            }
+        }
+        if !(s.fps > 0.0 && s.fps <= 240.0) {
+            self.push(
+                "$.settings.fps",
+                "OUT_OF_RANGE",
+                format!("fps must be above 0 and at most 240, got {}", s.fps),
+            );
+        }
+        if s.sample_rate == Some(0) {
+            self.push(
+                "$.settings.sample_rate",
+                "OUT_OF_RANGE",
+                "sample_rate must be above 0",
+            );
+        }
+        if let Some(color) = &s.background {
+            self.color(color, "$.settings.background".to_owned());
+        }
+    }
+
+    fn id(&mut self, id: &'a str, path: String) {
+        if id.is_empty() {
+            self.push(path, "EMPTY_ID", "an ID cannot be empty");
+            return;
+        }
+        if let Some(first) = self.ids.get(id) {
+            let message = format!("ID {id:?} is already used at {first}; IDs must be unique");
+            self.push(path, "DUPLICATE_ID", message);
+        } else {
+            self.ids.insert(id, path);
+        }
+    }
+
+    fn track(&mut self, t: usize, track: &'a Track) {
+        let path = format!("$.tracks[{t}]");
+        self.id(&track.id, format!("{path}.id"));
+
+        match track.kind {
+            TrackKind::Subtitle => {
+                if track.clips.is_some() {
+                    self.push(
+                        format!("{path}.clips"),
+                        "WRONG_FIELD",
+                        format!(
+                            "subtitle track {} holds captions, not clips; use \"captions\"",
+                            track.id
+                        ),
+                    );
+                }
+                if let Some(style) = &track.style {
+                    self.style(style, format!("{path}.style"));
+                }
+                self.captions(&path, track.captions());
+            }
+            _ => {
+                if track.captions.is_some() {
+                    self.push(
+                        format!("{path}.captions"),
+                        "WRONG_FIELD",
+                        format!(
+                            "only subtitle tracks have captions; track {} is a {} track",
+                            track.id,
+                            kind_name(track.kind)
+                        ),
+                    );
+                }
+                for (c, clip) in track.clips().iter().enumerate() {
+                    self.clip(track, clip, format!("{path}.clips[{c}]"));
+                }
+                self.overlaps(&path, track);
+            }
+        }
+    }
+
+    fn clip(&mut self, track: &Track, clip: &'a Clip, path: String) {
+        self.id(&clip.id, format!("{path}.id"));
+        self.non_negative(clip.start, format!("{path}.start"), "start");
+
+        if track.kind == TrackKind::Text {
+            self.text_clip(clip, &path);
+        } else {
+            self.media_clip(track, clip, &path);
+        }
+
+        if let Some(volume) = clip.volume {
+            self.range(volume, 0.0, 2.0, format!("{path}.volume"), "volume");
+        }
+        if let Some(opacity) = clip.opacity {
+            self.range(opacity, 0.0, 1.0, format!("{path}.opacity"), "opacity");
+        }
+        for (fade, name) in [(clip.fade_in, "fade_in"), (clip.fade_out, "fade_out")] {
+            if let Some(fade) = fade {
+                self.non_negative(fade, format!("{path}.{name}"), name);
+            }
+        }
+        if let Some(t) = &clip.transform {
+            let tpath = format!("{path}.transform");
+            if let Some(scale) = t.scale
+                && !above(scale, 0.0)
+            {
+                self.push(
+                    format!("{tpath}.scale"),
+                    "OUT_OF_RANGE",
+                    format!("scale must be above 0, got {scale}"),
+                );
+            }
+            if let Some(x) = t.x {
+                self.range(x, 0.0, 1.0, format!("{tpath}.x"), "x");
+            }
+            if let Some(y) = t.y {
+                self.range(y, 0.0, 1.0, format!("{tpath}.y"), "y");
+            }
+        }
+        if let Some(tr) = &clip.transition_in {
+            let tpath = format!("{path}.transition_in");
+            if track.kind != TrackKind::Video {
+                self.push(
+                    tpath.clone(),
+                    "WRONG_FIELD",
+                    "transition_in is only for clips on video tracks",
+                );
+            }
+            if !TRANSITION_TYPES.contains(&tr.kind.as_str()) {
+                self.push(
+                    format!("{tpath}.type"),
+                    "UNKNOWN_VALUE",
+                    format!(
+                        "unknown transition type {:?}; use one of: {}",
+                        tr.kind,
+                        TRANSITION_TYPES.join(", ")
+                    ),
+                );
+            }
+            if !above(tr.duration, 0.0) {
+                self.push(
+                    format!("{tpath}.duration"),
+                    "OUT_OF_RANGE",
+                    format!(
+                        "the transition duration must be above 0, got {}",
+                        tr.duration
+                    ),
+                );
+            }
+        }
+    }
+
+    fn media_clip(&mut self, track: &Track, clip: &'a Clip, path: &str) {
+        let kind = kind_name(track.kind);
+        match &clip.asset {
+            None => self.push(
+                format!("{path}.asset"),
+                "MISSING_FIELD",
+                format!(
+                    "clip {} on {kind} track {} needs an \"asset\"",
+                    clip.id, track.id
+                ),
+            ),
+            Some(asset_id) => match self.project.asset(asset_id) {
+                None => self.push(
+                    format!("{path}.asset"),
+                    "UNKNOWN_REF",
+                    format!(
+                        "clip {} uses asset {asset_id:?}, which is not in \"assets\"",
+                        clip.id
+                    ),
+                ),
+                Some(asset) => {
+                    let fits = match track.kind {
+                        TrackKind::Video => {
+                            matches!(asset.kind, AssetKind::Video | AssetKind::Image)
+                        }
+                        // The sound of a video file may go on an audio track.
+                        TrackKind::Audio => {
+                            matches!(asset.kind, AssetKind::Audio | AssetKind::Video)
+                        }
+                        TrackKind::Text | TrackKind::Subtitle => false,
+                    };
+                    if !fits {
+                        self.push(
+                            format!("{path}.asset"),
+                            "WRONG_KIND",
+                            format!(
+                                "clip {} puts {} asset {} on {kind} track {}",
+                                clip.id,
+                                asset_kind_name(asset.kind),
+                                asset.id,
+                                track.id
+                            ),
+                        );
+                    }
+                }
+            },
+        }
+        match (clip.source_in, clip.source_out) {
+            (Some(i), Some(o)) => {
+                self.non_negative(i, format!("{path}.in"), "in");
+                if !above(o, i) {
+                    self.push(
+                        format!("{path}.out"),
+                        "BAD_RANGE",
+                        format!("clip {}: out ({o}) must be greater than in ({i})", clip.id),
+                    );
+                }
+            }
+            (None, _) => self.push(
+                format!("{path}.in"),
+                "MISSING_FIELD",
+                format!(
+                    "clip {} needs \"in\" and \"out\" (seconds in the source)",
+                    clip.id
+                ),
+            ),
+            (Some(_), None) => self.push(
+                format!("{path}.out"),
+                "MISSING_FIELD",
+                format!(
+                    "clip {} needs \"in\" and \"out\" (seconds in the source)",
+                    clip.id
+                ),
+            ),
+        }
+        if clip.duration.is_some() {
+            self.push(
+                format!("{path}.duration"),
+                "WRONG_FIELD",
+                format!(
+                    "clip {} is a media clip; its length is out - in, so remove \"duration\"",
+                    clip.id
+                ),
+            );
+        }
+    }
+
+    fn text_clip(&mut self, clip: &'a Clip, path: &str) {
+        if clip.asset.is_some() || clip.source_in.is_some() || clip.source_out.is_some() {
+            self.push(
+                path.to_owned(),
+                "WRONG_FIELD",
+                format!(
+                    "clip {} is on a text track, so it has no \"asset\", \"in\" or \"out\"",
+                    clip.id
+                ),
+            );
+        }
+        match clip.duration {
+            None => self.push(
+                format!("{path}.duration"),
+                "MISSING_FIELD",
+                format!("text clip {} needs a \"duration\" in seconds", clip.id),
+            ),
+            Some(d) if !above(d, 0.0) => self.push(
+                format!("{path}.duration"),
+                "OUT_OF_RANGE",
+                format!("text clip {}: duration must be above 0, got {d}", clip.id),
+            ),
+            Some(_) => {}
+        }
+        if clip.text.as_deref().is_none_or(str::is_empty) {
+            self.push(
+                format!("{path}.text"),
+                "MISSING_FIELD",
+                format!("text clip {} needs a non-empty \"text\"", clip.id),
+            );
+        }
+        if let Some(style) = &clip.style {
+            self.style(style, format!("{path}.style"));
+        }
+        if let Some(p) = &clip.position {
+            self.range(p.x, 0.0, 1.0, format!("{path}.position.x"), "x");
+            self.range(p.y, 0.0, 1.0, format!("{path}.position.y"), "y");
+        }
+        if let Some(a) = &clip.animation {
+            for (value, name) in [(&a.enter, "in"), (&a.exit, "out")] {
+                if let Some(value) = value
+                    && !ANIMATIONS.contains(&value.as_str())
+                {
+                    self.push(
+                        format!("{path}.animation.{name}"),
+                        "UNKNOWN_VALUE",
+                        format!(
+                            "unknown animation {value:?}; use one of: {}",
+                            ANIMATIONS.join(", ")
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Clips on one track may overlap only by the later clip's `transition_in` duration.
+    fn overlaps(&mut self, path: &str, track: &Track) {
+        let mut clips: Vec<(usize, &Clip, f64)> = track
+            .clips()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.end().map(|end| (i, c, end)))
+            .filter(|(_, c, end)| *end > c.start)
+            .collect();
+        clips.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+        // Compare each clip with the one that reaches furthest so far, not only its neighbour:
+        // a short clip in between must not hide an overlap with a long one before it.
+        let mut furthest: Option<(&Clip, f64)> = None;
+        for &(i, next, next_end) in &clips {
+            let Some((prev, prev_end)) = furthest else {
+                furthest = Some((next, next_end));
+                continue;
+            };
+            if next_end > prev_end {
+                furthest = Some((next, next_end));
+            }
+            let allowed = next
+                .transition_in
+                .as_ref()
+                .map_or(0.0, |t| t.duration.max(0.0));
+            let overlap = prev_end - next.start;
+            if overlap > allowed + EPSILON {
+                let message = if allowed > 0.0 {
+                    format!(
+                        "clip {} overlaps clip {} by {} s on track {}; its transition_in allows {} s",
+                        next.id,
+                        prev.id,
+                        round_ms(overlap),
+                        track.id,
+                        allowed
+                    )
+                } else {
+                    format!(
+                        "clip {} overlaps clip {} by {} s on track {}; clips on one track must not \
+                         overlap (use transition_in for a fade)",
+                        next.id,
+                        prev.id,
+                        round_ms(overlap),
+                        track.id
+                    )
+                };
+                self.push(format!("{path}.clips[{i}].start"), "CLIP_OVERLAP", message);
+            }
+        }
+    }
+
+    fn captions(&mut self, track_path: &str, captions: &'a [Caption]) {
+        let mut prev: Option<&Caption> = None;
+        for (c, cap) in captions.iter().enumerate() {
+            let path = format!("{track_path}.captions[{c}]");
+            self.id(&cap.id, format!("{path}.id"));
+            self.non_negative(cap.start, format!("{path}.start"), "start");
+            if !above(cap.end, cap.start) {
+                self.push(
+                    format!("{path}.end"),
+                    "BAD_RANGE",
+                    format!(
+                        "caption {}: end ({}) must be greater than start ({})",
+                        cap.id, cap.end, cap.start
+                    ),
+                );
+            }
+            if let Some(p) = prev {
+                if cap.start + EPSILON < p.start {
+                    self.push(
+                        format!("{path}.start"),
+                        "NOT_SORTED",
+                        format!(
+                            "caption {} starts before caption {}; captions must be sorted by start",
+                            cap.id, p.id
+                        ),
+                    );
+                } else if cap.start + EPSILON < p.end {
+                    self.push(
+                        format!("{path}.start"),
+                        "CAPTION_OVERLAP",
+                        format!(
+                            "caption {} starts at {} before caption {} ends at {}",
+                            cap.id, cap.start, p.id, p.end
+                        ),
+                    );
+                }
+            }
+            for (w, word) in cap.words.as_deref().unwrap_or_default().iter().enumerate() {
+                let wpath = format!("{path}.words[{w}]");
+                if !at_least(word.end, word.start) {
+                    self.push(
+                        format!("{wpath}.end"),
+                        "BAD_RANGE",
+                        format!("word {:?}: end is before start", word.text),
+                    );
+                }
+                if word.start + EPSILON < cap.start || word.end > cap.end + EPSILON {
+                    self.push(
+                        wpath,
+                        "WORD_OUTSIDE",
+                        format!(
+                            "word {:?} ({}–{}) is outside caption {} ({}–{})",
+                            word.text, word.start, word.end, cap.id, cap.start, cap.end
+                        ),
+                    );
+                }
+            }
+            prev = Some(cap);
+        }
+    }
+
+    fn style(&mut self, style: &Style, path: String) {
+        if let Some(font) = &style.font {
+            match self.project.asset(font) {
+                None => self.push(
+                    format!("{path}.font"),
+                    "UNKNOWN_REF",
+                    format!("font {font:?} is not in \"assets\""),
+                ),
+                Some(a) if a.kind != AssetKind::Font => self.push(
+                    format!("{path}.font"),
+                    "WRONG_KIND",
+                    format!(
+                        "style font {font:?} is a {} asset, not a font",
+                        asset_kind_name(a.kind)
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+        if let Some(size) = style.size
+            && !above(size, 0.0)
+        {
+            self.push(
+                format!("{path}.size"),
+                "OUT_OF_RANGE",
+                format!("size must be above 0, got {size}"),
+            );
+        }
+        if let Some(outline) = style.outline {
+            self.non_negative(outline, format!("{path}.outline"), "outline");
+        }
+        if let Some(y) = style.y {
+            self.range(y, 0.0, 1.0, format!("{path}.y"), "y");
+        }
+        for (color, name) in [(&style.color, "color"), (&style.highlight, "highlight")] {
+            if let Some(color) = color {
+                self.color(color, format!("{path}.{name}"));
+            }
+        }
+    }
+
+    fn color(&mut self, color: &str, path: String) {
+        let hex = color.strip_prefix('#').unwrap_or("");
+        let ok = (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        if !ok {
+            self.push(
+                path,
+                "BAD_COLOR",
+                format!("{color:?} is not a color; use #RRGGBB or #RRGGBBAA"),
+            );
+        }
+    }
+
+    fn range(&mut self, value: f64, min: f64, max: f64, path: String, name: &str) {
+        if !(at_least(value, min) && at_least(max, value)) {
+            self.push(
+                path,
+                "OUT_OF_RANGE",
+                format!("{name} must be between {min} and {max}, got {value}"),
+            );
+        }
+    }
+
+    fn non_negative(&mut self, value: f64, path: String, name: &str) {
+        if !at_least(value, 0.0) {
+            self.push(
+                path,
+                "OUT_OF_RANGE",
+                format!("{name} cannot be negative, got {value}"),
+            );
+        }
+    }
+}
+
+fn round_ms(seconds: f64) -> f64 {
+    (seconds * 1000.0).round() / 1000.0
+}
+
+pub(crate) fn kind_name(kind: TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Video => "video",
+        TrackKind::Audio => "audio",
+        TrackKind::Text => "text",
+        TrackKind::Subtitle => "subtitle",
+    }
+}
+
+pub(crate) fn asset_kind_name(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Video => "video",
+        AssetKind::Audio => "audio",
+        AssetKind::Image => "image",
+        AssetKind::Font => "font",
+    }
+}
+
+/// Every ID used in the project (assets, tracks, clips, captions, markers).
+pub fn all_ids(project: &Project) -> HashSet<&str> {
+    let mut ids = HashSet::new();
+    ids.extend(project.assets.iter().map(|a| a.id.as_str()));
+    for track in &project.tracks {
+        ids.insert(track.id.as_str());
+        ids.extend(track.clips().iter().map(|c| c.id.as_str()));
+        ids.extend(track.captions().iter().map(|c| c.id.as_str()));
+    }
+    ids.extend(project.markers().iter().map(|m| m.id.as_str()));
+    ids
+}
+
+/// `value > limit`, false for NaN: every number check is written so that NaN fails it.
+fn above(value: f64, limit: f64) -> bool {
+    value > limit
+}
+
+/// `value >= limit`, false for NaN.
+fn at_least(value: f64, limit: f64) -> bool {
+    value >= limit
+}

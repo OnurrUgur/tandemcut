@@ -1,0 +1,610 @@
+//! The write protocol (D7): every editor changes a project through a [`Session`], which takes the
+//! lock, checks what each operation expects against the file on disk, appends the log and writes
+//! the JSON. A stale change becomes a [`Conflict`], never a silent overwrite.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::canonical::normalize_numbers;
+use crate::log::{self, ABORTED, Actor, EXTERNAL_EDIT, Record};
+use crate::ops::{self, Checks, Op, OpError};
+use crate::validate::all_ids;
+use crate::{Issue, LoadError, Project, content_hash, read_file, validate, write_file};
+
+/// How long a writer waits for the lock before giving up.
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The result of a successful [`Session::apply`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Applied {
+    /// The project revision after the change.
+    pub rev: u64,
+    /// IDs of everything the operations created, in order, including IDs filled in for the caller.
+    pub created_ids: Vec<String>,
+}
+
+/// An operation found the file changed under it: something it depends on is not what it was at
+/// the caller's revision.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Conflict {
+    /// Position of the operation in the list passed to `apply`.
+    pub op_index: usize,
+    pub op: String,
+    pub mismatches: Vec<Mismatch>,
+    /// Someone edited the JSON directly since the caller's revision. That edit has no stored
+    /// patch yet (#25), so nothing the caller read can be checked against it: every operation
+    /// that depends on existing content conflicts, and `mismatches` may be empty. Read the
+    /// project again and retry.
+    pub external_edit: bool,
+    /// The other side's logged changes since the caller's revision that touched the same things.
+    pub theirs: Vec<Record>,
+}
+
+/// One value an operation expected and what the file holds now (`null` when it is gone).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Mismatch {
+    pub path: String,
+    pub expected: Value,
+    pub found: Value,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    #[error("conflict in {}: {}", .0.op, conflict_reason(.0))]
+    Conflict(Conflict),
+    #[error("operation {op_index} ({op}): {error}")]
+    Rejected {
+        op_index: usize,
+        op: String,
+        error: OpError,
+    },
+    #[error("the change would make the project invalid: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Invalid(Vec<Issue>),
+    #[error("revision {base_rev} cannot be rebuilt from the log; read the project again")]
+    BaseUnavailable { base_rev: u64 },
+    #[error("another editor held the project lock for more than {} s", LOCK_TIMEOUT.as_secs())]
+    LockTimeout,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Load(#[from] LoadError),
+}
+
+fn conflict_reason(c: &Conflict) -> String {
+    if c.external_edit {
+        "the file was edited directly since your revision; read it again".to_owned()
+    } else {
+        let paths: Vec<&str> = c.mismatches.iter().map(|m| m.path.as_str()).collect();
+        format!("{} changed since your revision", paths.join(", "))
+    }
+}
+
+/// One editor's connection to a project file.
+pub struct Session {
+    path: PathBuf,
+    actor: Actor,
+    id: String,
+    batches: u64,
+    project: Project,
+    crash_after_log: bool,
+}
+
+impl Session {
+    /// Opens a project for editing. Finishes or cancels changes a crashed writer left in the log.
+    pub fn open(path: impl AsRef<Path>, actor: Actor) -> Result<Session, ApplyError> {
+        let path = path.as_ref().to_owned();
+        let mut session = Session {
+            id: new_token("s", &path),
+            path,
+            actor,
+            batches: 0,
+            project: Project::new(crate::Preset::Horizontal, 30.0),
+            crash_after_log: false,
+        };
+        let _lock = session.lock()?;
+        session.project = session.recover()?;
+        Ok(session)
+    }
+
+    /// The project as of the last read or write.
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// This session's ID in the log.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Reads the project from disk again.
+    pub fn reload(&mut self) -> Result<&Project, ApplyError> {
+        let _lock = self.lock()?;
+        self.project = self.recover()?;
+        Ok(&self.project)
+    }
+
+    /// Applies operations made against revision `base_rev`, as one batch (one undo step).
+    ///
+    /// If the file moved on since `base_rev`, each operation still applies when what it depends
+    /// on is unchanged; otherwise the whole call fails with a [`Conflict`] and nothing is written.
+    /// IDs the operations leave out are filled in (`c_7`, ...) and returned in `created_ids`.
+    pub fn apply(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
+        self.apply_with(ops, base_rev, false)
+    }
+
+    /// Like [`apply`](Self::apply), for undo: operations may bring back IDs that existed before.
+    ///
+    /// Pass the stored inverse (`inv`) of the record to undo, with that record's `rev` as
+    /// `base_rev`: the inverse expects the state that record produced, so it conflicts if anyone
+    /// changed the same things since (D8).
+    pub fn apply_undo(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
+        self.apply_with(ops, base_rev, true)
+    }
+
+    /// Test hook: end the process right after the log is written, before the JSON is.
+    #[doc(hidden)]
+    pub fn crash_after_log_for_tests(&mut self) {
+        self.crash_after_log = true;
+    }
+
+    fn apply_with(
+        &mut self,
+        ops: Vec<Op>,
+        base_rev: u64,
+        restoring: bool,
+    ) -> Result<Applied, ApplyError> {
+        let _lock = self.lock()?;
+        let mut current = self.recover()?;
+        let mut history = log::read(&log::log_path(&self.path))?;
+        let mut records = Vec::new();
+        let at = log::now();
+        self.batches += 1;
+        let batch = format!("b{}", self.batches);
+
+        // 1. A content hash that does not match means someone edited the JSON directly.
+        if current.head.as_deref() != Some(content_hash(&current).as_str()) {
+            let rev = current.rev + 1;
+            let record = self.record(rev, current.rev, &at, &batch, EXTERNAL_EDIT, json!({}));
+            log::append(&log::log_path(&self.path), std::slice::from_ref(&record))?;
+            history.push(record);
+            current.rev = rev;
+            self.write(&mut current)?;
+        }
+        self.project = current.clone();
+
+        if base_rev > current.rev {
+            return Err(rejected(
+                0,
+                "",
+                OpError {
+                    code: "BAD_BASE",
+                    message: format!(
+                        "revision {base_rev} is newer than the project (revision {})",
+                        current.rev
+                    ),
+                },
+            ));
+        }
+
+        // 2. Fill in missing IDs; refuse IDs that were ever used.
+        let mut ops: Vec<Op> = ops.into_iter().flat_map(flatten).collect();
+        let used = used_ids(&current, &history);
+        let created_ids = assign_ids(&mut ops, &used, restoring)?;
+
+        // 3. What each operation depended on, read at the caller's revision.
+        let current_value = to_value(&current);
+        let mut base = if base_rev == current.rev {
+            current_value.clone()
+        } else {
+            rebuild(&current_value, &history, base_rev)
+                .ok_or(ApplyError::BaseUnavailable { base_rev })?
+        };
+        let mut pres = Vec::with_capacity(ops.len());
+        for (i, op) in ops.iter().enumerate() {
+            pres.push(ops::pre(&base, op));
+            ops::apply(&mut base, op, Checks::default()).map_err(|e| rejected(i, &op.name(), e))?;
+        }
+
+        // 4. Check each expectation against the file as it is, then apply. A direct edit since
+        //    the caller's revision cannot be undone to rebuild what the caller saw (#25), so any
+        //    operation that depends on existing content conflicts with it.
+        let external: Vec<Record> = history
+            .iter()
+            .filter(|r| r.rev > base_rev && r.op == EXTERNAL_EDIT)
+            .cloned()
+            .collect();
+        let mut state = current_value;
+        let mut rev = current.rev;
+        for (i, (op, pre)) in ops.iter().zip(pres).enumerate() {
+            if !external.is_empty() && !pre.is_empty() {
+                return Err(ApplyError::Conflict(Conflict {
+                    op_index: i,
+                    op: op.name(),
+                    mismatches: Vec::new(),
+                    external_edit: true,
+                    theirs: external,
+                }));
+            }
+            let mismatches: Vec<Mismatch> = pre
+                .iter()
+                .filter_map(|(path, expected)| {
+                    let found = ops::read_path(&state, path);
+                    (!ops::same_value(expected, &found)).then(|| Mismatch {
+                        path: path.clone(),
+                        expected: expected.clone(),
+                        found,
+                    })
+                })
+                .collect();
+            if !mismatches.is_empty() {
+                let theirs = history
+                    .iter()
+                    .filter(|r| r.rev > base_rev && touches(r, &mismatches))
+                    .cloned()
+                    .collect();
+                return Err(ApplyError::Conflict(Conflict {
+                    op_index: i,
+                    op: op.name(),
+                    mismatches,
+                    external_edit: false,
+                    theirs,
+                }));
+            }
+            let inverse = ops::apply(&mut state, op, Checks::default())
+                .map_err(|e| rejected(i, &op.name(), e))?;
+            rev += 1;
+            let mut record = self.record(rev, base_rev, &at, &batch, &op.name(), op.args());
+            record.pre = pre;
+            let mut inv = serde_json::to_value(&inverse).map_err(std::io::Error::other)?;
+            normalize_numbers(&mut inv);
+            record.inv = Some(inv);
+            records.push(record);
+        }
+
+        // 5. Validate: refuse problems the change introduces (old ones do not block edits).
+        let mut next: Project = serde_json::from_value(state)
+            .map_err(|e| ApplyError::Invalid(vec![Issue::new("$", "BAD_SHAPE", e.to_string())]))?;
+        let new_issues = new_issues(&current, &next);
+        if !new_issues.is_empty() {
+            return Err(ApplyError::Invalid(new_issues));
+        }
+
+        // 6. Log first, then the JSON: a crash in between is repaired on the next open.
+        log::append(&log::log_path(&self.path), &records)?;
+        if self.crash_after_log {
+            std::process::abort();
+        }
+        next.rev = rev;
+        self.write(&mut next)?;
+        self.project = next;
+        Ok(Applied { rev, created_ids })
+    }
+
+    /// Reads the JSON and finishes what a crashed writer left: log records past the file's
+    /// revision are applied again if what they expected still holds, otherwise cancelled with an
+    /// `aborted` record. Call with the lock held.
+    fn recover(&mut self) -> Result<Project, ApplyError> {
+        let mut project = read_file(&self.path)?;
+        let log_path = log::log_path(&self.path);
+        let history = log::read(&log_path)?;
+        let pending: Vec<&Record> = history.iter().filter(|r| r.rev > project.rev).collect();
+        if pending.is_empty() {
+            return Ok(project);
+        }
+        let last = pending.iter().map(|r| r.rev).max().unwrap_or(project.rev);
+        let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
+        let at = log::now();
+
+        // The JSON was edited by hand after the crash: the logged change was made against a file
+        // that no longer exists. Cancel it and log the hand edit, never re-apply over it.
+        if project.head.as_deref() != Some(content_hash(&project).as_str()) {
+            let aborted = self.record(
+                last + 1,
+                project.rev,
+                &at,
+                "recovery",
+                ABORTED,
+                json!({ "revs": revs }),
+            );
+            let edit = self.record(
+                last + 2,
+                last + 1,
+                &at,
+                "recovery",
+                EXTERNAL_EDIT,
+                json!({}),
+            );
+            log::append(&log_path, &[aborted, edit])?;
+            project.rev = last + 2;
+            self.write(&mut project)?;
+            return Ok(project);
+        }
+
+        let mut state = to_value(&project);
+        let mut ok = true;
+        for record in &pending {
+            if record.op == EXTERNAL_EDIT || record.op == ABORTED {
+                continue;
+            }
+            let holds = record
+                .pre
+                .iter()
+                .all(|(path, v)| ops::same_value(v, &ops::read_path(&state, path)));
+            let applied = holds
+                && Op::from_parts(&record.op, &record.args)
+                    .ok()
+                    .is_some_and(|op| ops::apply(&mut state, &op, Checks::default()).is_ok());
+            if !applied {
+                ok = false;
+                break;
+            }
+        }
+        let next = if ok {
+            serde_json::from_value::<Project>(state)
+                .ok()
+                .filter(|next| new_issues(&project, next).is_empty())
+        } else {
+            None
+        };
+        match next {
+            Some(mut next) => {
+                next.rev = last;
+                self.write(&mut next)?;
+                Ok(next)
+            }
+            None => {
+                let record = self.record(
+                    last + 1,
+                    project.rev,
+                    &at,
+                    "recovery",
+                    ABORTED,
+                    json!({ "revs": revs }),
+                );
+                log::append(&log_path, &[record])?;
+                project.rev = last + 1;
+                self.write(&mut project)?;
+                Ok(project)
+            }
+        }
+    }
+
+    fn write(&self, project: &mut Project) -> Result<(), ApplyError> {
+        project.head = Some(content_hash(project));
+        write_file(&self.path, project)?;
+        Ok(())
+    }
+
+    fn record(
+        &self,
+        rev: u64,
+        base: u64,
+        at: &str,
+        batch: &str,
+        op: &str,
+        mut args: Value,
+    ) -> Record {
+        normalize_numbers(&mut args);
+        Record {
+            rev,
+            base,
+            at: at.to_owned(),
+            by: self.actor.to_string(),
+            session: Some(self.id.clone()),
+            batch: Some(batch.to_owned()),
+            op: op.to_owned(),
+            args,
+            pre: Map::new(),
+            inv: None,
+        }
+    }
+
+    fn lock(&self) -> Result<File, ApplyError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(log::lock_path(&self.path))?;
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(TryLockError::WouldBlock) => return Err(ApplyError::LockTimeout),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// Problems in `next` that `before` did not have. Old problems do not block edits.
+fn new_issues(before: &Project, next: &Project) -> Vec<Issue> {
+    let known: HashSet<(&str, String)> = validate(before)
+        .into_iter()
+        .map(|i| (i.code, i.message))
+        .collect();
+    validate(next)
+        .into_iter()
+        .filter(|i| !known.contains(&(i.code, i.message.clone())))
+        .collect()
+}
+
+/// Rebuilds the project as it was at `base_rev` by undoing later log records. Outside edits have
+/// no stored undo yet (#25) and are taken as part of the current file. `None` if an undo fails.
+fn rebuild(current: &Value, history: &[Record], base_rev: u64) -> Option<Value> {
+    let aborted: HashSet<u64> = history
+        .iter()
+        .filter(|r| r.op == ABORTED)
+        .flat_map(|r| r.args["revs"].as_array().cloned().unwrap_or_default())
+        .filter_map(|v| v.as_u64())
+        .collect();
+    let mut state = current.clone();
+    for record in history.iter().rev().filter(|r| r.rev > base_rev) {
+        if record.op == EXTERNAL_EDIT || record.op == ABORTED || aborted.contains(&record.rev) {
+            continue;
+        }
+        let inv = record.inv.as_ref()?;
+        let op: Op = serde_json::from_value(inv.clone()).ok()?;
+        ops::apply(&mut state, &op, Checks { locks: false }).ok()?;
+    }
+    Some(state)
+}
+
+/// Whether a log record touched any of the mismatched paths.
+fn touches(record: &Record, mismatches: &[Mismatch]) -> bool {
+    record.op == EXTERNAL_EDIT
+        || record
+            .pre
+            .keys()
+            .any(|p| mismatches.iter().any(|m| ops::paths_overlap(p, &m.path)))
+}
+
+/// Every ID in the project and every ID the log ever mentioned.
+fn used_ids(project: &Project, history: &[Record]) -> HashSet<String> {
+    fn collect(value: &Value, out: &mut HashSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, v) in map {
+                    if (key == "id" || key == "new_id")
+                        && let Some(s) = v.as_str()
+                    {
+                        out.insert(s.to_owned());
+                    }
+                    collect(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+    let mut ids: HashSet<String> = all_ids(project).into_iter().map(str::to_owned).collect();
+    for record in history {
+        collect(&record.args, &mut ids);
+        if let Some(inv) = &record.inv {
+            collect(inv, &mut ids);
+        }
+    }
+    ids
+}
+
+/// Fills in missing IDs as `<prefix>_<n>`, above every number used so far, and checks IDs the
+/// caller chose. Returns every created ID.
+fn assign_ids(
+    ops: &mut [Op],
+    used: &HashSet<String>,
+    restoring: bool,
+) -> Result<Vec<String>, ApplyError> {
+    let mut taken: BTreeSet<String> = used.iter().cloned().collect();
+    let mut created = Vec::new();
+    let mut error = None;
+    for (i, op) in ops.iter_mut().enumerate() {
+        let name = op.name();
+        ops::new_id_slots(op, &mut |prefix, slot| {
+            if error.is_some() {
+                return;
+            }
+            match slot {
+                Some(id) => {
+                    let bad_chars = id.is_empty()
+                        || !id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                    if bad_chars {
+                        error = Some(rejected(
+                            i,
+                            &name,
+                            OpError {
+                                code: "BAD_ID",
+                                message: format!("id `{id}` may only use letters, digits, _ and -"),
+                            },
+                        ));
+                    } else if taken.contains(id.as_str()) && !restoring {
+                        error = Some(rejected(
+                            i,
+                            &name,
+                            OpError {
+                                code: "ID_REUSED",
+                                message: format!(
+                                    "id {id} is already used or was used before; IDs are never reused"
+                                ),
+                            },
+                        ));
+                    } else {
+                        taken.insert(id.clone());
+                        created.push(id.clone());
+                    }
+                }
+                None => {
+                    let next = taken
+                        .iter()
+                        .filter_map(|id| {
+                            id.strip_prefix(prefix)?
+                                .strip_prefix('_')?
+                                .parse::<u64>()
+                                .ok()
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    let id = format!("{prefix}_{next}");
+                    taken.insert(id.clone());
+                    created.push(id.clone());
+                    *slot = Some(id);
+                }
+            }
+        });
+    }
+    match error {
+        Some(e) => Err(e),
+        None => Ok(created),
+    }
+}
+
+/// Top-level batches become separate operations, each with its own log record and revision.
+fn flatten(op: Op) -> Vec<Op> {
+    match op {
+        Op::Batch { ops } => ops.into_iter().flat_map(flatten).collect(),
+        op => vec![op],
+    }
+}
+
+fn rejected(op_index: usize, op: &str, error: OpError) -> ApplyError {
+    ApplyError::Rejected {
+        op_index,
+        op: op.to_owned(),
+        error,
+    }
+}
+
+fn to_value(project: &Project) -> Value {
+    let mut value = serde_json::to_value(project).expect("a project always serializes to JSON");
+    normalize_numbers(&mut value);
+    value
+}
+
+fn new_token(prefix: &str, path: &Path) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("{}:{}:{nanos}:{n}", std::process::id(), path.display());
+    let digest = Sha256::digest(seed.as_bytes());
+    // 16 hex characters: every CLI command is a session of its own, and undo by session (#24)
+    // must never mix two of them up.
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}{hex}")
+}

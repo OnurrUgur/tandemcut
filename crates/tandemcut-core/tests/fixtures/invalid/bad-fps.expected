@@ -1,0 +1,1 @@
+$.settings.fps: fps must be above 0 and at most 240, got 0

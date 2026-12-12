@@ -1,0 +1,1 @@
+$.tracks[0].clips[2].start: clip c_3 overlaps clip c_1 by 0.15 s on track t_main; clips on one track must not overlap (use transition_in for a fade)

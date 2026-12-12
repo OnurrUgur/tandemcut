@@ -1,0 +1,1 @@
+$.tracks[0].clips[1].out: clip c_2: out (10) must be greater than in (10)

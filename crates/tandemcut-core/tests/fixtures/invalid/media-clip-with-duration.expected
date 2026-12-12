@@ -1,0 +1,1 @@
+$.tracks[0].clips[0].duration: clip c_1 is a media clip; its length is out - in, so remove "duration"

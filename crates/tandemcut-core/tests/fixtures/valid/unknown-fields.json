@@ -1,0 +1,52 @@
+{
+  "tandemcut": "0.1",
+  "rev": 1,
+  "zz_project_note": "keep me",
+  "settings": { "width": 1920, "height": 1080, "fps": 25, "color_space": "bt709" },
+  "assets": [
+    { "id": "a_1", "kind": "video", "path": "a.mov", "probe_cache": { "duration": 12.5, "codecs": ["h264", "aac"] } }
+  ],
+  "tracks": [
+    {
+      "id": "t_1",
+      "kind": "video",
+      "notes": "agent, keep this cut tight",
+      "clips": [
+        {
+          "id": "c_1",
+          "asset": "a_1",
+          "start": 0,
+          "in": 1,
+          "out": 3,
+          "framing": { "mode": "face", "padding": 0.1 },
+          "transform": { "scale": 1, "skew": 0 },
+          "transition_in": { "type": "fade", "duration": 0.2, "curve": "ease" }
+        }
+      ]
+    },
+    {
+      "id": "t_2",
+      "kind": "text",
+      "clips": [
+        {
+          "id": "c_2",
+          "start": 0,
+          "duration": 1,
+          "text": "Hi",
+          "style": { "size": 40, "letter_spacing": 2 },
+          "position": { "x": 0.5, "y": 0.5, "anchor": "center" },
+          "animation": { "in": "fade", "ease": "linear" }
+        }
+      ]
+    },
+    {
+      "id": "t_3",
+      "kind": "subtitle",
+      "captions": [
+        { "id": "s_1", "start": 0, "end": 1, "text": "Hi", "speaker": "Onur", "words": [{ "text": "Hi", "start": 0, "end": 1, "confidence": 0.93 }] }
+      ]
+    }
+  ],
+  "markers": [{ "id": "m_1", "time": 1, "color": "#FF0000" }],
+  "future_field": [1, 2, 3]
+}

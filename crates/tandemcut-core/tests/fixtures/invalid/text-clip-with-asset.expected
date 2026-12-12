@@ -1,0 +1,1 @@
+$.tracks[1].clips[0]: clip c_3 is on a text track, so it has no "asset", "in" or "out"

@@ -1,0 +1,2 @@
+$.settings.width: width must be a positive even number (H.264 needs that), got 1081
+$.settings.height: height must be a positive even number (H.264 needs that), got 0

@@ -1,0 +1,126 @@
+//! Runs the real `tandemcut` binary in a scratch folder.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A fresh empty folder under the system temp dir, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("tandemcut-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tandemcut(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tandemcut"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn new_then_validate() {
+    let dir = Scratch::new("new");
+    let out = tandemcut(
+        &dir.0,
+        &["new", "film", "--preset", "square", "--fps", "25"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap();
+    assert!(
+        text.contains("\"width\": 1080,\n    \"height\": 1080"),
+        "{text}"
+    );
+    assert!(text.contains("\"fps\": 25"), "{text}");
+    assert!(text.ends_with("}\n"));
+
+    // No file argument: finds the only project in the folder.
+    let out = tandemcut(&dir.0, &["validate"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).contains("film.tandem.json is valid."));
+
+    let out = tandemcut(&dir.0, &["validate", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(stdout(&out).trim(), "[]");
+
+    // Refuses to overwrite.
+    let out = tandemcut(&dir.0, &["new", "film"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("already exists"));
+}
+
+#[test]
+fn validate_reports_problems_with_exit_code_1() {
+    let dir = Scratch::new("invalid");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tandemcut-core/tests/fixtures/invalid/clip-overlap.json");
+    std::fs::copy(&fixture, dir.0.join("bad.tandem.json")).unwrap();
+
+    let out = tandemcut(&dir.0, &["validate"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("$.tracks[0].clips[1].start: clip c_2 overlaps clip c_1"));
+    assert!(stdout(&out).contains("has 1 problem."));
+
+    let out = tandemcut(&dir.0, &["validate", "bad.tandem.json", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let issues: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(issues[0]["code"], "CLIP_OVERLAP");
+    assert_eq!(issues[0]["path"], "$.tracks[0].clips[1].start");
+}
+
+#[test]
+fn validate_needs_exactly_one_project() {
+    let dir = Scratch::new("find");
+    let out = tandemcut(&dir.0, &["validate"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no *.tandem.json file in this folder"));
+
+    tandemcut(&dir.0, &["new", "a"]);
+    tandemcut(&dir.0, &["new", "b"]);
+    let out = tandemcut(&dir.0, &["validate"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out)
+            .contains("several project files in this folder (a.tandem.json, b.tandem.json)")
+    );
+}
+
+#[test]
+fn schema_matches_the_checked_in_file() {
+    let dir = Scratch::new("schema");
+    let out = tandemcut(&dir.0, &["schema"]);
+    assert!(out.status.success());
+    let file = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/tandemcut-0.1.schema.json"),
+    )
+    .unwrap();
+    assert_eq!(stdout(&out), file);
+}
+
+#[test]
+fn help_has_examples() {
+    let dir = Scratch::new("help");
+    for cmd in ["new", "validate", "schema"] {
+        let out = tandemcut(&dir.0, &[cmd, "--help"]);
+        assert!(stdout(&out).contains("Example"), "{cmd}: {}", stdout(&out));
+    }
+}

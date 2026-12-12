@@ -1,0 +1,1 @@
+$.tracks[0].clips[0].asset: clip c_1 puts audio asset a_music on video track t_main
