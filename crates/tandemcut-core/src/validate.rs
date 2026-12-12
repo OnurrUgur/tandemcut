@@ -96,7 +96,7 @@ impl<'a> Validator<'a> {
                 );
             }
         }
-        if s.fps <= 0.0 || s.fps > 240.0 {
+        if !(s.fps > 0.0 && s.fps <= 240.0) {
             self.push(
                 "$.settings.fps",
                 "OUT_OF_RANGE",
@@ -193,7 +193,7 @@ impl<'a> Validator<'a> {
         if let Some(t) = &clip.transform {
             let tpath = format!("{path}.transform");
             if let Some(scale) = t.scale
-                && scale <= 0.0
+                && !above(scale, 0.0)
             {
                 self.push(
                     format!("{tpath}.scale"),
@@ -228,7 +228,7 @@ impl<'a> Validator<'a> {
                     ),
                 );
             }
-            if tr.duration <= 0.0 {
+            if !above(tr.duration, 0.0) {
                 self.push(
                     format!("{tpath}.duration"),
                     "OUT_OF_RANGE",
@@ -291,7 +291,7 @@ impl<'a> Validator<'a> {
         match (clip.source_in, clip.source_out) {
             (Some(i), Some(o)) => {
                 self.non_negative(i, format!("{path}.in"), "in");
-                if o <= i {
+                if !above(o, i) {
                     self.push(
                         format!("{path}.out"),
                         "BAD_RANGE",
@@ -345,7 +345,7 @@ impl<'a> Validator<'a> {
                 "MISSING_FIELD",
                 format!("text clip {} needs a \"duration\" in seconds", clip.id),
             ),
-            Some(d) if d <= 0.0 => self.push(
+            Some(d) if !above(d, 0.0) => self.push(
                 format!("{path}.duration"),
                 "OUT_OF_RANGE",
                 format!("text clip {}: duration must be above 0, got {d}", clip.id),
@@ -394,9 +394,17 @@ impl<'a> Validator<'a> {
             .filter(|(_, c, end)| *end > c.start)
             .collect();
         clips.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
-        for pair in clips.windows(2) {
-            let (_, prev, prev_end) = pair[0];
-            let (i, next, _) = pair[1];
+        // Compare each clip with the one that reaches furthest so far, not only its neighbour:
+        // a short clip in between must not hide an overlap with a long one before it.
+        let mut furthest: Option<(&Clip, f64)> = None;
+        for &(i, next, next_end) in &clips {
+            let Some((prev, prev_end)) = furthest else {
+                furthest = Some((next, next_end));
+                continue;
+            };
+            if next_end > prev_end {
+                furthest = Some((next, next_end));
+            }
             let allowed = next
                 .transition_in
                 .as_ref()
@@ -433,7 +441,7 @@ impl<'a> Validator<'a> {
             let path = format!("{track_path}.captions[{c}]");
             self.id(&cap.id, format!("{path}.id"));
             self.non_negative(cap.start, format!("{path}.start"), "start");
-            if cap.end <= cap.start {
+            if !above(cap.end, cap.start) {
                 self.push(
                     format!("{path}.end"),
                     "BAD_RANGE",
@@ -466,7 +474,7 @@ impl<'a> Validator<'a> {
             }
             for (w, word) in cap.words.as_deref().unwrap_or_default().iter().enumerate() {
                 let wpath = format!("{path}.words[{w}]");
-                if word.end < word.start {
+                if !at_least(word.end, word.start) {
                     self.push(
                         format!("{wpath}.end"),
                         "BAD_RANGE",
@@ -508,7 +516,7 @@ impl<'a> Validator<'a> {
             }
         }
         if let Some(size) = style.size
-            && size <= 0.0
+            && !above(size, 0.0)
         {
             self.push(
                 format!("{path}.size"),
@@ -542,7 +550,7 @@ impl<'a> Validator<'a> {
     }
 
     fn range(&mut self, value: f64, min: f64, max: f64, path: String, name: &str) {
-        if value < min || value > max {
+        if !(at_least(value, min) && at_least(max, value)) {
             self.push(
                 path,
                 "OUT_OF_RANGE",
@@ -552,7 +560,7 @@ impl<'a> Validator<'a> {
     }
 
     fn non_negative(&mut self, value: f64, path: String, name: &str) {
-        if value < 0.0 {
+        if !at_least(value, 0.0) {
             self.push(
                 path,
                 "OUT_OF_RANGE",
@@ -595,4 +603,14 @@ pub fn all_ids(project: &Project) -> HashSet<&str> {
     }
     ids.extend(project.markers().iter().map(|m| m.id.as_str()));
     ids
+}
+
+/// `value > limit`, false for NaN: every number check is written so that NaN fails it.
+fn above(value: f64, limit: f64) -> bool {
+    value > limit
+}
+
+/// `value >= limit`, false for NaN.
+fn at_least(value: f64, limit: f64) -> bool {
+    value >= limit
 }

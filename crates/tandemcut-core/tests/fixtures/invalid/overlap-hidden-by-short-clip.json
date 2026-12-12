@@ -1,0 +1,26 @@
+{
+  "tandemcut": "0.1",
+  "rev": 3,
+  "settings": { "width": 1080, "height": 1920, "fps": 30 },
+  "assets": [
+    { "id": "a_talk", "kind": "video", "path": "media/talk.mov" }
+  ],
+  "tracks": [
+    {
+      "id": "t_main",
+      "kind": "video",
+      "clips": [
+        { "id": "c_1", "asset": "a_talk", "start": 0, "in": 0, "out": 10 },
+        {
+          "id": "c_2",
+          "asset": "a_talk",
+          "start": 9.7,
+          "in": 20,
+          "out": 20.1,
+          "transition_in": { "type": "fade", "duration": 0.3 }
+        },
+        { "id": "c_3", "asset": "a_talk", "start": 9.85, "in": 30, "out": 31 }
+      ]
+    }
+  ]
+}

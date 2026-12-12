@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -37,6 +38,11 @@ pub struct Conflict {
     pub op_index: usize,
     pub op: String,
     pub mismatches: Vec<Mismatch>,
+    /// Someone edited the JSON directly since the caller's revision. That edit has no stored
+    /// patch yet (#25), so nothing the caller read can be checked against it: every operation
+    /// that depends on existing content conflicts, and `mismatches` may be empty. Read the
+    /// project again and retry.
+    pub external_edit: bool,
     /// The other side's logged changes since the caller's revision that touched the same things.
     pub theirs: Vec<Record>,
 }
@@ -51,7 +57,7 @@ pub struct Mismatch {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
-    #[error("conflict in {}: {} changed since your revision", .0.op, .0.mismatches.iter().map(|m| m.path.as_str()).collect::<Vec<_>>().join(", "))]
+    #[error("conflict in {}: {}", .0.op, conflict_reason(.0))]
     Conflict(Conflict),
     #[error("operation {op_index} ({op}): {error}")]
     Rejected {
@@ -69,6 +75,15 @@ pub enum ApplyError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Load(#[from] LoadError),
+}
+
+fn conflict_reason(c: &Conflict) -> String {
+    if c.external_edit {
+        "the file was edited directly since your revision; read it again".to_owned()
+    } else {
+        let paths: Vec<&str> = c.mismatches.iter().map(|m| m.path.as_str()).collect();
+        format!("{} changed since your revision", paths.join(", "))
+    }
 }
 
 /// One editor's connection to a project file.
@@ -129,6 +144,10 @@ impl Session {
     }
 
     /// Like [`apply`](Self::apply), for undo: operations may bring back IDs that existed before.
+    ///
+    /// Pass the stored inverse (`inv`) of the record to undo, with that record's `rev` as
+    /// `base_rev`: the inverse expects the state that record produced, so it conflicts if anyone
+    /// changed the same things since (D8).
     pub fn apply_undo(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
         self.apply_with(ops, base_rev, true)
     }
@@ -197,10 +216,26 @@ impl Session {
             ops::apply(&mut base, op, Checks::default()).map_err(|e| rejected(i, &op.name(), e))?;
         }
 
-        // 4. Check each expectation against the file as it is, then apply.
+        // 4. Check each expectation against the file as it is, then apply. A direct edit since
+        //    the caller's revision cannot be undone to rebuild what the caller saw (#25), so any
+        //    operation that depends on existing content conflicts with it.
+        let external: Vec<Record> = history
+            .iter()
+            .filter(|r| r.rev > base_rev && r.op == EXTERNAL_EDIT)
+            .cloned()
+            .collect();
         let mut state = current_value;
         let mut rev = current.rev;
         for (i, (op, pre)) in ops.iter().zip(pres).enumerate() {
+            if !external.is_empty() && !pre.is_empty() {
+                return Err(ApplyError::Conflict(Conflict {
+                    op_index: i,
+                    op: op.name(),
+                    mismatches: Vec::new(),
+                    external_edit: true,
+                    theirs: external,
+                }));
+            }
             let mismatches: Vec<Mismatch> = pre
                 .iter()
                 .filter_map(|(path, expected)| {
@@ -222,6 +257,7 @@ impl Session {
                     op_index: i,
                     op: op.name(),
                     mismatches,
+                    external_edit: false,
                     theirs,
                 }));
             }
@@ -239,14 +275,7 @@ impl Session {
         // 5. Validate: refuse problems the change introduces (old ones do not block edits).
         let mut next: Project = serde_json::from_value(state)
             .map_err(|e| ApplyError::Invalid(vec![Issue::new("$", "BAD_SHAPE", e.to_string())]))?;
-        let before: HashSet<(&str, String)> = validate(&current)
-            .into_iter()
-            .map(|i| (i.code, i.message))
-            .collect();
-        let new_issues: Vec<Issue> = validate(&next)
-            .into_iter()
-            .filter(|i| !before.contains(&(i.code, i.message.clone())))
-            .collect();
+        let new_issues = new_issues(&current, &next);
         if !new_issues.is_empty() {
             return Err(ApplyError::Invalid(new_issues));
         }
@@ -274,6 +303,34 @@ impl Session {
             return Ok(project);
         }
         let last = pending.iter().map(|r| r.rev).max().unwrap_or(project.rev);
+        let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
+        let at = log::now();
+
+        // The JSON was edited by hand after the crash: the logged change was made against a file
+        // that no longer exists. Cancel it and log the hand edit, never re-apply over it.
+        if project.head.as_deref() != Some(content_hash(&project).as_str()) {
+            let aborted = self.record(
+                last + 1,
+                project.rev,
+                &at,
+                "recovery",
+                ABORTED,
+                json!({ "revs": revs }),
+            );
+            let edit = self.record(
+                last + 2,
+                last + 1,
+                &at,
+                "recovery",
+                EXTERNAL_EDIT,
+                json!({}),
+            );
+            log::append(&log_path, &[aborted, edit])?;
+            project.rev = last + 2;
+            self.write(&mut project)?;
+            return Ok(project);
+        }
+
         let mut state = to_value(&project);
         let mut ok = true;
         for record in &pending {
@@ -294,7 +351,9 @@ impl Session {
             }
         }
         let next = if ok {
-            serde_json::from_value::<Project>(state).ok()
+            serde_json::from_value::<Project>(state)
+                .ok()
+                .filter(|next| new_issues(&project, next).is_empty())
         } else {
             None
         };
@@ -305,8 +364,6 @@ impl Session {
                 Ok(next)
             }
             None => {
-                let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
-                let at = log::now();
                 let record = self.record(
                     last + 1,
                     project.rev,
@@ -371,6 +428,18 @@ impl Session {
             }
         }
     }
+}
+
+/// Problems in `next` that `before` did not have. Old problems do not block edits.
+fn new_issues(before: &Project, next: &Project) -> Vec<Issue> {
+    let known: HashSet<(&str, String)> = validate(before)
+        .into_iter()
+        .map(|i| (i.code, i.message))
+        .collect();
+    validate(next)
+        .into_iter()
+        .filter(|i| !known.contains(&(i.code, i.message.clone())))
+        .collect()
 }
 
 /// Rebuilds the project as it was at `base_rev` by undoing later log records. Outside edits have
@@ -530,8 +599,12 @@ fn new_token(prefix: &str, path: &Path) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let seed = format!("{}:{}:{nanos}", std::process::id(), path.display());
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("{}:{}:{nanos}:{n}", std::process::id(), path.display());
     let digest = Sha256::digest(seed.as_bytes());
-    let hex: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
+    // 16 hex characters: every CLI command is a session of its own, and undo by session (#24)
+    // must never mix two of them up.
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}{hex}")
 }

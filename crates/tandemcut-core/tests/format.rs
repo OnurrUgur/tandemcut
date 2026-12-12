@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tandemcut_core::{Preset, Project, content_hash, parse, to_canonical_string, validate};
+use tandemcut_core::{Marker, Preset, Project, content_hash, parse, to_canonical_string, validate};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -133,4 +133,75 @@ fn every_invalid_fixture_fails_with_its_message() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn nan_is_a_problem_not_a_pass() {
+    let project = Project::new(Preset::Vertical, f64::NAN);
+    let issues = validate(&project);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.path == "$.settings.fps" && i.code == "OUT_OF_RANGE"),
+        "{issues:?}"
+    );
+
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/valid/minimal.json")).unwrap();
+    value["markers"] = serde_json::json!([{ "id": "m_1", "time": 1 }]);
+    let mut project: Project = serde_json::from_value(value).unwrap();
+    project.markers.as_mut().unwrap()[0].time = f64::NAN;
+    assert!(validate(&project).iter().any(|i| i.code == "OUT_OF_RANGE"));
+}
+
+/// Computed times (`start + (t - in)`) must survive save → load → save with the same bytes and
+/// the same `head`; otherwise a tool's own save would look like a direct edit.
+#[test]
+fn any_float_survives_a_round_trip() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut project = Project::new(Preset::Vertical, 30.0);
+    let mut markers = Vec::new();
+    for i in 0..2000 {
+        // Mix of "nice" decimals, sums of them, and arbitrary bit patterns in a sane range.
+        let time = match i % 3 {
+            0 => (next() % 1_000_000) as f64 / 1000.0,
+            1 => 467.59 + (next() % 1000) as f64 * 0.001 - 0.000_000_000_03,
+            _ => f64::from_bits(next() >> 12 | 0x4000_0000_0000_0000) % 10_000.0,
+        };
+        markers.push(Marker {
+            id: format!("m_{i}"),
+            time,
+            label: None,
+            extra: Default::default(),
+        });
+    }
+    for t in [467.590_000_000_000_03, 500.400_999_999_999_95] {
+        markers.push(Marker {
+            id: format!("m_{}", markers.len()),
+            time: t,
+            label: None,
+            extra: Default::default(),
+        });
+    }
+    project.markers = Some(markers);
+    project.head = Some(content_hash(&project));
+
+    let first = to_canonical_string(&project);
+    let loaded = parse(&first).unwrap();
+    for (a, b) in project.markers().iter().zip(loaded.markers()) {
+        assert_eq!(
+            a.time.to_bits(),
+            b.time.to_bits(),
+            "{} changed on load",
+            a.time
+        );
+    }
+    assert_eq!(to_canonical_string(&loaded), first);
+    assert_eq!(content_hash(&loaded), project.head.clone().unwrap());
 }

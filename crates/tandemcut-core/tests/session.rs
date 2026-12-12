@@ -242,22 +242,57 @@ fn direct_edits_are_logged_then_editing_continues() {
     let mut s = Session::open(&path, Actor::Cli).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
+    let set_opacity = || {
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+        )]
+    };
 
-    let applied = s
-        .apply(
-            vec![op(
-                json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
-            )],
-            0,
-        )
-        .unwrap();
-    assert_eq!(applied.rev, 2);
+    // The hand edit is logged; a change made before it was seen conflicts with it.
+    let Err(ApplyError::Conflict(c)) = s.apply(set_opacity(), 0) else {
+        panic!("a change made before a hand edit must conflict");
+    };
+    assert!(c.external_edit);
+    assert_eq!(c.theirs.len(), 1);
+    assert_eq!(c.theirs[0].op, "external_edit");
     let log = records(&path);
-    assert_eq!(log[0].op, "external_edit");
+    assert_eq!(log.len(), 1);
     assert_eq!((log[0].rev, log[0].base), (1, 0));
-    assert_eq!(log[1].op, "set_clip");
+
+    // After reading the file again, editing continues.
+    let base = s.reload().unwrap().rev;
+    assert_eq!(base, 1);
+    let applied = s.apply(set_opacity(), base).unwrap();
+    assert_eq!(applied.rev, 2);
+    assert_eq!(records(&path)[1].op, "set_clip");
     let file = read_file(&path).unwrap();
     assert_eq!(file.tracks[0].name.as_deref(), Some("Talking head"));
+}
+
+/// The case from the review of PR #49: an agent read revision 0, a person changed a volume by
+/// hand, then the agent set the same volume. The hand edit must survive.
+#[test]
+fn a_stale_change_never_overwrites_a_hand_edit() {
+    let dir = Scratch::new("hand-edit");
+    let path = dir.example();
+    let mut agent = Session::open(&path, Actor::Agent("claude".into())).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"volume\": 0.25", "\"volume\": 0.9")).unwrap();
+
+    let result = agent.apply(
+        vec![op(
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.1}}),
+        )],
+        0,
+    );
+    let Err(ApplyError::Conflict(c)) = result else {
+        panic!("expected a conflict, got {result:?}");
+    };
+    assert!(c.external_edit);
+    assert_eq!(c.theirs[0].op, "external_edit");
+    let file = read_file(&path).unwrap();
+    assert_eq!(file.tracks[4].clips()[0].volume, Some(0.9));
+    assert_eq!(file.rev, 1);
 }
 
 #[test]
@@ -411,10 +446,58 @@ fn a_crashed_change_that_no_longer_fits_is_aborted() {
     let s = Session::open(&path, Actor::Cli).unwrap();
     assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
     let log = records(&path);
-    assert_eq!(log.len(), 2);
+    assert_eq!(log.len(), 3);
     assert_eq!(log[1].op, "aborted");
     assert_eq!(log[1].args, json!({"revs": [1]}));
-    assert_eq!(s.project().rev, 2);
+    assert_eq!(log[2].op, "external_edit");
+    assert_eq!(s.project().rev, 3);
+}
+
+#[test]
+fn a_crashed_change_is_re_applied_only_if_the_file_was_not_touched() {
+    let dir = Scratch::new("abort-other-field");
+    let path = dir.example();
+    assert!(!spawn_child("crash", &path, &[]).wait().unwrap().success());
+    // The hand edit is on another field, but the logged change was made against a file that no
+    // longer exists, so it is cancelled rather than replayed over the edit.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"Main\"", "\"Talking head\"")).unwrap();
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.25));
+    let ops: Vec<String> = records(&path).into_iter().map(|r| r.op).collect();
+    assert_eq!(ops, ["set_clip", "aborted", "external_edit"]);
+}
+
+#[test]
+fn a_logged_change_that_would_break_the_project_is_not_recovered() {
+    let dir = Scratch::new("bad-recovery");
+    let path = dir.example();
+    // A log record that never reached the JSON and would put a volume out of range.
+    let record: log::Record = serde_json::from_value(json!({
+        "rev": 1, "base": 0, "at": "2026-12-12T10:00:00.000Z", "by": "cli",
+        "op": "set_clip", "args": {"id": "c_5", "volume": 5},
+        "pre": {"clips.c_5.volume": 0.25}
+    }))
+    .unwrap();
+    log::append(&log::log_path(&path), &[record]).unwrap();
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.25));
+    let log = records(&path);
+    assert_eq!(log[1].op, "aborted");
+    assert!(tandemcut_core::validate(s.project()).is_empty());
+}
+
+#[test]
+fn session_ids_are_long_enough_never_to_repeat() {
+    let dir = Scratch::new("session-ids");
+    let path = dir.example();
+    let a = Session::open(&path, Actor::Cli).unwrap();
+    let b = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(a.id().len(), 17, "s + 16 hex characters");
+    assert_ne!(a.id(), b.id());
 }
 
 #[test]
