@@ -1,26 +1,26 @@
 # Technical decisions
 
-Every important technical choice, with the reason and what would make us change it. Newest changes are noted with a date. Status is **Proposed** until the product owner approves it, then **Accepted**. Facts (versions, licenses) were checked on 2026-12-12; sources are listed at the end.
+Every important technical choice, with the reason and what would make us change it. Newest changes are noted with a date. Status is **Proposed** until the product owner approves it, then **Accepted**. All decisions below were accepted on 2026-12-12. Facts (versions, licenses) were checked on 2026-12-12; sources are listed at the end.
 
-Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framework, sync rule, transitions, OpenH264), this file wins. Those documents are updated when the Demo 1 plan is written.
+Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framework, sync rule, transitions, OpenH264), this file wins. Work items for every decision are GitHub issues, grouped by milestone.
 
 | # | Area | Decision | Status |
 |---|---|---|---|
-| D1 | Language | Rust for engine, CLI and MCP server | Proposed |
-| D2 | Decode / encode | FFmpeg 9.x, LGPL build, dynamic, through `ffmpeg-next` | Proposed |
-| D3 | Composition | wgpu; FFmpeg filtergraph render as Demo 1 insurance only | Proposed |
-| D4 | Text and subtitles | libass with our own bindings | Proposed |
-| D5 | Speech to text | whisper.cpp, behind a thin wrapper | Proposed |
-| D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | **Accepted** (2026-12-12), spike in weeks 1–2 |
-| D7 | Sync between app and agent | `rev` + content hash + operation log with preconditions | Proposed |
-| D8 | Undo of agent changes | From the operation log, works across processes | Proposed |
-| D9 | Agent interface | CLI + MCP (`rmcp`), preview frame tool, render jobs with progress | Proposed |
-| D10 | Keeping the machine usable | Bounded queues, low-priority render threads, hardware encoder | Proposed |
-| D11 | v1 scope details | Transitions: cut and fade only. Plugin API: open | Proposed; plugins open |
-| D12 | Licenses we accept | Permissive only; LGPL only as dynamically linked C libraries | Proposed |
-| D13 | Distribution | Signed and notarized macOS app, Homebrew cask | Proposed, details in week 11 |
-| D14 | Positioning | Our own editor, not a contribution to OpenCut; see Landscape | **Accepted** (2026-12-12) |
-| D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | **Accepted** (2026-12-12) |
+| D1 | Language | Rust for engine, CLI and MCP server | Accepted |
+| D2 | Decode / encode | FFmpeg 9.x, LGPL build, dynamic, through `ffmpeg-next` | Accepted |
+| D3 | Composition | wgpu; FFmpeg filtergraph render as Demo 1 insurance only | Accepted |
+| D4 | Text and subtitles | libass with our own bindings | Accepted |
+| D5 | Speech to text | whisper.cpp, behind a thin wrapper | Accepted |
+| D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | Accepted, spike in weeks 1–2 |
+| D7 | Sync between app and agent | `rev` + content hash + operation log with preconditions | Accepted |
+| D8 | Undo of agent changes | From the operation log, works across processes | Accepted |
+| D9 | Agent interface | CLI + MCP (`rmcp`), preview frame tool, render jobs with progress | Accepted |
+| D10 | Keeping the machine usable | Bounded queues, low-priority render threads, hardware encoder | Accepted |
+| D11 | v1 scope details | Transitions: cut and fade only. Plugin API: open | Accepted; plugin API still open |
+| D12 | Licenses we accept | Permissive only; LGPL only as dynamically linked C libraries | Accepted |
+| D13 | Distribution | Signed and notarized macOS app, Homebrew cask | Accepted; signing identity decided in week 11 |
+| D14 | Positioning | Our own editor, not a contribution to OpenCut; see Landscape | Accepted |
+| D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | Accepted |
 
 ---
 

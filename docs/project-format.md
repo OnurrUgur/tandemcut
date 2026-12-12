@@ -61,7 +61,7 @@ A 20-second talking-head clip with music, a title, and generated subtitles.
           "text": "3 tips for faster edits",
           "style": { "font": "a_font", "size": 72, "color": "#FFFFFF", "outline": 4 },
           "position": { "x": 0.5, "y": 0.15 },
-          "animation": { "in": "slide_up", "out": "fade" } }
+          "animation": { "in": "fade", "out": "fade" } }
       ]
     },
     {
@@ -146,8 +146,8 @@ Clips on the same track must not overlap, except during a transition (see below)
 | `fade_in`, `fade_out` | video, audio | Seconds, default 0. |
 | `transform` | video, text | `{ "scale", "x", "y", "rotation" }`. `x` and `y` are the clip's center, from 0 (left/top) to 1 (right/bottom). Default: full frame, centered. |
 | `opacity` | video, text | 0 to 1, default 1. |
-| `transition_in` | video | `{ "type", "duration" }`. The clip starts `duration` seconds before the previous clip on the same track ends, and the two are blended. |
-| `text`, `style`, `position`, `animation` | text | `animation.in` / `animation.out`: `none`, `fade`, `slide_up`, `slide_down`, `pop`. |
+| `transition_in` | video | `{ "type", "duration" }`, type `fade` in v1. The clip starts `duration` seconds before the previous clip on the same track ends, and the two are blended. |
+| `text`, `style`, `position`, `animation` | text | `animation.in` / `animation.out`: `none` or `fade` in v1. |
 
 ### Captions
 
@@ -157,14 +157,14 @@ Clips on the same track must not overlap, except during a transition (see below)
 
 These rules make it safe for the app and an agent to work on the same file.
 
-1. **Go through the tools when possible.** `tandemcut` CLI commands and MCP tools validate every change. Agents may edit the JSON directly, but should run `tandemcut validate` afterwards.
-2. **Every write increments `rev`.** A writer reads the file, applies its change, and writes only if `rev` on disk is still the value it read. If not, it re-reads and re-applies the change. The CLI and MCP server do this for you.
+1. **Go through the tools when possible.** `tandemcut` CLI commands and MCP tools validate every change and log it. Agents may edit the JSON directly, but should run `tandemcut validate` afterwards. A direct edit is detected by its content hash and logged as one `external_edit` change, so it can still be undone, as one step.
+2. **Every change is an operation in the log.** Next to `film.tandem.json` lives `film.tandem.log.jsonl`: one line per change, with who made it, what it expects to find (`pre`) and how to undo it (`inv`). A writer takes the lock file `.film.tandem.lock`, checks `pre` against the file on disk, then writes the JSON and the log line together and increments `rev`. If `pre` no longer holds because the other side changed the same thing, the change is **rejected as a conflict**, never silently re-applied. The CLI and MCP server do this for you. Details: [decisions.md, D7](decisions.md#d7-sync-between-the-app-and-the-agent).
 3. **IDs are stable and never reused.** Refer to clips by ID, never by position. A deleted ID is not given to a new clip.
 4. **Keep unknown fields.** If a tool doesn't understand a field, it writes it back unchanged.
 5. **Respect `locked`.** Nothing changes clips on a locked track. This is how a person says "agent, don't touch my intro".
 6. **Write atomically.** Write to a temporary file, then rename, so a reader never sees half a file.
 
-The app watches the file. When another writer changes it, the app reloads and highlights the clips whose IDs changed.
+The app watches the file. When another writer changes it, the app reloads, highlights the clips whose IDs changed, and lists the change by author so it can be undone.
 
 ## Open questions
 
