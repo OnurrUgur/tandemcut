@@ -99,8 +99,6 @@ fn conflict_reason(c: &Conflict) -> String {
 /// How [`Session::apply_with`] runs.
 #[derive(Debug, Clone, Copy, Default)]
 struct Mode {
-    /// Undo: operations may bring back IDs that existed before.
-    restoring: bool,
     /// Write nothing; return what would be written.
     dry: bool,
 }
@@ -199,29 +197,7 @@ impl Session {
         ops: Vec<Op>,
         base_rev: u64,
     ) -> Result<(Applied, Project), ApplyError> {
-        self.apply_with(
-            Request::Ops { ops, base_rev },
-            Mode {
-                dry: true,
-                ..Mode::default()
-            },
-        )
-    }
-
-    /// Like [`apply`](Self::apply), for undo: operations may bring back IDs that existed before.
-    ///
-    /// Pass the stored inverse (`inv`) of the record to undo, with that record's `rev` as
-    /// `base_rev`: the inverse expects the state that record produced, so it conflicts if anyone
-    /// changed the same things since (D8).
-    pub fn apply_undo(&mut self, ops: Vec<Op>, base_rev: u64) -> Result<Applied, ApplyError> {
-        self.apply_with(
-            Request::Ops { ops, base_rev },
-            Mode {
-                restoring: true,
-                ..Mode::default()
-            },
-        )
-        .map(|(applied, _)| applied)
+        self.apply_with(Request::Ops { ops, base_rev }, Mode { dry: true })
     }
 
     /// Test hook: end the process right after the log is written, before the JSON is.
@@ -281,9 +257,7 @@ impl Session {
 
                 // 2. Fill in missing IDs; refuse IDs that were ever used.
                 let mut ops: Vec<Op> = ops.into_iter().flat_map(flatten).collect();
-                if !mode.restoring
-                    && let Some(i) = ops.iter().position(|op| matches!(op, Op::Patch { .. }))
-                {
+                if let Some(i) = ops.iter().position(|op| matches!(op, Op::Patch { .. })) {
                     return Err(rejected(
                         i,
                         "patch",
@@ -294,7 +268,7 @@ impl Session {
                     ));
                 }
                 let used = used_ids(&current, &history);
-                let created_ids = assign_ids(&mut ops, &used, mode.restoring)?;
+                let created_ids = assign_ids(&mut ops, &used, false)?;
 
                 // 3. What each operation depended on, read at the caller's revision.
                 let mut base = if base_rev == current.rev {
@@ -330,8 +304,7 @@ impl Session {
                 let mut found = std::collections::HashMap::new();
                 rebuild_with(&current_value, &history, since, |state, record| {
                     if wanted.contains(&record.rev) {
-                        let op = inverse_of(record)?;
-                        found.insert(record.rev, (ops::pre(state, &op), op));
+                        found.insert(record.rev, inverse_steps(state, inverse_of(record)?)?);
                     }
                     Some(())
                 })
@@ -340,16 +313,18 @@ impl Session {
                 let mut pres = Vec::new();
                 let mut undoes = Vec::new();
                 for record in &targets {
-                    let (pre, op) = found
+                    let steps = found
                         .remove(&record.rev)
                         .ok_or(ApplyError::BaseUnavailable { base_rev: since })?;
-                    ops.push(op);
-                    pres.push(pre);
-                    undoes.push(Some(record.rev));
+                    for (pre, op) in steps {
+                        ops.push(op);
+                        pres.push(pre);
+                        undoes.push(Some(record.rev));
+                    }
                 }
-                let used = used_ids(&current, &history);
-                let created_ids = assign_ids(&mut ops, &used, true)?;
-                (ops, pres, created_ids, since, current.rev, undoes)
+                // Undo only brings back IDs the log already holds: nothing new is created.
+                assign_ids(&mut ops, &used_ids(&current, &history), true)?;
+                (ops, pres, Vec::new(), since, current.rev, undoes)
             }
         };
         let base_rev = since;
@@ -490,7 +465,7 @@ impl Session {
                 last + 1,
                 project.rev,
                 &at,
-                "recovery",
+                &new_token("b", &self.path),
                 ABORTED,
                 json!({ "revs": revs }),
             );
@@ -536,7 +511,7 @@ impl Session {
                     last + 1,
                     project.rev,
                     &at,
-                    "recovery",
+                    &new_token("b", &self.path),
                     ABORTED,
                     json!({ "revs": revs }),
                 );
@@ -731,6 +706,28 @@ fn aborted_revs(history: &[Record]) -> HashSet<u64> {
 
 fn inverse_of(record: &Record) -> Option<Op> {
     serde_json::from_value(record.inv.clone()?).ok()
+}
+
+/// The steps of an inverse, each with what it expects, read at `state` (the state the record it
+/// takes back produced). An inverse that is a batch, such as the join that takes back
+/// `split_clip`, becomes its separate operations, so every record names a real operation (D8).
+fn inverse_steps(state: &Value, inverse: Op) -> Option<Vec<(Map<String, Value>, Op)>> {
+    let steps = flatten(inverse);
+    if steps.len() == 1 {
+        return Some(
+            steps
+                .into_iter()
+                .map(|op| (ops::pre(state, &op), op))
+                .collect(),
+        );
+    }
+    let mut state = state.clone();
+    let mut out = Vec::with_capacity(steps.len());
+    for op in steps {
+        out.push((ops::pre(&state, &op), op.clone()));
+        ops::apply(&mut state, &op, Checks { locks: false }).ok()?;
+    }
+    Some(out)
 }
 
 /// Whether a log record touched any of the mismatched paths.

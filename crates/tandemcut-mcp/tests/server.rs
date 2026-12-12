@@ -252,8 +252,15 @@ async fn a_batch_is_one_change_and_undo_this_takes_back_the_session() {
     .await;
     assert_eq!(batch["created_ids"], json!(["c_2"]));
 
+    // One undo takes back both; the split comes back as the three steps that rejoin c_1.
     let undone = ok(&client, "undo", json!({})).await;
-    assert_eq!(undone["changes"].as_array().unwrap().len(), 2);
+    let ops: Vec<&str> = undone["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, ["set_clip", "remove_clip", "remove_clip", "add_clip"]);
     let after_undo: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let mut expected: Value = serde_json::from_str(&before_batch).unwrap();
     expected["rev"] = after_undo["rev"].clone();

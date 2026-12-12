@@ -748,3 +748,93 @@ fn nothing_to_undo() {
     let err = s.undo(Selector::Rev(9)).unwrap_err();
     assert_eq!(err.to_string(), "no change #9 in the log");
 }
+
+#[test]
+fn undoing_a_split_logs_real_operations() {
+    let dir = Scratch::new("split");
+    let path = dir.example();
+    let rev0 = read_file(&path).unwrap();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "split_clip", "args": {"id": "c_1", "at": 5, "new_id": "c_9"}}),
+        )],
+        0,
+    )
+    .unwrap();
+    s.undo(Selector::Last(None)).unwrap();
+    assert_eq!(
+        to_canonical_string(&without_rev(read_file(&path).unwrap())),
+        to_canonical_string(&without_rev(rev0))
+    );
+    let log = records(&path);
+    let undo: Vec<(&str, Option<u64>)> =
+        log[1..].iter().map(|r| (r.op.as_str(), r.undoes)).collect();
+    assert_eq!(
+        undo,
+        [
+            ("remove_clip", Some(1)),
+            ("remove_clip", Some(1)),
+            ("add_clip", Some(1))
+        ]
+    );
+    assert!(summaries(&path)[1..].iter().all(|s| !s.contains("batch")));
+
+    // Redo splits it again, and the split can be undone again.
+    s.redo().unwrap();
+    assert_eq!(clip_field(&path, "c_9", "start"), json!(5));
+    s.undo(Selector::Last(None)).unwrap();
+    assert_eq!(clip_field(&path, "c_9", "start"), Value::Null);
+}
+
+#[test]
+fn redo_after_redo_has_nothing_to_redo() {
+    let dir = Scratch::new("redo-twice");
+    let path = dir.example();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "trim_clip", "args": {"id": "c_1", "out": 10.9}}),
+        )],
+        0,
+    )
+    .unwrap();
+    s.undo(Selector::Last(None)).unwrap();
+    s.redo().unwrap();
+    assert_eq!(s.redo().unwrap_err().to_string(), "nothing to redo");
+}
+
+#[test]
+fn undo_of_a_cancelled_change_says_recovery_cancelled_it() {
+    let dir = Scratch::new("aborted");
+    let path = dir.example();
+    // A logged change that never reached the JSON and would put a volume out of range: the next
+    // open cancels it. Then a second one, cancelled by a second recovery.
+    for rev in [1, 3] {
+        let record: log::Record = serde_json::from_value(json!({
+            "rev": rev, "base": rev - 1, "at": "2026-12-12T10:00:00.000Z", "by": "cli",
+            "op": "set_clip", "args": {"id": "c_5", "volume": 5},
+            "pre": {"clips.c_5.volume": 0.25}
+        }))
+        .unwrap();
+        log::append(&log::log_path(&path), &[record]).unwrap();
+        Session::open(&path, Actor::Cli).unwrap();
+    }
+    let log = records(&path);
+    let aborted: Vec<&log::Record> = log.iter().filter(|r| r.op == "aborted").collect();
+    assert_eq!(aborted.len(), 2);
+    assert_ne!(
+        aborted[0].batch, aborted[1].batch,
+        "each recovery is a batch of its own"
+    );
+
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(
+        s.undo(Selector::Rev(1)).unwrap_err().to_string(),
+        "#1 never took effect: recovery cancelled it after a crash"
+    );
+    assert_eq!(
+        s.undo(Selector::Rev(2)).unwrap_err().to_string(),
+        "#2 is recovery cancelling unfinished changes after a crash; there is nothing to undo"
+    );
+}

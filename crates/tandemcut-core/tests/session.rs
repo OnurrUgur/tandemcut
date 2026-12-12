@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tandemcut_core::log::{self, Actor};
 use tandemcut_core::ops::{self, Checks, Op};
-use tandemcut_core::{ApplyError, Conflict, Project, Session, read_file, to_canonical_string};
+use tandemcut_core::{
+    ActorFilter, ApplyError, Conflict, Project, Selector, Session, read_file, to_canonical_string,
+};
 
 struct Scratch(PathBuf);
 
@@ -205,9 +207,9 @@ fn ids_are_never_reused() {
         "{err}"
     );
 
-    // Undo may bring the clip back under its own ID: the stored inverse, applied as a new change.
-    let inv: Op = serde_json::from_value(records(&path)[0].inv.clone().unwrap()).unwrap();
-    s.apply_undo(vec![inv], 1).unwrap();
+    // Undo brings the clip back under its own ID: the stored inverse, applied as a new change.
+    let undone = s.undo(Selector::Rev(1)).unwrap();
+    assert!(undone.created_ids.is_empty(), "undo creates nothing new");
     let restored = without_rev(read_file(&path).unwrap());
     assert_eq!(
         to_canonical_string(&restored),
@@ -607,14 +609,16 @@ fn child() {
 
 /// Edits the same few fields as the other worker, sometimes from a stale read. For every change
 /// that goes through it prints what it read itself before deciding the change, at its own
-/// revision (`read <rev> <path> <value>`), then its tally: `applied <n> conflicts <n>`.
+/// revision (`read <rev> <path> <value>`), then its tally: `applied <n> conflicts <n> session
+/// <id> undos <n>`. With `TANDEMCUT_TEST_UNDO` set it also undoes and redoes its own changes.
 /// `TANDEMCUT_TEST_BROKEN_PRE` names a path to leave out of every `pre`, to break D7 on purpose.
 fn worker(path: &Path, name: &str, time: Duration) {
     let mut s = Session::open(path, Actor::Agent(name.into())).unwrap();
     if let Ok(broken) = std::env::var("TANDEMCUT_TEST_BROKEN_PRE") {
         s.drop_pre_for_tests(&broken);
     }
-    let (mut applied, mut conflicts, mut n) = (0u64, 0u64, 0u64);
+    let undoer = std::env::var("TANDEMCUT_TEST_UNDO").is_ok();
+    let (mut applied, mut conflicts, mut undos, mut n) = (0u64, 0u64, 0u64, 0u64);
     let mut seed = u64::from(std::process::id());
     let mut rand = move || {
         seed ^= seed << 13;
@@ -651,6 +655,24 @@ fn worker(path: &Path, name: &str, time: Duration) {
                 "tracks.t_music.name",
             ),
         };
+        // Now and then take back this worker's newest change, or redo it (#56).
+        if undoer && rand() % 5 == 0 {
+            let result = if rand() % 2 == 0 {
+                s.undo(Selector::Last(Some(ActorFilter::Exact(format!(
+                    "agent:{name}"
+                )))))
+            } else {
+                s.redo()
+            };
+            match result {
+                Ok(_) => undos += 1,
+                Err(ApplyError::Conflict(_) | ApplyError::NothingToUndo(_)) => {
+                    s.reload().unwrap();
+                }
+                Err(e) => panic!("{name}: {e}"),
+            }
+            continue;
+        }
         let seen = ops::read_path(&serde_json::to_value(s.project()).unwrap(), depends_on);
         match s.apply(vec![self::op(op)], base) {
             Ok(done) => {
@@ -669,7 +691,10 @@ fn worker(path: &Path, name: &str, time: Duration) {
         }
     }
     print!("{reads}");
-    println!("applied {applied} conflicts {conflicts} session {}", s.id());
+    println!(
+        "applied {applied} conflicts {conflicts} session {} undos {undos}",
+        s.id()
+    );
 }
 
 #[test]
@@ -764,6 +789,8 @@ fn stress_secs() -> f64 {
 struct Stress {
     applied: u64,
     conflicts: u64,
+    /// Undo and redo calls that went through.
+    undos: u64,
     /// Changes that went through although a value the worker read had changed before they were
     /// applied: a stale overwrite (D7). One line each, with the record and both values.
     stale: Vec<String>,
@@ -786,6 +813,10 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
                 ("TANDEMCUT_TEST_SECS", secs.to_string()),
             ];
             env.extend(extra.iter().cloned());
+            // One worker undoes and redoes its own changes while the other edits.
+            if *name == "two" {
+                env.push(("TANDEMCUT_TEST_UNDO", "1".to_owned()));
+            }
             spawn_child("worker", &path, &env)
         })
         .collect();
@@ -817,6 +848,7 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
             parts[1].parse::<u64>().unwrap(),
             parts[3].parse::<u64>().unwrap(),
             parts[5].to_owned(),
+            parts[7].parse::<u64>().unwrap(),
         ));
     }
 
@@ -826,14 +858,21 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
     assert!(log.iter().enumerate().all(|(i, r)| r.rev == i as u64 + 1));
     assert_eq!(file.rev, log.len() as u64);
     // No lost change: every change a worker was told succeeded is in the log, and nothing else.
-    for (applied, _, session) in &tallies {
-        let logged = log
-            .iter()
-            .filter(|r| r.session.as_deref() == Some(session))
-            .count() as u64;
+    for (applied, _, session, undos) in &tallies {
+        let mine = || {
+            log.iter()
+                .filter(move |r| r.session.as_deref() == Some(session.as_str()))
+        };
+        let logged = mine().filter(|r| r.undoes.is_none()).count() as u64;
         assert_eq!(logged, *applied, "worker {session}");
+        let undo_batches: std::collections::HashSet<_> = mine()
+            .filter(|r| r.undoes.is_some())
+            .map(|r| r.batch.clone())
+            .collect();
+        assert_eq!(undo_batches.len() as u64, *undos, "worker {session}");
     }
-    assert_eq!(reads.len(), log.len(), "a reading for every change");
+    let edits = log.iter().filter(|r| r.undoes.is_none()).count();
+    assert_eq!(reads.len(), edits, "a reading for every change");
     // Replay the log from the start. Before each change, the values its `pre` names and the
     // value its worker read must both be what the file held then.
     let mut state: Value = serde_json::from_str(&start).unwrap();
@@ -846,9 +885,11 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
                 record.rev
             );
         }
-        let (field, seen) = &reads[&record.rev];
-        let before = ops::read_path(&state, field);
-        if !ops::same_value(seen, &before) {
+        // An undo or redo has no reading of its own: its `pre` is what it expected.
+        if let Some((field, seen)) = reads.get(&record.rev)
+            && let before = ops::read_path(&state, field)
+            && !ops::same_value(seen, &before)
+        {
             stale.push(format!(
                 "rev {} ({} {}): the worker read {field} = {seen}, but it was {before}",
                 record.rev, record.op, record.args
@@ -866,6 +907,7 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
     Stress {
         applied: tallies.iter().map(|t| t.0).sum(),
         conflicts: tallies.iter().map(|t| t.1).sum(),
+        undos: tallies.iter().map(|t| t.3).sum(),
         stale,
     }
 }
@@ -875,13 +917,14 @@ fn two_processes_edit_one_file() {
     let secs = stress_secs();
     let run = stress("stress", secs, &[]);
     eprintln!(
-        "{secs} s: {} changes applied, {} conflicts reported",
-        run.applied, run.conflicts
+        "{secs} s: {} changes applied, {} undos and redos, {} conflicts reported",
+        run.applied, run.undos, run.conflicts
     );
     assert!(
         run.applied > 0 && run.conflicts > 0,
         "the test did not create any clash"
     );
+    assert!(run.undos > 0, "the test did not undo or redo anything");
     assert!(
         run.stale.is_empty(),
         "stale changes got through:\n{}",
