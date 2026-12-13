@@ -1,6 +1,6 @@
 //! VideoToolbox, Apple's hardware video decoder, through FFmpeg (#10). `ffmpeg-next` has no API
 //! for hardware decoding, so this module makes the few FFmpeg calls itself, and one `sysctl` read,
-//! and needs `unsafe`. It and `log.rs` are the only places in the crate that do.
+//! and needs `unsafe`. It, `log.rs` and `demux.rs` are the only places in the crate that do.
 #![allow(unsafe_code)]
 
 use std::ffi::{c_char, c_int, c_void};

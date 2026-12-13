@@ -4,6 +4,7 @@
 //! Call [`init`] once before anything else. Calling it again is cheap.
 
 mod decode;
+mod demux;
 mod encode;
 mod frame;
 mod log;
