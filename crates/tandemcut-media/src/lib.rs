@@ -4,6 +4,8 @@
 //! Call [`init`] once before anything else. Calling it again is cheap.
 
 mod decode;
+mod encode;
+mod frame;
 mod log;
 mod probe;
 #[cfg(target_os = "macos")]
@@ -15,9 +17,11 @@ pub use decode::{
     AudioBlock, AudioDecoder, Frames, Hardware, PixelFormat, Plane, VideoDecoder, VideoFrame,
     VideoOptions, default_threads,
 };
+pub use encode::{EncodeOptions, Mp4Writer};
 /// The FFmpeg bindings, for the rest of this crate and for spikes. Other crates use this
 /// crate's own API, not FFmpeg directly.
 pub use ffmpeg_next as ffmpeg;
+pub use frame::{Framer, Framing, Yuv};
 pub use probe::{Kind, MediaInfo, Probed, cache_dir, probe, probe_cached, probe_cached_in};
 
 /// Everything that can go wrong in this crate.
