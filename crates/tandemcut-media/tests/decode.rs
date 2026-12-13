@@ -133,6 +133,7 @@ fn seeking_finds_the_frame_showing_at_any_time() {
     seek_randomly("index.mp4", |_| true, (64, 48), Hardware::Off);
     seek_randomly("index-vt.mp4", |_| true, (128, 96), Hardware::Off);
     seek_randomly("index-vt-open-gop.mp4", |_| true, (128, 96), Hardware::Off);
+    seek_randomly("index-vt-open-gop.ts", |_| true, (128, 96), Hardware::Off);
 }
 
 #[test]
@@ -152,6 +153,7 @@ fn seeking_on_videotoolbox_finds_the_frame_showing_at_any_time() {
     seek_randomly_on_videotoolbox("index-vt.mp4", |_| true, (128, 96));
     seek_randomly_on_videotoolbox("index-vt-hevc.mp4", |_| true, (128, 96));
     seek_randomly_on_videotoolbox("index-vt-open-gop.mp4", |_| true, (128, 96));
+    seek_randomly_on_videotoolbox("index-vt-open-gop.ts", |_| true, (128, 96));
 }
 
 #[test]
@@ -210,7 +212,7 @@ fn ranges_decode_on_videotoolbox_and_seeks_in_software() {
     note_fallback(&decoder, "index-vt.mp4");
 }
 
-/// Whether this runs in a virtual machine, as on CI's hosted Mac.
+/// Whether this runs in a virtual machine, as on CI's hosted Mac: there H.264 decodes in software.
 fn in_a_virtual_machine() -> bool {
     Command::new("sysctl")
         .args(["-n", "kern.hv_vmm_present"])
@@ -319,18 +321,18 @@ fn seeks_and_ranges_take_turns_in_any_order() {
 /// bytes for 8-bit video, full range too, and within 1 for 10-bit video, whose NV12 is rounded on
 /// another path.
 ///
-/// On a virtual Mac, VideoToolbox can give other pictures (CI's hosted runner did): there this
-/// says how they differ and goes on.
+/// On a virtual Mac, VideoToolbox gives H.264 wrong colours, so H.264 decodes in software there
+/// (#85): this checks that it does.
 #[test]
 fn videotoolbox_gives_the_same_pictures_as_software() {
     let Some(dir) = fixtures() else { return };
     let virtual_machine = in_a_virtual_machine();
-    for (name, tolerance) in [
-        ("video.mp4", 0),
-        ("video-rotated.mp4", 0),
-        ("video-full-range.mp4", 0),
-        ("video-hevc-10bit.mp4", 1),
-        ("video-hevc-444-full-range.mp4", 0),
+    for (name, tolerance, h264) in [
+        ("video.mp4", 0, true),
+        ("video-rotated.mp4", 0, true),
+        ("video-full-range.mp4", 0, true),
+        ("video-hevc-10bit.mp4", 1, false),
+        ("video-hevc-444-full-range.mp4", 0, false),
     ] {
         for format in [PixelFormat::Nv12, PixelFormat::Rgba] {
             let open = |hardware| {
@@ -343,13 +345,16 @@ fn videotoolbox_gives_the_same_pictures_as_software() {
             };
             let mut software = open(Hardware::Off);
             let mut hardware = open(Hardware::Always);
-            match first_difference(&mut software, &mut hardware, tolerance) {
-                None => note_fallback(&hardware, name),
-                Some(how) if virtual_machine => note(&format!(
-                    "VideoToolbox gives other pictures in this virtual machine, so this does not \
-                     check them: {name} {format:?} {how}"
-                )),
-                Some(how) => panic!("{name} {format:?} {how}"),
+            if let Some(how) = first_difference(&mut software, &mut hardware, tolerance) {
+                panic!("{name} {format:?} {how}");
+            }
+            if virtual_machine && h264 {
+                assert!(
+                    !hardware.hardware(),
+                    "{name}: VideoToolbox decoded H.264 in a virtual machine"
+                );
+            } else {
+                note_fallback(&hardware, name);
             }
         }
     }

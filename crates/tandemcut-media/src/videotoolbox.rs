@@ -1,9 +1,11 @@
 //! VideoToolbox, Apple's hardware video decoder, through FFmpeg (#10). `ffmpeg-next` has no API
-//! for hardware decoding, so this module makes the few FFmpeg calls itself and needs `unsafe`. It
-//! and `log.rs` are the only places in the crate that do.
+//! for hardware decoding, so this module makes the few FFmpeg calls itself, and one `sysctl` read,
+//! and needs `unsafe`. It and `log.rs` are the only places in the crate that do.
 #![allow(unsafe_code)]
 
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+use std::sync::{Once, OnceLock};
 
 use ffmpeg::ffi;
 use ffmpeg_next as ffmpeg;
@@ -11,7 +13,8 @@ use ffmpeg_next as ffmpeg;
 const DEVICE: ffi::AVHWDeviceType = ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
 
 /// Sets an unopened decoder `context` up to decode on VideoToolbox. False when FFmpeg has no
-/// VideoToolbox decoder for the codec or the device does not open: the caller decodes in software.
+/// VideoToolbox decoder for the codec, the device does not open, or this Mac is a virtual machine
+/// and the codec is not HEVC: the caller decodes in software.
 ///
 /// A codec FFmpeg can send to VideoToolbox may still be refused once the stream's profile, size
 /// or pixel format is known. FFmpeg then decodes in software in the same context, and the frames
@@ -21,6 +24,16 @@ pub(crate) fn attach(context: &mut ffmpeg::codec::Context) -> bool {
         return false;
     };
     if !has_videotoolbox(codec) {
+        return false;
+    }
+    if context.id() != ffmpeg::codec::Id::HEVC && in_a_virtual_machine() {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "this Mac is a virtual machine, where VideoToolbox gives H.264 wrong colours (#85): \
+                 only HEVC decodes on VideoToolbox here, everything else in software"
+            );
+        });
         return false;
     }
     let mut device: *mut ffi::AVBufferRef = ptr::null_mut();
@@ -39,6 +52,40 @@ pub(crate) fn attach(context: &mut ffmpeg::codec::Context) -> bool {
     // the reference and frees it with the context. Nothing set it before.
     unsafe { (*context.as_mut_ptr()).hw_device_ctx = device };
     true
+}
+
+unsafe extern "C" {
+    /// From libSystem: reads a kernel value by name.
+    fn sysctlbyname(
+        name: *const c_char,
+        old: *mut c_void,
+        old_size: *mut usize,
+        new: *mut c_void,
+        new_size: usize,
+    ) -> c_int;
+}
+
+/// Whether this Mac is a virtual machine (`kern.hv_vmm_present`), as CI's hosted runner is. There,
+/// VideoToolbox decodes H.264 with wrong chroma: up to 89 off, from the first frame on, with the
+/// luma right. HEVC was checked and is right.
+fn in_a_virtual_machine() -> bool {
+    static VIRTUAL: OnceLock<bool> = OnceLock::new();
+    *VIRTUAL.get_or_init(|| {
+        let mut value: c_int = 0;
+        let mut size = std::mem::size_of::<c_int>();
+        // SAFETY: the name is a C string; `value` has room for the `size` bytes the call may
+        // write, and nothing is set.
+        let r = unsafe {
+            sysctlbyname(
+                c"kern.hv_vmm_present".as_ptr(),
+                (&raw mut value).cast(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        r == 0 && value != 0
+    })
 }
 
 /// Whether FFmpeg can decode `codec` on a VideoToolbox device.
@@ -125,6 +172,17 @@ mod tests {
 
     /// The FFmpeg this crate runs with can send H.264 and HEVC to VideoToolbox: for the release
     /// build, `scripts/build-ffmpeg-lgpl.sh` enables it (a probe test checks the script).
+    /// Agrees with the `sysctl` command, which says 1 in a virtual machine and 0 on a real Mac.
+    #[test]
+    fn knows_a_virtual_machine() {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "kern.hv_vmm_present"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).trim() == "1";
+        assert_eq!(in_a_virtual_machine(), said);
+    }
+
     #[test]
     fn the_linked_ffmpeg_decodes_h264_and_hevc_on_videotoolbox() {
         crate::init().unwrap();

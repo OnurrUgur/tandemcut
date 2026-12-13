@@ -30,6 +30,8 @@
 #   index-vt-hevc.mp4  index-vt.mp4 as HEVC Main
 #   index-vt-open-gop.mp4  index-vt.mp4 with open GOPs: a keyframe each 2 s that is not an IDR, so
 #                      the B-frames shown just before it refer to frames before it
+#   index-vt-open-gop.ts  index-vt-open-gop.mp4 in MPEG-TS, which has no index: a seek lands
+#                      between keyframes, and the file starts at 1.47 s
 #   video-full-range.mp4  H.264 640x360, 30 fps, 2 s, full range (yuvj420p), as many phones write it
 #   video-hevc-10bit.mp4  HEVC Main 10 640x360, 30 fps, 2 s
 #   video-hevc-444-full-range.mp4  HEVC 4:4:4 640x360, 30 fps, 2 s, full range
@@ -94,6 +96,7 @@ ff -f lavfi -i "$VT" -c:v libx265 -x265-params log-level=error:keyint=30:min-key
     -tag:v hvc1 -pix_fmt yuv420p "$OUT/index-vt-hevc.mp4"
 ff -f lavfi -i "$VT" -c:v libx264 -profile:v high -qp 8 -x264-params open-gop=1:keyint=60:bframes=3 \
     -pix_fmt yuv420p "$OUT/index-vt-open-gop.mp4"
+ff -i "$OUT/index-vt-open-gop.mp4" -c copy "$OUT/index-vt-open-gop.ts"
 ff -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" \
     -c:v libx264 -pix_fmt yuvj420p -color_range pc "$OUT/video-full-range.mp4"
 ff -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" \
