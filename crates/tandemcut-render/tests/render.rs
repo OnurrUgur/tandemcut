@@ -449,6 +449,48 @@ fn a_failed_render_keeps_the_file_at_the_output_and_names_the_file_at_fault() {
     assert_eq!(leftovers(&dir), Vec::<String>::new());
 }
 
+/// A killed render leaves its hidden part file behind. The next render to that output removes
+/// the ones whose process is gone, and leaves those of a render still running (#92).
+#[test]
+fn a_render_removes_the_part_files_of_killed_renders() {
+    let Some(fixture) = source("code-320x240-30s.mp4", 320, 240, 30, false) else {
+        return;
+    };
+    let dir = fresh_dir("render-stale-parts");
+    // A process that has ended, and one that runs.
+    let mut ended = Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    let mut running = Command::new("sleep").arg("60").spawn().unwrap();
+    let dead = format!(".export.mp4.part-{}-0", ended.id());
+    let live = format!(".export.mp4.part-{}-3", running.id());
+    // Another output's, and names that only look alike.
+    let others = [
+        format!(".other.mp4.part-{}-0", ended.id()),
+        format!(".export.mp4.part-{}", ended.id()),
+        ".export.mp4.part-x-0".to_owned(),
+    ];
+    for name in [&dead, &live].into_iter().chain(&others) {
+        std::fs::write(dir.join(name), "left over").unwrap();
+    }
+
+    let p = project(&fixture, 320, 240, json!([clip(0, 0.0, 0.0, 0.5)]));
+    let result = render(
+        &p,
+        Path::new("/"),
+        &RenderOptions::new(dir.join("export.mp4")),
+        |_| {},
+    );
+    let _ = running.kill();
+    let _ = running.wait();
+    result.unwrap();
+
+    let mut left = leftovers(&dir);
+    left.sort();
+    let mut expected: Vec<String> = [live].into_iter().chain(others).collect();
+    expected.sort();
+    assert_eq!(left, expected);
+}
+
 /// CPU time (user and system) this process has used, in seconds, as `ps` reports it.
 fn cpu_seconds() -> f64 {
     let out = Command::new("ps")

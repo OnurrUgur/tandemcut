@@ -833,6 +833,11 @@ pub struct AudioDecoder {
     skip: usize,
     /// The seek target, until the first block after the seek is known.
     seek_to: Option<f64>,
+    /// How far before the target the file was sought, in seconds; `None` after a seek to the
+    /// start of the file, before which there is nothing.
+    back: Option<f64>,
+    /// Test hook: the next seek lands after its target.
+    land_late: bool,
     sent_eof: bool,
     flushed: bool,
 }
@@ -865,6 +870,8 @@ impl AudioDecoder {
             next_start: None,
             skip: 0,
             seek_to: Some(0.0),
+            back: None,
+            land_late: false,
             sent_eof: false,
             flushed: false,
         })
@@ -874,18 +881,61 @@ impl AudioDecoder {
     /// `t` is before it).
     pub fn seek(&mut self, t: f64) -> Result<(), Error> {
         let t = t.max(0.0);
-        let ts = ((t + self.origin) * 1e6).floor() as i64;
-        if self.input.seek(ts, ..ts).is_err() {
+        self.seek_to = Some(t);
+        self.seek_file(t, 0.0)
+    }
+
+    /// Test hook: the next seek that searches the file lands about 50 ms after its target, as a
+    /// demuxer might, and the decoder must step back. Not part of the API.
+    #[doc(hidden)]
+    pub fn pretend_seek_lands_late(&mut self) {
+        self.land_late = true;
+    }
+
+    /// Seeks the file to `back` seconds before `t`. Time 0 and before is the start of the file,
+    /// as for the video.
+    fn seek_file(&mut self, t: f64, back: f64) -> Result<(), Error> {
+        let at = t - back;
+        let ts = ((at + self.origin) * 1e6).floor() as i64;
+        if at <= 0.0 || self.input.seek(ts, ..ts).is_err() {
             self.input.seek(i64::MIN, ..)?;
+            self.back = None;
+        } else {
+            self.back = Some(back);
+        }
+        if self.back.is_some() && std::mem::take(&mut self.land_late) {
+            // Drop this stream's packets up to 50 ms after the target. (The start of the file is
+            // never late.)
+            loop {
+                let mut packet = ffmpeg::Packet::empty();
+                packet.read(&mut self.input)?;
+                let time = packet.pts().unwrap_or(0) as f64 * self.time_base - self.origin;
+                if packet.stream() == self.stream && time > t + 0.05 {
+                    break;
+                }
+            }
         }
         self.decoder.flush();
         self.resampler = None;
         self.next_start = None;
         self.skip = 0;
-        self.seek_to = Some(t);
         self.sent_eof = false;
         self.flushed = false;
         Ok(())
+    }
+
+    /// After a seek, whether the first decoded frame, at `start`, came after the target: then
+    /// the file is sought further back (1 s, then twice as far each time, then the start of the
+    /// file) and decoding starts again. Only before the start of the audio may it come later.
+    fn landed_late(&mut self, start: f64) -> Result<bool, Error> {
+        let (Some(t), Some(back)) = (self.seek_to, self.back) else {
+            return Ok(false);
+        };
+        if start <= t + 0.5 / f64::from(self.rate) {
+            return Ok(false);
+        }
+        self.seek_file(t, if back > 0.0 { back * 2.0 } else { 1.0 })?;
+        Ok(true)
     }
 
     /// The next block, or `None` at the end of the audio.
@@ -947,6 +997,11 @@ impl AudioDecoder {
         let target = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
         let out = match frame {
             Some(frame) => {
+                let start = frame.timestamp().or(frame.pts()).unwrap_or(0) as f64 * self.time_base
+                    - self.origin;
+                if self.next_start.is_none() && self.landed_late(start)? {
+                    return Ok(None);
+                }
                 if frame.channel_layout().is_empty() {
                     frame.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(
                         frame.channels(),
@@ -966,8 +1021,6 @@ impl AudioDecoder {
                     )?);
                 }
                 if self.next_start.is_none() {
-                    let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
-                    let start = ts as f64 * self.time_base - self.origin;
                     let seek_to = self.seek_to.take().unwrap_or(start);
                     self.skip =
                         ((seek_to - start) * f64::from(self.rate)).round().max(0.0) as usize;
