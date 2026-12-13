@@ -353,6 +353,8 @@ pub enum Edit {
     Settings(SettingsCmd),
     /// Media files to add as assets, and as clips with `--to-track` (#9).
     Add(crate::add::AddCmd),
+    /// Captions from a clip's speech (#15).
+    Transcribe(crate::transcribe::TranscribeCmd),
 }
 
 /// Builds the human line from the IDs a change created.
@@ -386,9 +388,12 @@ fn try_run(
         Edit::Subs(SubsCmd::Export { file, track }) => {
             return export_subs(&path, &file, track.as_deref(), opts.json).map_err(Failure::input);
         }
+        Edit::Transcribe(cmd) => {
+            return transcribe(cmd, &path, opts);
+        }
         edit => edit,
     };
-    let mut session = open_session(&path)?;
+    let session = open_session(&path)?;
     let project = session.project().clone();
     let plan = match edit {
         Edit::Add(cmd) => {
@@ -398,10 +403,36 @@ fn try_run(
         edit => plan(edit, &project).map_err(Failure::input)?,
     };
     let base = opts.base.unwrap_or(project.rev);
+    finish(session, &project, plan, base, opts)
+}
 
+/// `tandemcut transcribe`: the speech engine runs on the project as read, before the session
+/// opens, since it takes minutes; the change is then made against the revision read, so only a
+/// change to the same captions in between conflicts.
+fn transcribe(
+    cmd: crate::transcribe::TranscribeCmd,
+    path: &Path,
+    opts: &EditOpts,
+) -> Result<ExitCode, Failure> {
+    let read = tandemcut_core::read_file(path).map_err(|e| Failure::input(anyhow!("{e}")))?;
+    let plan = crate::transcribe::plan(cmd, &read, path).map_err(Failure::input)?;
+    let session = open_session(path)?;
+    let project = session.project().clone();
+    let base = opts.base.unwrap_or(read.rev);
+    finish(session, &project, plan, base, opts)
+}
+
+/// Applies `plan` (or previews it with --dry-run) and prints the result.
+fn finish(
+    mut session: Session,
+    project: &Project,
+    plan: Plan,
+    base: u64,
+    opts: &EditOpts,
+) -> Result<ExitCode, Failure> {
     if opts.dry_run {
         let (applied, next) = session.preview(plan.ops, base).map_err(Failure::apply)?;
-        let patch = tandemcut_core::json_patch(&project, &next);
+        let patch = tandemcut_core::json_patch(project, &next);
         if opts.json {
             print_json(&json!({
                 "ok": true,
@@ -516,6 +547,7 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
         Edit::Add(_) => unreachable!("planned with the session's taken IDs"),
+        Edit::Transcribe(_) => unreachable!("planned before the session opens"),
     })
 }
 

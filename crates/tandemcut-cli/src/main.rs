@@ -14,6 +14,7 @@ mod edit;
 mod history;
 mod models;
 mod summary;
+mod transcribe;
 
 use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
 
@@ -146,6 +147,16 @@ enum Command {
         #[command(subcommand)]
         cmd: models::ModelsCmd,
     },
+    /// Make captions from the speech in a clip, or in every clip of a track, with whisper.cpp.
+    #[command(
+        after_help = "Examples:\n  tandemcut transcribe --clip c_2\n  tandemcut transcribe --track t_1 --all --language tr\n  tandemcut transcribe --clip c_7 --into t_subs_2 --model medium\n\nOnly the captions inside each clip's time range are replaced, so a cut clip can be transcribed again. The speech and VAD models are downloaded on first use (see tandemcut models). Everything is one change (one undo step)."
+    )]
+    Transcribe {
+        #[command(flatten)]
+        cmd: transcribe::TranscribeCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
     /// Add media files to the project as assets, and with --to-track as clips one after another.
     #[command(
         after_help = "Examples:\n  tandemcut add media/interview.mp4 media/music.mp3\n  tandemcut add media/broll-1.mp4 media/broll-2.mp4 --to-track t_1\n  tandemcut add logo.png --to-track t_1 --at 0:10\n\nKinds come from the file itself. Paths are stored relative to the project file. A clip covers the whole file; an image clip is 5 seconds. Everything is one change (one undo step)."
@@ -220,6 +231,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Probe(args) => Ok(add::probe(args)),
         Command::Models { cmd } => models::run(cmd),
         Command::Add { cmd, opts } => Ok(edit_run(Edit::Add(cmd), &opts)),
+        Command::Transcribe { cmd, opts } => Ok(edit_run(Edit::Transcribe(cmd), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),
         Command::Mcp { project } => mcp(project),
