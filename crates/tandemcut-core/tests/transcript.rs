@@ -4,7 +4,9 @@
 use serde_json::{Value, json};
 use tandemcut_core::model::{Clip, Settings, Track, Word};
 use tandemcut_core::ops::{self, Checks, Op};
-use tandemcut_core::transcript::{Rules, SpokenWord, captions_op, group, on_timeline};
+use tandemcut_core::transcript::{
+    Rules, SpokenWord, captions_op, group, is_left_over, left_over_into, on_timeline, owner,
+};
 use tandemcut_core::{Project, to_canonical_string, validate};
 
 /// The example project from docs/project-format.md: vertical, with `c_2` at 7.5–19.7 on the
@@ -330,15 +332,9 @@ fn the_operation_replaces_only_the_clips_range_and_validates() {
         spoken("Next", 17.0, 17.4),
         spoken("part", 17.4, 17.8),
     ];
-    let op = captions_op(
-        &track,
-        clip_track(&before, "c_2"),
-        &c_2,
-        &words,
-        &before.settings,
-    )
-    .unwrap()
-    .unwrap();
+    let op = captions_op(&track, clip_track(&before, "c_2"), &c_2, &words, &before)
+        .unwrap()
+        .unwrap();
     let Op::ReplaceCaptions {
         from,
         to,
@@ -402,7 +398,7 @@ fn silence_clears_the_clips_range_and_a_clip_without_a_source_range_is_refused()
         clip_track(&before, "c_2"),
         find_clip(&before, "c_2"),
         &[],
-        &before.settings,
+        &before,
     )
     .unwrap()
     .unwrap();
@@ -411,14 +407,7 @@ fn silence_clears_the_clips_range_and_a_clip_without_a_source_range_is_refused()
     };
     assert_eq!(captions, json!([]));
     let title = find_clip(&before, "c_4");
-    let error = captions_op(
-        &track,
-        clip_track(&before, "c_4"),
-        title,
-        &[],
-        &before.settings,
-    )
-    .unwrap_err();
+    let error = captions_op(&track, clip_track(&before, "c_4"), title, &[], &before).unwrap_err();
     assert_eq!(error.code, "BAD_ARGS");
 }
 
@@ -450,15 +439,9 @@ fn where_clips_overlap_the_earlier_clips_caption_owns_the_overlap() {
     let track = find_track(&before, "t_subs").clone();
     let c_1 = find_clip(&before, "c_1").clone();
     let first = [spoken("Last", 10.4, 10.7), spoken("words.", 10.7, 11.0)];
-    let op = captions_op(
-        &track,
-        clip_track(&before, "c_1"),
-        &c_1,
-        &first,
-        &before.settings,
-    )
-    .unwrap()
-    .unwrap();
+    let op = captions_op(&track, clip_track(&before, "c_1"), &c_1, &first, &before)
+        .unwrap()
+        .unwrap();
     apply_with_ids(&mut value, op, &mut next);
     let middle = project(&value);
     let kept = find_track(&middle, "t_subs")
@@ -478,15 +461,9 @@ fn where_clips_overlap_the_earlier_clips_caption_owns_the_overlap() {
         spoken("Hello", 14.8, 15.1),
         spoken("there.", 15.1, 15.4),
     ];
-    let op = captions_op(
-        &track,
-        clip_track(&middle, "c_2"),
-        &c_2,
-        &second,
-        &middle.settings,
-    )
-    .unwrap()
-    .unwrap();
+    let op = captions_op(&track, clip_track(&middle, "c_2"), &c_2, &second, &middle)
+        .unwrap()
+        .unwrap();
     assert_eq!(range(&op), (Some(7.8), Some(c_2.end().unwrap())));
     apply_with_ids(&mut value, op, &mut next);
     let after = project(&value);
@@ -515,15 +492,9 @@ fn a_caption_that_runs_into_the_clip_is_kept_and_a_covered_clip_gives_no_operati
         spoken("under", 15.6, 15.9), // timeline 8.6–8.9: before 9.0, dropped
         spoken("after", 16.0, 16.4), // timeline 9.0–9.4
     ];
-    let op = captions_op(
-        &track,
-        clip_track(&before, "c_2"),
-        &c_2,
-        &words,
-        &before.settings,
-    )
-    .unwrap()
-    .unwrap();
+    let op = captions_op(&track, clip_track(&before, "c_2"), &c_2, &words, &before)
+        .unwrap()
+        .unwrap();
     assert_eq!(range(&op).0, Some(9.0));
     let mut next = 2;
     apply_with_ids(&mut value, op, &mut next);
@@ -538,16 +509,52 @@ fn a_caption_that_runs_into_the_clip_is_kept_and_a_covered_clip_gives_no_operati
     let mut covered = track.clone();
     covered.captions.as_mut().unwrap()[0].end = 30.0;
     assert_eq!(
-        captions_op(
-            &covered,
-            clip_track(&before, "c_2"),
-            &c_2,
-            &words,
-            &before.settings
-        )
-        .unwrap(),
+        captions_op(&covered, clip_track(&before, "c_2"), &c_2, &words, &before).unwrap(),
         None
     );
+}
+
+#[test]
+fn a_caption_left_over_from_a_moved_clip_does_not_keep_new_captions_out() {
+    let mut value = example();
+    // Two captions transcribed from c_1, which now ends at 7.8: the one at 7.0 is still c_1's,
+    // but c_1 no longer plays at 7.8, so the one there is left over (c_1 was trimmed).
+    let subs = value["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["id"] == "t_subs")
+        .unwrap();
+    subs["captions"] = json!([
+        {"id": "s_1", "start": 7.0, "end": 7.8, "text": "Still c_1", "clip": "c_1"},
+        {"id": "s_2", "start": 7.8, "end": 9.0, "text": "Moved", "clip": "c_1"}
+    ]);
+    let before = project(&value);
+    let track = find_track(&before, "t_subs").clone();
+    let [kept, moved] = track.captions() else {
+        panic!()
+    };
+    assert_eq!(owner(&before, kept).map(|c| c.id.as_str()), Some("c_1"));
+    assert!(!is_left_over(&before, kept));
+    assert!(is_left_over(&before, moved));
+    let c_2 = find_clip(&before, "c_2").clone();
+    let op = captions_op(&track, clip_track(&before, "c_2"), &c_2, &[], &before)
+        .unwrap()
+        .unwrap();
+    // The range starts where c_1 ends, not past the left-over caption.
+    assert_eq!(range(&op).0, Some(7.8));
+    // It starts at 7.8 itself, so the operation replaces it; one that started earlier would be
+    // removed by itself.
+    assert!(left_over_into(&track, &before, 7.8).is_empty());
+    let ids: Vec<&str> = left_over_into(&track, &before, 8.0)
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(ids, ["s_2"]);
+    // A caption made by hand belongs to no clip and is never left over.
+    let mut typed = moved.clone();
+    typed.clip = None;
+    assert!(owner(&before, &typed).is_none() && !is_left_over(&before, &typed));
 }
 
 #[test]
@@ -654,15 +661,9 @@ fn captions_inside_the_overlap_stay_with_the_earlier_clip() {
         let track = find_track(&before, "t_subs").clone();
         let c_2 = find_clip(&before, "c_2").clone();
         let words = [spoken("Hello", 15.0, 15.3), spoken("there.", 15.3, 15.6)];
-        let op = captions_op(
-            &track,
-            clip_track(&before, "c_2"),
-            &c_2,
-            &words,
-            &before.settings,
-        )
-        .unwrap()
-        .unwrap();
+        let op = captions_op(&track, clip_track(&before, "c_2"), &c_2, &words, &before)
+            .unwrap()
+            .unwrap();
         assert_eq!(range(&op).0, Some(7.8));
         let mut next = 3;
         apply_with_ids(&mut value, op, &mut next);

@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use crate::caption::{uppercase, wrap};
-use crate::model::{Caption, Clip, Extra, Settings, Track, Word};
+use crate::model::{Caption, Clip, Extra, Project, Settings, Track, Word};
 use crate::ops::{Op, OpError};
 
 /// A word as recognized, with times in seconds in the source file.
@@ -62,8 +62,10 @@ impl Rules {
 ///
 /// The earlier clip owns an overlap: where `clip` starts before an earlier clip on its own
 /// track (`clip_track`) ends (a transition), the range starts at that clip's end, so its
-/// captions, even ones that start inside the overlap, stay. A kept caption that still runs into
-/// the range moves its start past that caption's end too. Words whose middle is before the
+/// captions, even ones that start inside the overlap, stay. A kept caption (made by hand, or
+/// one whose clip still plays at its start) that still runs into the range moves its start past
+/// that caption's end too. A caption left over from a moved or split clip does not: see
+/// [`left_over_into`]. Words whose middle is before the
 /// range's start are dropped, so the new captions never overlap the kept ones. `None` when the
 /// earlier clip or kept captions cover the whole clip, so there is nothing to write.
 pub fn captions_op(
@@ -71,7 +73,7 @@ pub fn captions_op(
     clip_track: &Track,
     clip: &Clip,
     words: &[SpokenWord],
-    settings: &Settings,
+    project: &Project,
 ) -> Result<Option<Op>, OpError> {
     let (Some(_), Some(_), Some(end)) = (clip.source_in, clip.source_out, clip.end()) else {
         return Err(OpError::new(
@@ -88,7 +90,12 @@ pub fn captions_op(
         .filter(|c| c.id != clip.id && c.start < clip.start)
         .filter_map(Clip::end)
         .fold(clip.start, f64::max);
-    let from = free_from(track.captions(), after_earlier);
+    let kept: Vec<&Caption> = track
+        .captions()
+        .iter()
+        .filter(|c| !is_left_over(project, c))
+        .collect();
+    let from = free_from(&kept, after_earlier);
     if from >= end {
         return Ok(None);
     }
@@ -101,7 +108,7 @@ pub fn captions_op(
             w
         })
         .collect();
-    let captions = group(&words, &Rules::for_track(track, settings), end);
+    let captions = group(&words, &Rules::for_track(track, &project.settings), end);
     let captions = captions
         .into_iter()
         .map(|mut caption| {
@@ -123,10 +130,45 @@ pub fn captions_op(
     }))
 }
 
+/// The clip a caption belongs to: the clip it names, while that clip plays at the caption's
+/// start. `None` for a caption made by hand, and for one left over: its clip was removed,
+/// split (the caption is then under the other half), moved or trimmed away from it.
+pub fn owner<'a>(project: &'a Project, caption: &Caption) -> Option<&'a Clip> {
+    let id = caption.clip.as_deref()?;
+    project
+        .tracks
+        .iter()
+        .flat_map(Track::clips)
+        .find(|c| c.id == id)
+        .filter(|c| {
+            c.end()
+                .is_some_and(|end| c.start <= caption.start && caption.start < end)
+        })
+}
+
+/// A caption transcribed from a clip that no longer plays at its start (see [`owner`]). Its
+/// words were heard somewhere else, so transcribing over it replaces it, like the transition
+/// rule in reverse: it never keeps new captions out.
+pub fn is_left_over(project: &Project, caption: &Caption) -> bool {
+    caption.clip.is_some() && owner(project, caption).is_none()
+}
+
+/// The captions on `track` left over from a clip (see [`is_left_over`]) that start before
+/// `from` and run past it. `replace_captions` from `from` replaces only captions that start in
+/// its range, so these are removed with `remove_caption`; kept, their text would show on top of
+/// the new captions (#88).
+pub fn left_over_into<'a>(track: &'a Track, project: &Project, from: f64) -> Vec<&'a Caption> {
+    track
+        .captions()
+        .iter()
+        .filter(|c| c.start < from && c.end > from && is_left_over(project, c))
+        .collect()
+}
+
 /// Where a range that should start at `start` can start: past the end of every caption that
 /// starts before it and ends after it. Repeated, because moving past one caption can put
 /// another (which now starts before the range) in the way.
-fn free_from(captions: &[Caption], start: f64) -> f64 {
+fn free_from(captions: &[&Caption], start: f64) -> f64 {
     let mut from = start;
     loop {
         let end = captions
