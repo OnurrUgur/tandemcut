@@ -343,6 +343,106 @@ fn every_frame_comes_from_the_right_source_frame_and_the_sound_keeps_up() {
     assert!(reports.windows(2).all(|w| w[0].frame < w[1].frame));
 }
 
+/// A new, empty folder for one test.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Files a render left in `dir` while writing.
+fn leftovers(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".part-"))
+        .collect()
+}
+
+/// A render must never write over one of its own sources, under any path to it: the source
+/// would be cut short while it is read, and lost.
+#[test]
+fn an_output_that_is_a_source_is_refused_and_the_source_left_alone() {
+    let Some(fixture) = source("code-320x240-30s.mp4", 320, 240, 30, false) else {
+        return;
+    };
+    let dir = fresh_dir("render-onto-source");
+    let own = dir.join("own.mp4");
+    std::fs::copy(&fixture, &own).unwrap();
+    std::fs::hard_link(&own, dir.join("link.mp4")).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let before = std::fs::read(&own).unwrap();
+    let p = project(&own, 320, 240, json!([clip(0, 0.0, 0.0, 1.0)]));
+
+    for output in [
+        own.clone(),
+        dir.join("sub/../own.mp4"),
+        dir.join("link.mp4"),
+    ] {
+        let error = render(&p, Path::new("/"), &RenderOptions::new(&output), |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("is the project's source") && error.contains("a_src"),
+            "{}: {error}",
+            output.display()
+        );
+        assert!(std::fs::read(&own).unwrap() == before, "the source changed");
+    }
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+}
+
+/// The render writes to a hidden file and renames it onto the output only at the end: a render
+/// that fails leaves an earlier export as it was. Errors say which file they are about.
+#[test]
+fn a_failed_render_keeps_the_file_at_the_output_and_names_the_file_at_fault() {
+    let Some(fixture) = source("code-320x240-30s.mp4", 320, 240, 30, false) else {
+        return;
+    };
+    let dir = fresh_dir("render-fails");
+    let output = dir.join("export.mp4");
+    std::fs::write(&output, "an earlier export").unwrap();
+    let clips = json!([clip(0, 0.0, 0.0, 1.0)]);
+
+    // A missing source.
+    let missing = dir.join("missing.mp4");
+    let p = project(&missing, 320, 240, clips.clone());
+    let error = render(&p, Path::new("/"), &RenderOptions::new(&output), |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with(&format!("the source {}: ", missing.display())),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "an earlier export"
+    );
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+
+    // A missing output folder.
+    let p = project(&fixture, 320, 240, clips);
+    let nowhere = dir.join("nowhere/export.mp4");
+    let error = render(&p, Path::new("/"), &RenderOptions::new(&nowhere), |_| {})
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        format!(
+            "cannot write the output {}: the folder {} does not exist",
+            nowhere.display(),
+            dir.join("nowhere").display()
+        )
+    );
+
+    // A render that works replaces the earlier export.
+    let rendered = render(&p, Path::new("/"), &RenderOptions::new(&output), |_| {}).unwrap();
+    assert_eq!(rendered.frames, 30);
+    assert_eq!(probe(&output).unwrap().video_codec.as_deref(), Some("h264"));
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+}
+
 /// CPU time (user and system) this process has used, in seconds, as `ps` reports it.
 fn cpu_seconds() -> f64 {
     let out = Command::new("ps")

@@ -21,8 +21,11 @@
 //! Clips start and end on the output's frame grid: a clip covers frames `round(start × fps)`
 //! to `round(end × fps)`. Where clips overlap, the later one shows from its start.
 
+use std::ffi::OsString;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -97,8 +100,12 @@ pub struct Rendered {
 }
 
 /// Renders `project` (asset paths relative to `base`) to an MP4. `progress` is called on the
-/// calling thread, about ten times a second and once at the end. On an error, the output file
-/// is removed.
+/// calling thread, about ten times a second and once at the end.
+///
+/// The render writes to a hidden file next to the output and renames it onto the output only
+/// when it succeeds. So a render that fails leaves a file already at the output as it was, and
+/// one that is killed leaves only the hidden `.<name>.part-…` file. An output that is one of
+/// the project's own files is refused.
 pub fn render(
     project: &Project,
     base: &Path,
@@ -106,10 +113,14 @@ pub fn render(
     mut progress: impl FnMut(&Progress),
 ) -> Result<Rendered, Error> {
     let plan = Plan::new(project, base, options)?;
+    let part = part_file(project, base, &options.output)?;
     let started = Instant::now();
-    let result = run(project, base, options, &plan, started, &mut progress);
+    let output = &options.output;
+    let result = run(project, base, output, &part, &plan, started, &mut progress).and_then(|()| {
+        std::fs::rename(&part, output).map_err(|e| in_file("the output", output, e.into()))
+    });
     if result.is_err() {
-        let _ = std::fs::remove_file(&options.output);
+        let _ = std::fs::remove_file(&part);
     }
     result?;
     Ok(Rendered {
@@ -120,12 +131,84 @@ pub fn render(
     })
 }
 
+/// Where the render writes until it is done: `.<name>.part-<pid>-<n>` in the output's folder,
+/// so the rename at the end stays on one disk. Refuses an output that is not a file in a folder
+/// that exists, and one that is any of the project's files, under any path to it (hard links
+/// and `..` included): writing it would destroy the source while the render reads it.
+fn part_file(project: &Project, base: &Path, output: &Path) -> Result<PathBuf, Error> {
+    let refuse = |why: String| {
+        Err(Error::Media(format!(
+            "cannot write the output {}: {why}",
+            output.display()
+        )))
+    };
+    let Some(name) = output.file_name() else {
+        return refuse("it is not a file name".into());
+    };
+    let folder = match output.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    if !folder.is_dir() {
+        return refuse(format!("the folder {} does not exist", folder.display()));
+    }
+    if let Ok(existing) = std::fs::metadata(output) {
+        if existing.is_dir() {
+            return refuse("it is a folder".into());
+        }
+        for asset in &project.assets {
+            let source = base.join(&asset.path);
+            if std::fs::metadata(&source).is_ok_and(|s| same_file(&s, &existing, &source, output)) {
+                return refuse(format!(
+                    "it is the project's source {} (asset {})",
+                    source.display(),
+                    asset.id
+                ));
+            }
+        }
+    }
+    static RENDERS: AtomicU64 = AtomicU64::new(0);
+    let mut part = OsString::from(".");
+    part.push(name);
+    part.push(format!(
+        ".part-{}-{}",
+        std::process::id(),
+        RENDERS.fetch_add(1, Ordering::Relaxed)
+    ));
+    Ok(folder.join(part))
+}
+
+/// Whether two paths are one file: the same inode where there are inodes, else the same
+/// canonical path.
+fn same_file(a: &Metadata, b: &Metadata, a_path: &Path, b_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = (a_path, b_path);
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        matches!(
+            (a_path.canonicalize(), b_path.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
+}
+
+/// `error` with the file it is about: `the source /x.mp4: FFmpeg: No such file or directory`.
+fn in_file(what: &str, path: &Path, error: Error) -> Error {
+    Error::Media(format!("{what} {}: {error}", path.display()))
+}
+
 /// The pictures of the render, worked out from the project before anything is decoded.
 #[derive(Debug, Clone, PartialEq)]
 struct Plan {
     fps: f64,
     width: u32,
     height: u32,
+    sample_rate: u32,
     background: Yuv,
     /// The first output frame on the timeline's frame grid.
     first: i64,
@@ -231,6 +314,7 @@ impl Plan {
             fps,
             width,
             height,
+            sample_rate: sample_rate(project),
             background,
             first,
             frames,
@@ -304,16 +388,17 @@ enum Picture {
 }
 
 /// Starts the stages and waits for them.
+/// Writes to `part`; errors name `output`.
 fn run(
     project: &Project,
     base: &Path,
-    options: &RenderOptions,
+    output: &Path,
+    part: &Path,
     plan: &Plan,
     started: Instant,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<(), Error> {
     let workers = default_threads();
-    let encode = EncodeOptions::new(plan.width, plan.height, plan.fps, sample_rate(project));
     let (from, to) = (plan.time(0), plan.time(plan.frames));
     let (frames_in, frames_out) = sync_channel::<Arc<VideoFrame>>(QUEUE);
     let (report, reports) = channel::<Progress>();
@@ -383,15 +468,7 @@ fn run(
         };
         let writer = scope.spawn(move || {
             system::lower_priority();
-            write(
-                &options.output,
-                &encode,
-                plan,
-                frames_out,
-                sound,
-                started,
-                report,
-            )
+            write(part, output, plan, frames_out, sound, started, report)
         });
 
         for p in reports {
@@ -457,7 +534,8 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
             drop(open.take());
             open = Some((
                 shown.path.clone(),
-                VideoDecoder::open(&shown.path, options)?,
+                VideoDecoder::open(&shown.path, options)
+                    .map_err(|e| in_file("the source", &shown.path, e))?,
             ));
         }
         let decoder = &mut open.as_mut().expect("opened above").1;
@@ -532,14 +610,16 @@ impl Composer {
 /// Returns the frames written.
 fn write(
     path: &Path,
-    encode: &EncodeOptions,
+    output: &Path,
     plan: &Plan,
     frames: Receiver<Arc<VideoFrame>>,
     mut sound: Box<dyn FnMut() -> Result<Option<Vec<f32>>, Error> + Send + '_>,
     started: Instant,
     report: Sender<Progress>,
 ) -> Result<u64, Error> {
-    let mut writer = Mp4Writer::create(path, encode)?;
+    let named = |e| in_file("the output", output, e);
+    let encode = EncodeOptions::new(plan.width, plan.height, plan.fps, plan.sample_rate);
+    let mut writer = Mp4Writer::create(path, &encode).map_err(named)?;
     let mut sound_left = true;
     let mut reported = started;
     let mut written = 0;
@@ -548,11 +628,11 @@ fn write(
         let until = (written + 1) as f64 / plan.fps;
         while sound_left && writer.audio_time() < until - SAME_TIME {
             match sound()? {
-                Some(block) => writer.write_audio(&block)?,
+                Some(block) => writer.write_audio(&block).map_err(named)?,
                 None => sound_left = false,
             }
         }
-        writer.write_video(&frame)?;
+        writer.write_video(&frame).map_err(named)?;
         written += 1;
         if reported.elapsed() >= PROGRESS_EVERY || written == plan.frames {
             reported = Instant::now();
@@ -564,9 +644,9 @@ fn write(
         return Ok(written);
     }
     while let Some(block) = sound()? {
-        writer.write_audio(&block)?;
+        writer.write_audio(&block).map_err(named)?;
     }
-    writer.finish()?;
+    writer.finish().map_err(named)?;
     Ok(written)
 }
 
