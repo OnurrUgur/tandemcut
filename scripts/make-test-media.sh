@@ -38,6 +38,9 @@
 #   sine.wav           PCM 32-bit float mono 48 kHz, 4 s, 0.25 × sin(2π · 440 Hz · t)
 #   ramp.wav           PCM 32-bit float mono 48 kHz, 4 s, sample n is (n + 1) / 2^20: a mixer can
 #                      tell which source sample it got
+#   chirp.ts           H.264 320x240, 30 fps, 8 s, with AAC stereo 48 kHz, in MPEG-TS: the sound
+#                      is a chirp, 0.3 × sin(2π (200 t + 150 t²)), so each stretch of it is found in
+#                      one place only. The file starts at about 1.4 s and has no index
 #
 # Any FFmpeg 6 or newer works, Homebrew's included: these files are only test input.
 set -eu
@@ -108,3 +111,7 @@ ff -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" \
 
 ff -f lavfi -i "aevalsrc=0.25*sin(2*PI*440*t):s=48000:d=4" -c:a pcm_f32le "$OUT/sine.wav"
 ff -f lavfi -i "aevalsrc=(n+1)/1048576:s=48000:d=4" -c:a pcm_f32le "$OUT/ramp.wav"
+ff -f lavfi -i "testsrc2=size=320x240:rate=30:duration=8" \
+    -f lavfi -i "aevalsrc=0.3*sin(2*PI*(200*t+150*t*t)):s=48000:d=8" \
+    -map 0:v -map 1:a -ac 2 -c:v libx264 -g 60 -bf 2 -pix_fmt yuv420p -c:a aac -b:a 192k \
+    -shortest -f mpegts "$OUT/chirp.ts"

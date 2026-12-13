@@ -21,7 +21,7 @@
 //! Clips start and end on the output's frame grid: a clip covers frames `round(start × fps)`
 //! to `round(end × fps)`. Where clips overlap, the later one shows from its start.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -104,8 +104,8 @@ pub struct Rendered {
 ///
 /// The render writes to a hidden file next to the output and renames it onto the output only
 /// when it succeeds. So a render that fails leaves a file already at the output as it was, and
-/// one that is killed leaves only the hidden `.<name>.part-…` file. An output that is one of
-/// the project's own files is refused.
+/// one that is killed leaves only the hidden `.<name>.part-…` file, which the next render to
+/// that output removes. An output that is one of the project's own files is refused.
 pub fn render(
     project: &Project,
     base: &Path,
@@ -167,15 +167,43 @@ fn part_file(project: &Project, base: &Path, output: &Path) -> Result<PathBuf, E
             }
         }
     }
+    let mut prefix = OsString::from(".");
+    prefix.push(name);
+    prefix.push(".part-");
+    remove_stale_parts(folder, &prefix);
     static RENDERS: AtomicU64 = AtomicU64::new(0);
-    let mut part = OsString::from(".");
-    part.push(name);
+    let mut part = prefix;
     part.push(format!(
-        ".part-{}-{}",
+        "{}-{}",
         std::process::id(),
         RENDERS.fetch_add(1, Ordering::Relaxed)
     ));
     Ok(folder.join(part))
+}
+
+/// Removes what renders to this output left in `folder` when they were killed: files named
+/// `prefix` + `<pid>-<n>` whose process no longer runs. Files of a running render stay, and so
+/// does anything else. A file that cannot be removed is left; the render goes on.
+fn remove_stale_parts(folder: &Path, prefix: &OsStr) {
+    let (Some(prefix), Ok(entries)) = (prefix.to_str(), std::fs::read_dir(folder)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, n)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(prefix))
+            .and_then(|rest| rest.split_once('-'))
+        else {
+            continue;
+        };
+        let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), n.parse::<u64>()) else {
+            continue;
+        };
+        if pid != std::process::id() && !system::process_alive(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Whether two paths are one file: the same inode where there are inodes, else the same

@@ -626,6 +626,74 @@ fn audio_of_a_video_starts_where_its_pictures_do() {
     );
 }
 
+/// How many samples `seek` (decoded from a seek) is shifted against `through` (the whole file
+/// read from the start) when it should start at sample `at`, and how far the two then differ on
+/// average. Compares the left side from 2048 samples on, after the decoders settle.
+fn alignment(seek: &[f32], through: &[f32], at: usize) -> (i64, f32) {
+    let (settle, n) = (2048, 2048);
+    let mut best = (0, f32::MAX);
+    // More than one AAC frame (1024 samples) either way.
+    for lag in -1100i64..=1100 {
+        let from = at as i64 + settle as i64 + lag;
+        if from < 0 || (from as usize + n) * 2 > through.len() || (settle + n) * 2 > seek.len() {
+            continue;
+        }
+        let error = (0..n)
+            .map(|i| (seek[(settle + i) * 2] - through[(from as usize + i) * 2]).abs())
+            .sum::<f32>()
+            / n as f32;
+        if error < best.1 {
+            best = (lag, error);
+        }
+    }
+    best
+}
+
+/// Seeks `chirp.ts` to each of `times` and checks that the sound starts there to the sample.
+fn seeks_land_on_the_sample(late: bool) {
+    let Some(dir) = fixtures() else { return };
+    let mut decoder = AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap();
+    let (first, through) = decode_all(&mut decoder);
+    assert_eq!(first, 0.0);
+    // Near the start, where MPEG-TS seeks went wrong for the video (#85), then all over.
+    let times = [
+        0.0, 0.001, 0.0213, 0.05, 0.3, 1.0, 1.99, 2.0, 3.333, 4.75, 6.02, 7.5,
+    ];
+    for t in times {
+        if late {
+            decoder.pretend_seek_lands_late();
+        }
+        decoder.seek(t).unwrap();
+        let (start, samples) = decode_all(&mut decoder);
+        assert_eq!(start, t, "the sound after a seek to {t} s");
+        let at = (t * 48_000.0).round() as usize;
+        assert_eq!(
+            samples.len(),
+            through.len() - at * 2,
+            "the sound after a seek to {t} s runs to the end"
+        );
+        let (lag, error) = alignment(&samples, &through, at);
+        assert!(
+            lag == 0 && error < 0.01,
+            "a seek to {t} s is {lag} samples off (error {error})"
+        );
+    }
+}
+
+/// In MPEG-TS, which has no index, a seek lands where a search through the file finds the
+/// time. The sound must still start at the exact sample (#92).
+#[test]
+fn audio_seeks_in_mpeg_ts_land_on_the_sample() {
+    seeks_land_on_the_sample(false);
+}
+
+/// A seek that lands after its target steps back until it is before it: the mixer relies on
+/// each block starting where it asked.
+#[test]
+fn an_audio_seek_that_lands_late_steps_back() {
+    seeks_land_on_the_sample(true);
+}
+
 /// Resident memory of this process in kilobytes, as `ps` reports it on macOS and Linux.
 fn rss_kb() -> u64 {
     let out = Command::new("ps")

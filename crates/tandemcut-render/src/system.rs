@@ -1,5 +1,6 @@
-//! What the render asks of the operating system (D10): a low priority for its threads, and how
-//! much memory the process holds. macOS only; elsewhere these do nothing.
+//! What the render asks of the operating system (D10): a low priority for its threads, how
+//! much memory the process holds, and whether another process still runs. The first two are
+//! macOS only and do nothing elsewhere.
 #![allow(unsafe_code)]
 
 /// Memory of this process, in bytes, as Mach's `task_info` gives it.
@@ -33,6 +34,36 @@ pub fn lower_priority() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// Whether a process with this id runs, asked with `kill(pid, 0)`, which sends nothing. Where
+/// that cannot be asked, the process counts as running.
+pub fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        const ESRCH: i32 = 3;
+        let Ok(pid) = i32::try_from(pid) else {
+            return true;
+        };
+        if pid <= 0 {
+            // 0 and below name process groups, not a process.
+            return true;
+        }
+        // SAFETY: signal 0 only checks that the process exists and may be signalled.
+        if unsafe { kill(pid, 0) } == 0 {
+            return true;
+        }
+        // EPERM: it runs, as another user.
+        std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
     }
 }
 
