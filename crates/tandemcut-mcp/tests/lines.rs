@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use tandemcut_mcp::{Options, serve};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// How long the test waits for any one reply.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[tokio::test]
 async fn a_line_that_is_not_valid_json_gets_a_parse_error_and_the_next_request_an_answer() {
     let dir = std::env::temp_dir().join(format!("tandemcut-mcp-lines-{}", std::process::id()));
@@ -21,8 +24,13 @@ async fn a_line_that_is_not_valid_json_gets_a_parse_error_and_the_next_request_a
         server_out,
     ));
     let mut replies = BufReader::new(client_in).lines();
+    // A server that never answers must fail the test, not hang it.
     let mut next = async || -> Value {
-        let line = replies.next_line().await.unwrap().expect("a reply");
+        let line = tokio::time::timeout(WAIT, replies.next_line())
+            .await
+            .expect("no reply within 5 seconds")
+            .unwrap()
+            .expect("a reply");
         serde_json::from_str(&line).unwrap()
     };
 
@@ -83,6 +91,10 @@ async fn a_line_that_is_not_valid_json_gets_a_parse_error_and_the_next_request_a
     );
 
     drop(client_out);
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, server)
+        .await
+        .expect("the server did not stop within 5 seconds after its input closed")
+        .unwrap()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

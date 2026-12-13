@@ -138,7 +138,8 @@ where
 
     let (to_server, server_input) = tokio::io::duplex(1 << 16);
     let (server_output, from_server) = tokio::io::duplex(1 << 16);
-    let (replies, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+    // Bounded, so a client that stops reading holds up its own input instead of growing memory.
+    let (replies, mut outgoing) = tokio::sync::mpsc::channel(64);
     let screen = tokio::spawn(lines::screen(input, to_server, replies.clone()));
     let lines = tokio::spawn(lines::lines_of(from_server, replies));
     let writer = tokio::spawn(async move {

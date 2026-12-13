@@ -5,10 +5,10 @@
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 /// Longest line read whole, the same as `rmcp`'s own limit. A longer line goes on to `rmcp`
-/// unread, which drops it.
+/// unread, which answers it as an invalid request (`-32600`).
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -18,7 +18,7 @@ const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 pub(crate) async fn screen(
     input: impl AsyncRead + Unpin,
     mut server: impl AsyncWrite + Unpin,
-    replies: UnboundedSender<Vec<u8>>,
+    replies: Sender<Vec<u8>>,
 ) -> std::io::Result<()> {
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
@@ -32,7 +32,7 @@ pub(crate) async fn screen(
             return Ok(());
         }
         if !line.ends_with(b"\n") && read as u64 == MAX_LINE {
-            // Too long to read whole: pass it on as it comes, for `rmcp` to drop.
+            // Too long to read whole: pass it on as it comes, for `rmcp` to answer.
             server.write_all(&line).await?;
             loop {
                 line.clear();
@@ -50,7 +50,10 @@ pub(crate) async fn screen(
         }
         match parse_error(&line) {
             Some(reply) => {
-                let _ = replies.send(reply);
+                // Waits while the queue is full, so a flood of bad lines can't grow memory.
+                if replies.send(reply).await.is_err() {
+                    return Ok(());
+                }
             }
             None => {
                 server.write_all(&line).await?;
@@ -64,7 +67,7 @@ pub(crate) async fn screen(
 /// land inside one of its lines.
 pub(crate) async fn lines_of(
     server: impl AsyncRead + Unpin,
-    replies: UnboundedSender<Vec<u8>>,
+    replies: Sender<Vec<u8>>,
 ) -> std::io::Result<()> {
     let mut server = BufReader::new(server);
     loop {
@@ -72,7 +75,7 @@ pub(crate) async fn lines_of(
         if server.read_until(b'\n', &mut line).await? == 0 {
             return Ok(());
         }
-        if replies.send(line).is_err() {
+        if replies.send(line).await.is_err() {
             return Ok(());
         }
     }
@@ -102,7 +105,9 @@ pub(crate) fn parse_error(line: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The request's `id` when it can still be read from a line that does not parse: a number or a
-/// string given as the top-level object's `id`. Null otherwise, as JSON-RPC asks. Only the top
+/// string given as the top-level object's `id`, and null otherwise. JSON-RPC asks for null on
+/// every parse error; giving the id back when it can be read departs from that on purpose
+/// (#68), so the client can tell which request failed and stop waiting for it. Only the top
 /// level counts, so an `id` in the tool's arguments is never taken for it.
 fn top_level_id(text: &[u8]) -> Value {
     let mut depth = 0usize;
