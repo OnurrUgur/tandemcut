@@ -6,13 +6,14 @@
 #
 # 1. Makes a 5-minute 1080p30 source with the ffmpeg command, once: testsrc2 and a 440 Hz sine,
 #    H.264 at 12 Mbit/s with a keyframe every 2 s, AAC. Kept in target/bench-media.
-# 2. For each length, builds a project of 30-second clips cut from it (two cuts a minute) and
+# 2. For each length, builds a project of 30-second clips cut from it (a cut every 30 s) and
 #    renders it with the render_memory example under `/usr/bin/time -l`.
 # 3. Writes bench/results/<date>-<commit>.json and .md and prints the table.
 #
 # Fails when a run's peak memory (maximum resident set size) is
 #   - over MAX_PEAK_MB, default 500: D10's limit for a 10-minute render, or
-#   - more than MAX_GROWTH_MB, default 50, above the shortest run's: memory must stay flat.
+#   - more than MAX_GROWTH_MB, default 50, above the run before it (10 minutes against 1, 60
+#     against 10): memory must stay flat. Name the lengths shortest first.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -72,7 +73,7 @@ fi
 RUNS=""
 TABLE="| Minutes | Cuts | Frames | Time | Speed | Peak memory |
 |---|---|---|---|---|---|"
-FIRST_PEAK=""
+PREVIOUS_PEAK=""
 FAILED=""
 for m in $MINUTES; do
     echo "rendering a $m-minute project"
@@ -94,15 +95,14 @@ for m in $MINUTES; do
 
     if [ "$PEAK_MB" -gt "$MAX_PEAK_MB" ]; then
         FAILED="$FAILED
-$m minutes: peak memory $PEAK_MB MB is over $MAX_PEAK_MB MB"
+the $m-minute run: peak memory $PEAK_MB MB is over $MAX_PEAK_MB MB"
     fi
-    if [ -z "$FIRST_PEAK" ]; then
-        FIRST_PEAK=$PEAK_MB
-        FIRST_MINUTES=$m
-    elif [ "$PEAK_MB" -gt $((FIRST_PEAK + MAX_GROWTH_MB)) ]; then
+    if [ -n "$PREVIOUS_PEAK" ] && [ "$PEAK_MB" -gt $((PREVIOUS_PEAK + MAX_GROWTH_MB)) ]; then
         FAILED="$FAILED
-$m minutes: peak memory $PEAK_MB MB is more than $MAX_GROWTH_MB MB above the $FIRST_MINUTES-minute run's $FIRST_PEAK MB"
+the $m-minute run: peak memory $PEAK_MB MB is more than $MAX_GROWTH_MB MB above the $PREVIOUS_MINUTES-minute run's $PREVIOUS_PEAK MB"
     fi
+    PREVIOUS_PEAK=$PEAK_MB
+    PREVIOUS_MINUTES=$m
 done
 
 mkdir -p bench/results

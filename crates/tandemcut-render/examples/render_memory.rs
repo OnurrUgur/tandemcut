@@ -6,7 +6,7 @@
 //! ```
 //!
 //! The project is 30-second clips of SOURCE, each from its own place in it (the same places on
-//! every run): two cuts a minute, as D10's benchmark asks for 20 cuts in 10 minutes.
+//! every run): a cut every 30 s, about the 20 cuts in 10 minutes of D10's benchmark.
 
 use std::path::Path;
 

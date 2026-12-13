@@ -54,9 +54,9 @@ jobs:
             !target/bench-media
           key: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-
-      # The runner is a virtual Mac: H.264 decodes in software there (#86) and VideoToolbox
-      # encodes in software, so its numbers are higher than on a real Mac. D10's 500 MB limit
-      # applies here; the 300 MB of #12 is for a real Mac (see bench/README.md).
+      # The runner is a virtual Mac: H.264 decodes in software there (#86), so its numbers
+      # differ from a real Mac's. D10's 500 MB limit applies here; #12's 300 MB is for a real
+      # Mac (see bench/README.md).
       - name: Render and measure
         env:
           MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || (github.event_name == 'schedule' && '1 10 60' || '1 10') }}
