@@ -71,6 +71,9 @@ impl PixelFormat {
 /// systems, for a codec, profile, size or pixel format VideoToolbox does not take, when the device
 /// does not open, and when it fails in the middle of a stream. [`VideoDecoder::hardware`] says
 /// which one decodes.
+///
+/// On a virtual Mac, such as CI's hosted runner, only HEVC decodes on VideoToolbox: there it gives
+/// H.264 wrong colours (#85).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Hardware {
     /// Software only.
@@ -161,7 +164,7 @@ pub struct VideoDecoder {
     position: Option<f64>,
     /// Where the file was last sought to, in seconds.
     sought: f64,
-    /// The pts of the first packet since then: the keyframe decoding starts from (`i64::MIN`
+    /// The pts of the first key packet since then: the keyframe decoding starts from (`i64::MIN`
     /// when it has none). `None` until that packet is read.
     keyframe: Option<i64>,
     /// Presentation time of the last frame the decoder put out since then.
@@ -392,7 +395,9 @@ impl VideoDecoder {
     fn seek_file(&mut self, target: f64) -> Result<(), Error> {
         let ts = ((target + self.origin * self.time_base) * 1e6).floor() as i64;
         // A seek can fail on a file without an index; reading from the start then still works.
-        if self.input.seek(ts, ..ts).is_err() {
+        // Time 0 is always the start of the file: in MPEG-TS, a seek to its timestamp can land
+        // after the first keyframe.
+        if target <= 0.0 || self.input.seek(ts, ..ts).is_err() {
             self.input.seek(i64::MIN, ..)?;
         }
         if self.on_hardware {
@@ -524,13 +529,10 @@ impl VideoDecoder {
             match packet.read(&mut self.input) {
                 Ok(()) if packet.stream() == self.stream => {
                     let pts = packet.pts();
-                    let keyframe = *self.keyframe.get_or_insert(pts.unwrap_or(i64::MIN));
-                    // An open GOP's leading frames: shown before the keyframe a seek starts
-                    // from, decoded after it, and referring to frames before it. Software makes
-                    // something of them; a new VideoToolbox decoder fails, so they are not sent.
-                    // None of them is the frame showing at the seek's target: when one would be,
-                    // `jump` goes further back.
-                    if self.on_hardware && pts.is_some_and(|pts| pts < keyframe) {
+                    if self.keyframe.is_none() && packet.is_key() {
+                        self.keyframe = Some(pts.unwrap_or(i64::MIN));
+                    }
+                    if self.on_hardware && self.unusable_after_seek(pts) {
                         continue;
                     }
                     let skip = self.skippable(&packet);
@@ -550,6 +552,15 @@ impl VideoDecoder {
                     }
                 }
                 Ok(()) => {}
+                // From the start of the file to its end, no key packet came for VideoToolbox:
+                // software reads the stream as it is. Elsewhere `jump` goes further back.
+                Err(ffmpeg::Error::Eof)
+                    if self.on_hardware && self.keyframe.is_none() && self.sought <= 0.0 =>
+                {
+                    return Err(Error::Media(
+                        "no key packet after the seek for VideoToolbox".to_owned(),
+                    ));
+                }
                 Err(ffmpeg::Error::Eof) => {
                     self.decoder().send_eof()?;
                     self.sent_eof = true;
@@ -557,6 +568,22 @@ impl VideoDecoder {
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    /// Whether a packet after a seek is one a new VideoToolbox decoder cannot decode, and fails
+    /// on (#85):
+    /// - one before the first key packet, where a demuxer lands between keyframes (MPEG-TS does);
+    /// - an open GOP's leading frame: shown before the keyframe, decoded after it, and referring
+    ///   to frames before it.
+    ///
+    /// Software makes something of them, so only VideoToolbox leaves them out. None of them is
+    /// the frame showing at the seek's target: when one would be, `jump` goes further back.
+    fn unusable_after_seek(&self, pts: Option<i64>) -> bool {
+        match (self.keyframe, pts) {
+            (None, _) => true,
+            (Some(key), Some(pts)) => pts < key,
+            (Some(_), None) => false,
         }
     }
 
