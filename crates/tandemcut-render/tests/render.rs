@@ -11,6 +11,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 use tandemcut_core::Project;
@@ -23,8 +24,13 @@ const RATE: f64 = 48_000.0;
 const BITS: usize = 16;
 
 /// A source of `seconds` at `width` × `height` and 30 fps, made once and kept in the test
-/// folder. `None` without the `ffmpeg` command.
+/// folder. `None` without the `ffmpeg` command. Tests run in parallel: one makes a source while
+/// the others wait for it, and another process making it too writes its own part file.
 fn source(name: &str, width: u32, height: u32, seconds: u32, heavy: bool) -> Option<PathBuf> {
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _making = MAKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("render-media");
     let path = dir.join(name);
     if path.exists() {
@@ -53,7 +59,7 @@ fn source(name: &str, width: u32, height: u32, seconds: u32, heavy: bool) -> Opt
     } else {
         &["-qp", "12"]
     };
-    let part = dir.join(format!("{name}.part.mp4"));
+    let part = dir.join(format!("{name}.part-{}.mp4", std::process::id()));
     let out = Command::new("ffmpeg")
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
         .args(["-filter_complex", &picture, "-f", "lavfi", "-i", &beep])
