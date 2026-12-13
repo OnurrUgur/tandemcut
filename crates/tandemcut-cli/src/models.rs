@@ -118,7 +118,7 @@ pub fn run(cmd: ModelsCmd) -> Result<ExitCode> {
                 shown = report(model, bytes, shown);
             });
             let path = match downloaded {
-                Ok(path) => path,
+                Ok(checked) => checked.path().to_path_buf(),
                 // The network or the bytes failed, not the request: its own exit code, so a
                 // script can tell "try again later" from "wrong name".
                 Err(e @ (models::Error::Download { .. } | models::Error::HashMismatch { .. })) => {

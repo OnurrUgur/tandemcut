@@ -172,7 +172,7 @@ DTW needs flash attention off. With it on, whisper.cpp logs `dtw_token_timestamp
 2. **Run VAD itself.** Use `WhisperVadContext::segments_from_samples` with Silero v5.1.2. Merge segments less than 2 s apart into blocks, and pad each block by 0.2 s; these are starting values. **Never** use `FullParams::enable_vad`: it does nothing (finding 1).
 3. **Transcribe each block on its own** with DTW: `DtwParameters` with the model's preset, flash attention off, beam 5, the language from the project or `auto`. A word starts at its first token's `t_dtw`, minus the model's offset, plus the block's start.
 4. **Default to `small`.** Use offsets of 145 ms for `small`, 155 ms for `base` and 270 ms for `medium` until the real recordings refine them.
-5. **Route whisper.cpp's log into ours,** through `whisper-rs`'s `log_backend` feature, so warnings like the flash-attention one (finding 5) are seen.
+5. **Route whisper.cpp's log into ours,** through `whisper-rs`'s `tracing_backend` feature, so warnings like the flash-attention one (finding 5) are seen.
 
 The spike's `whisper-spike --dtw small --vad-blocks <vad model>` is this setup; the VAD blocks and the DTW words take about 85 lines (`spikes/whisper/src/main.rs`).
 
