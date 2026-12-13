@@ -10,6 +10,7 @@
 const FAMILY: u16 = 1;
 const SUBFAMILY: u16 = 2;
 const FULL_NAME: u16 = 4;
+const TYPOGRAPHIC_SUBFAMILY: u16 = 17;
 
 /// Style names of a family's plain face, the one a collection is named by when it has one.
 const PLAIN: [&str; 4] = ["regular", "normal", "roman", "book"];
@@ -27,15 +28,20 @@ const WINDOWS_ENGLISH: u16 = 0x0409;
 /// The name a script can give to draw with this font file (TrueType, OpenType or a collection):
 /// its full name, such as `Inter Bold`, which names this one file even when the family has
 /// others, else its family name. A collection, such as `Avenir Next.ttc`, is named by its plain
-/// face (style `Regular`, `Normal`, `Roman` or `Book`) when it has one, else by its first;
+/// face (style `Regular`, `Normal`, `Roman` or `Book`, read from the typographic style when the
+/// face gives one) when it has one, else by its first;
 /// libass adds every face of it. `None` when `data` is not a font or gives neither name.
 pub fn font_name(data: &[u8]) -> Option<String> {
     let faces: Vec<_> = faces(data)?
         .into_iter()
         .filter_map(|face| names(data, face))
         .collect();
+    // A family of more than four weights calls every other weight `Regular` in ID 2, the
+    // legacy style; ID 17 gives its real style (`Demi Bold`), where the face has one.
     let plain = faces.iter().find(|names| {
-        best(names, SUBFAMILY).is_some_and(|style| PLAIN.contains(&&*style.trim().to_lowercase()))
+        best(names, TYPOGRAPHIC_SUBFAMILY)
+            .or_else(|| best(names, SUBFAMILY))
+            .is_some_and(|style| PLAIN.contains(&&*style.trim().to_lowercase()))
     });
     let names = plain.or(faces.first())?;
     [FULL_NAME, FAMILY]
@@ -279,6 +285,26 @@ mod tests {
             face("Avenir Next Italic", "Italic"),
             face("Avenir Next Regular", "Regular"),
         ]);
+        assert_eq!(font_name(&avenir).as_deref(), Some("Avenir Next Regular"));
+        // As in Avenir Next.ttc: the legacy style of a middle weight is `Regular` too, and its
+        // real style is in ID 17.
+        let demi = font(&[(
+            b"name",
+            name_table(&[
+                (3, 1, 0x0409, 2, utf16be("Regular")),
+                (3, 1, 0x0409, 4, utf16be("Avenir Next Demi Bold")),
+                (3, 1, 0x0409, 17, utf16be("Demi Bold")),
+            ]),
+        )]);
+        let regular = font(&[(
+            b"name",
+            name_table(&[
+                (3, 1, 0x0409, 2, utf16be("Regular")),
+                (3, 1, 0x0409, 4, utf16be("Avenir Next Regular")),
+                (3, 1, 0x0409, 17, utf16be("Regular")),
+            ]),
+        )]);
+        let avenir = collection(&[face("Avenir Next Bold", "Bold"), demi, regular]);
         assert_eq!(font_name(&avenir).as_deref(), Some("Avenir Next Regular"));
         let book = collection(&[face("Serif Medium", "Medium"), face("Serif Book", " BOOK ")]);
         assert_eq!(font_name(&book).as_deref(), Some("Serif Book"));
