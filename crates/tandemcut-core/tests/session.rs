@@ -779,12 +779,15 @@ fn a_crashed_change_that_no_longer_fits_is_aborted() {
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, text.replace("\"volume\": 0.25", "\"volume\": 0.9")).unwrap();
 
+    let copy_head = file_head(&log::last_path(&path));
     let s = Session::open(&path, Actor::Cli).unwrap();
     assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
     let log = records(&path);
     assert_eq!(log.len(), 3);
     assert_eq!(log[1].op, "aborted");
     assert_eq!(log[1].args, json!({"revs": [1]}));
+    // The log is back at the copy's state, the one the hand edit started from (#72).
+    assert_eq!(log[1].head.as_deref(), Some(copy_head.as_str()));
     assert_eq!(log[2].op, "external_edit");
     assert_eq!(s.project().rev, 3);
 }
@@ -1478,7 +1481,7 @@ fn without_last_a_stale_save_with_a_raised_rev_is_a_conflict() {
         panic!("expected a conflict, got {err}");
     };
     assert_eq!(conflict.op, "external_edit");
-    assert_eq!(conflict.mismatches[0].path, "rev");
+    assert_eq!(conflict.mismatches[0].path, "head");
     assert_eq!(conflict.mismatches[0].expected, json!(1));
     assert_eq!(conflict.mismatches[0].found, json!(2));
     assert_eq!(conflict.theirs.len(), 1);

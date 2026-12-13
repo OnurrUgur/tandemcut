@@ -93,6 +93,28 @@ pub enum ApplyError {
 }
 
 fn conflict_reason(c: &Conflict) -> String {
+    if c.op == EXTERNAL_EDIT
+        && let [m] = c.mismatches.as_slice()
+    {
+        // The two stale saves whose starting state is known only by its revision number.
+        match m.path.as_str() {
+            "head" => {
+                return format!(
+                    "the file holds revision {}'s content but its rev says {}, and the project \
+                     changed since; set rev back to {} without your edit, then make the edit again",
+                    m.expected, m.found, m.expected
+                );
+            }
+            "rev" => {
+                return format!(
+                    "the file was saved from revision {}, which the log cannot rebuild, and the \
+                     project changed since",
+                    m.expected
+                );
+            }
+            _ => {}
+        }
+    }
     if c.op == EXTERNAL_EDIT {
         let paths: Vec<&str> = c.mismatches.iter().map(|m| m.path.as_str()).collect();
         format!(
@@ -551,7 +573,7 @@ impl Session {
         // file's own revision): the logged change was made against a file that no longer exists.
         // Cancel it; the caller then logs the hand edit. Never re-apply over it.
         if !head_matches(&project) {
-            let aborted = self.record(
+            let mut aborted = self.record(
                 last + 1,
                 project.rev,
                 &at,
@@ -559,6 +581,10 @@ impl Session {
                 ABORTED,
                 json!({ "revs": revs }),
             );
+            // The log is back at the copy's state, the one the hand edit started from (#72).
+            aborted.head = read_file(&log::last_path(&self.path))
+                .ok()
+                .map(|copy| content_hash(&copy));
             log::append(&log_path, &[aborted])?;
             return Ok(project);
         }
@@ -1067,10 +1093,11 @@ fn stale_by_heads(current: &Project, history: &[Record]) -> Option<Conflict> {
     Some(Conflict {
         op_index: 0,
         op: EXTERNAL_EDIT.to_owned(),
+        // `head` names the revision whose content the file holds; `rev` is what the file says.
         mismatches: vec![Mismatch {
-            path: "rev".to_owned(),
+            path: "head".to_owned(),
             expected: json!(started.rev),
-            found: json!(newest.rev),
+            found: json!(current.rev),
         }],
         external_edit: false,
         theirs: history

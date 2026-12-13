@@ -1265,7 +1265,16 @@ impl Failure {
                 // Saved at a revision whose state the log cannot rebuild: what the person
                 // changed is unknown, so nothing is merged.
                 let unknown_base = matches!(c.mismatches.as_slice(), [m] if m.path == "rev");
-                let mut lines = vec![if unknown_base {
+                // Saved from an older revision found by its `head`, with `rev` raised by hand and
+                // no copy of the newest version to merge onto (#72).
+                let rev_raised = matches!(c.mismatches.as_slice(), [m] if m.path == "head");
+                let mut lines = vec![if rev_raised {
+                    format!(
+                        "conflict: the file holds revision {}'s content, but its rev says {}, and the project changed since",
+                        shown(&c.mismatches[0].expected),
+                        shown(&c.mismatches[0].found)
+                    )
+                } else if unknown_base {
                     format!(
                         "conflict: the file was saved from revision {}, which the log cannot rebuild, and the project changed since",
                         shown(&c.mismatches[0].expected)
@@ -1273,7 +1282,7 @@ impl Failure {
                 } else {
                     "conflict: the file was saved from an older revision and changes what was changed since".to_owned()
                 }];
-                if !unknown_base {
+                if !unknown_base && !rev_raised {
                     for m in &c.mismatches {
                         lines.push(format!(
                             "  {}: {} in the revision it was opened at, {} now",
@@ -1290,7 +1299,12 @@ impl Failure {
                 if c.theirs.len() > SHOWN {
                     lines.push(format!("  and {} more changes", c.theirs.len() - SHOWN));
                 }
-                lines.push(if last_missing {
+                lines.push(if rev_raised {
+                    format!(
+                        "Nothing was logged. No copy of the newest version was found next to the file, so the changes above are only in the log. In your editor, take your edit back and set \"rev\" to {} again, then save: the next command adds those changes to it. Then make your edit again.",
+                        shown(&c.mismatches[0].expected)
+                    )
+                } else if last_missing {
                     format!(
                         "Nothing was logged. No copy of the newest version was found next to the file (its hidden .last file is missing), so the changes above are only in the log. Take your edit back in your editor and save, so the file is revision {} again: the next command then adds those changes to it. Then make your edit again.",
                         shown(&c.mismatches[0].expected)

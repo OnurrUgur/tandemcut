@@ -981,7 +981,16 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     let stale_save = c.op == tandemcut_core::log::EXTERNAL_EDIT;
     // Saved at a revision the log cannot rebuild: what the person changed is unknown.
     let unknown_base = stale_save && matches!(c.mismatches.as_slice(), [m] if m.path == "rev");
-    let mut lines = vec![if unknown_base {
+    // Saved from an older revision found by its `head`, with `rev` raised by hand (#72).
+    let rev_raised = stale_save && matches!(c.mismatches.as_slice(), [m] if m.path == "head");
+    let mut lines = vec![if rev_raised {
+        format!(
+            "CONFLICT: the person's file holds revision {}'s content, but its rev says {}, and \
+             the project changed since.",
+            shown(&c.mismatches[0].expected),
+            shown(&c.mismatches[0].found)
+        )
+    } else if unknown_base {
         format!(
             "CONFLICT: the person saved the file from revision {}, which the log cannot rebuild, \
              and the project changed since.",
@@ -1000,7 +1009,7 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     } else {
         "CONFLICT: what this edit touches changed since your revision.".to_owned()
     }];
-    for m in c.mismatches.iter().filter(|_| !unknown_base) {
+    for m in c.mismatches.iter().filter(|_| !unknown_base && !rev_raised) {
         lines.push(format!(
             "  {}: {} {}, the file now has {}",
             m.path,
@@ -1019,7 +1028,15 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
         lines.push(format!("  changed by {}", change_line(ch)));
     }
     let last_missing = log.is_some_and(|(path, _)| !tandemcut_core::log::last_path(path).is_file());
-    lines.push(if stale_save && last_missing {
+    lines.push(if rev_raised {
+        format!(
+            "Nothing was changed. No copy of the newest version exists next to the file, so the \
+             changes above are only in the log. Tell the person to take their hand edit back and \
+             set \"rev\" to {} again, then save; the next call then adds those changes to it. \
+             Then they make their edit again.",
+            shown(&c.mismatches[0].expected)
+        )
+    } else if stale_save && last_missing {
         format!(
             "Nothing was changed. No copy of the newest version exists next to the file, so the \
              changes above are only in the log. Tell the person to take their hand edit back and \
