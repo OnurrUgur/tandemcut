@@ -2,7 +2,7 @@
 //! the `replace_captions` operation for one clip.
 
 use serde_json::{Value, json};
-use tandemcut_core::model::{Clip, Settings, Track, Word};
+use tandemcut_core::model::{Caption, Clip, Settings, Track, Word};
 use tandemcut_core::ops::{self, Checks, Op};
 use tandemcut_core::transcript::{
     Rules, SpokenWord, captions_op, group, is_left_over, left_over_into, on_timeline, owner,
@@ -678,5 +678,182 @@ fn captions_inside_the_overlap_stay_with_the_earlier_clip() {
             .collect();
         expected.push("Hello there.");
         assert_eq!(texts(captions), expected);
+    }
+}
+
+#[test]
+fn a_left_over_caption_that_starts_before_the_clip_does_not_move_its_range() {
+    // c_1 ends at 7.8 and c_2 starts at 7.5: c_2's range starts at 7.8. A caption from 7.6 to
+    // 9.0 of a clip since removed is left over, so it does not move the range past 9.0; it is
+    // one to remove.
+    let value = with_captions(json!([
+        {"id": "s_1", "start": 7.6, "end": 9.0, "text": "Moved", "clip": "c_gone"}
+    ]));
+    let before = project(&value);
+    let track = find_track(&before, "t_subs").clone();
+    let c_2 = find_clip(&before, "c_2").clone();
+    let words = [spoken("Hello", 15.0, 15.3)];
+    let op = captions_op(&track, clip_track(&before, "c_2"), &c_2, &words, &before)
+        .unwrap()
+        .unwrap();
+    assert_eq!(range(&op).0, Some(7.8));
+    // Typed by hand, the same caption is kept and the range starts past it.
+    let mut typed = track.clone();
+    typed.captions.as_mut().unwrap()[0].clip = None;
+    let op = captions_op(&typed, clip_track(&before, "c_2"), &c_2, &words, &before)
+        .unwrap()
+        .unwrap();
+    assert_eq!(range(&op).0, Some(9.0));
+}
+
+/// A small fixed-seed generator, so the random test needs no dependency and is repeatable.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A whole number of milliseconds in `[low, high)`, as seconds.
+    fn seconds(&mut self, low: f64, high: f64) -> f64 {
+        let ms = ((high - low) * 1000.0) as u64;
+        low + (self.next() % ms.max(1)) as f64 / 1000.0
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[(self.next() % items.len() as u64) as usize]
+    }
+}
+
+/// Transcribes `c_2` into random captions, after `c_1` (sometimes fading into it), with
+/// captions made by hand, ones of clips that still play under them and ones left over from
+/// moved or removed clips. Whatever the layout, the result validates (so no two captions
+/// overlap and no text shows twice), every caption that is kept stays as it was, no left-over
+/// caption runs into the new ones, the new captions stay inside the clip and name it, and the
+/// inverse gives back the file exactly.
+#[test]
+fn transcribing_into_random_captions_keeps_what_it_should_and_never_doubles_text() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for round in 0..5_000 {
+        let c_1_end = random.seconds(2.0, 10.0);
+        let fade = if random.next().is_multiple_of(2) {
+            random.seconds(0.1, 1.0)
+        } else {
+            0.0
+        };
+        let c_2_start = if fade > 0.0 {
+            c_1_end - fade
+        } else {
+            c_1_end + random.seconds(0.0, 3.0)
+        };
+        let c_2_length = random.seconds(1.0, 10.0);
+        let mut c_2 = json!({"id": "c_2", "asset": "a_v", "start": c_2_start, "in": 20.0, "out": 20.0 + c_2_length});
+        if fade > 0.0 {
+            c_2["transition_in"] = json!({"type": "fade", "duration": fade});
+        }
+        let mut captions = Vec::new();
+        let mut at = random.seconds(0.0, 1.0);
+        while at < c_2_start + c_2_length + 3.0 {
+            let end = at + random.seconds(0.2, 3.0);
+            let mut caption = json!({"id": format!("s_{}", captions.len() + 1), "start": at, "end": end, "text": "x"});
+            match random.pick(&["hand", "c_1", "c_2", "c_far", "c_gone"]) {
+                "hand" => {}
+                clip => caption["clip"] = json!(clip),
+            }
+            captions.push(caption);
+            at = end + random.seconds(0.0, 2.0);
+        }
+        let mut value = json!({
+            "tandemcut": "0.1",
+            "rev": 0,
+            "settings": {"width": 1080, "height": 1920, "fps": 30, "sample_rate": 48000},
+            "assets": [{"id": "a_v", "kind": "video", "path": "v.mp4"}],
+            "tracks": [
+                {"id": "t_1", "kind": "video", "clips": [
+                    {"id": "c_1", "asset": "a_v", "start": 0.0, "in": 0.0, "out": c_1_end},
+                    c_2
+                ]},
+                {"id": "t_far", "kind": "video", "clips": [
+                    {"id": "c_far", "asset": "a_v", "start": 100.0, "in": 0.0, "out": 5.0}
+                ]},
+                {"id": "t_subs", "kind": "subtitle", "captions": captions}
+            ]
+        });
+        let before = project(&value);
+        assert!(
+            validate(&before).is_empty(),
+            "round {round}: {:?}",
+            validate(&before)
+        );
+        let track = find_track(&before, "t_subs").clone();
+        let clip = find_clip(&before, "c_2").clone();
+        let words: Vec<SpokenWord> = (0..(random.next() % 30))
+            .map(|_| {
+                let start = random.seconds(19.0, 21.0 + c_2_length);
+                spoken("w", start, start + random.seconds(0.05, 0.8))
+            })
+            .collect();
+        let Some(op) =
+            captions_op(&track, find_track(&before, "t_1"), &clip, &words, &before).unwrap()
+        else {
+            continue;
+        };
+        let (Some(from), Some(to)) = range(&op) else {
+            panic!("round {round}: {op:?}")
+        };
+        let removed: Vec<String> = left_over_into(&track, &before, from)
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let kept: Vec<Caption> = track
+            .captions()
+            .iter()
+            .filter(|c| !(c.start >= from && c.start < to) && !removed.contains(&c.id))
+            .cloned()
+            .collect();
+        assert!(
+            kept.iter()
+                .filter(|c| c.start < from && c.end > from)
+                .all(|c| !is_left_over(&before, c)),
+            "round {round}: a left-over caption runs into the range"
+        );
+
+        let canonical_before = to_canonical_string(&before);
+        let mut next = 1000;
+        let mut inverses = Vec::new();
+        for id in &removed {
+            let remove = Op::RemoveCaption {
+                id: id.clone(),
+                prune: false,
+            };
+            inverses.push(ops::apply(&mut value, &remove, Checks::default()).unwrap());
+        }
+        inverses.push(apply_with_ids(&mut value, op, &mut next));
+        let after = project(&value);
+        let problems = validate(&after);
+        assert!(problems.is_empty(), "round {round}: {problems:?}");
+        let now = find_track(&after, "t_subs").captions();
+        for caption in &kept {
+            assert!(now.contains(caption), "round {round}: lost {caption:?}");
+        }
+        for caption in now.iter().filter(|c| !kept.contains(c)) {
+            assert_eq!(caption.clip.as_deref(), Some("c_2"), "round {round}");
+            assert!(
+                caption.start >= from - 1e-9 && caption.end <= to + 1e-9,
+                "round {round}: {caption:?} is outside {from}–{to}"
+            );
+        }
+
+        for inverse in inverses.iter().rev() {
+            ops::apply(&mut value, inverse, Checks::default()).unwrap();
+        }
+        assert_eq!(
+            to_canonical_string(&project(&value)),
+            canonical_before,
+            "round {round}"
+        );
     }
 }
