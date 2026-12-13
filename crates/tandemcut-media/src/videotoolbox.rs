@@ -85,9 +85,9 @@ pub(crate) fn download(
 }
 
 /// VideoToolbox hands out 8-bit full-range video (0 to 255, common from phones) as NV12, NV16 or
-/// NV24 marked full range, where the software decoder gives `yuvj420p`, `yuvj422p` or
-/// `yuvj444p`. swscale reads the range from the format alone, so the picture moves into the
-/// software decoder's format: both then convert exactly the same. `None` for other formats.
+/// NV24 marked full range. swscale reads the range from the format alone and has no full-range NV
+/// format, so the picture moves into `yuvj420p`, `yuvj422p` or `yuvj444p`: what the software path
+/// reads full range as. `None` for other formats.
 fn full_range_planar(frame: &ffmpeg::frame::Video) -> Option<ffmpeg::frame::Video> {
     use ffmpeg::format::Pixel;
     let planar = match frame.format() {
@@ -117,4 +117,20 @@ fn full_range_planar(frame: &ffmpeg::frame::Video) -> Option<ffmpeg::frame::Vide
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The FFmpeg this crate runs with can send H.264 and HEVC to VideoToolbox: for the release
+    /// build, `scripts/build-ffmpeg-lgpl.sh` enables it (a probe test checks the script).
+    #[test]
+    fn the_linked_ffmpeg_decodes_h264_and_hevc_on_videotoolbox() {
+        crate::init().unwrap();
+        for id in [ffmpeg::codec::Id::H264, ffmpeg::codec::Id::HEVC] {
+            let codec = ffmpeg::decoder::find(id).expect("a decoder");
+            assert!(has_videotoolbox(codec), "no VideoToolbox for {id:?}");
+        }
+    }
 }

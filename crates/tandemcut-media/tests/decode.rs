@@ -125,6 +125,7 @@ fn seek_randomly_on_videotoolbox(name: &str, kept: impl Fn(i64) -> bool, size: (
 fn seeking_finds_the_frame_showing_at_any_time() {
     seek_randomly("index.mp4", |_| true, (64, 48), Hardware::Off);
     seek_randomly("index-vt.mp4", |_| true, (128, 96), Hardware::Off);
+    seek_randomly("index-vt-open-gop.mp4", |_| true, (128, 96), Hardware::Off);
 }
 
 #[test]
@@ -143,6 +144,7 @@ fn seeking_works_on_a_rotated_video() {
 fn seeking_on_videotoolbox_finds_the_frame_showing_at_any_time() {
     seek_randomly_on_videotoolbox("index-vt.mp4", |_| true, (128, 96));
     seek_randomly_on_videotoolbox("index-vt-hevc.mp4", |_| true, (128, 96));
+    seek_randomly_on_videotoolbox("index-vt-open-gop.mp4", |_| true, (128, 96));
 }
 
 #[test]
@@ -237,6 +239,75 @@ fn difference(a: &VideoFrame, b: &VideoFrame, tolerance: u8) -> Option<String> {
     report
 }
 
+/// After a seek, VideoToolbox shows no frame it decoded before. In a file with open GOPs, seeking
+/// into the second GOP from some frames of the first showed pictures 29 frames old: here from
+/// each of them, with a seek and with a range.
+#[test]
+fn a_seek_into_an_open_gop_shows_the_right_frame() {
+    let Some(dir) = fixtures() else { return };
+    let name = "index-vt-open-gop.mp4";
+    let at = |n: i64| (n as f64 + 0.5) / FPS;
+    for hardware in [Hardware::Always, Hardware::Ranges] {
+        for from in 0..58 {
+            let mut decoder = VideoDecoder::open(&dir.join(name), on(hardware)).unwrap();
+            for frame in decoder.frames(0.0, at(from)) {
+                frame.unwrap();
+            }
+            // More than 2 s on, so that the decoder seeks rather than decodes on.
+            for to in [from + 61, 119] {
+                let got: Vec<i64> = match hardware {
+                    Hardware::Ranges => decoder
+                        .frames(at(to), at(to) + 0.01)
+                        .map(|f| index(&f.unwrap()))
+                        .collect(),
+                    _ => vec![index(&decoder.seek(at(to)).unwrap().unwrap())],
+                };
+                assert_eq!(got, [to], "{hardware:?} from frame {from}");
+            }
+            note_fallback(&decoder, name);
+        }
+    }
+}
+
+/// With `Hardware::Ranges`, random seeks and ranges on one decoder, in a file with open GOPs:
+/// software and VideoToolbox take turns, and every frame is the right one.
+#[test]
+fn seeks_and_ranges_take_turns_in_any_order() {
+    let Some(dir) = fixtures() else { return };
+    let name = "index-vt-open-gop.mp4";
+    let mut decoder = VideoDecoder::open(&dir.join(name), on(Hardware::Ranges)).unwrap();
+    let near_a_boundary = |t: f64| (t * FPS - (t * FPS).round()).abs() < 0.01;
+    let mut random = Lcg(5);
+    let mut on_hardware = false;
+    for step in 0..1000 {
+        let from = random.next() * 4.0;
+        let to = from + 0.01 + random.next() * 0.5;
+        if near_a_boundary(from) || near_a_boundary(to) {
+            continue;
+        }
+        let first = (from * FPS).floor() as i64;
+        if random.next() < 0.5 {
+            let frame = decoder.seek(from).unwrap().unwrap();
+            assert_eq!(index(&frame), first, "step {step}: seek to {from}");
+        } else {
+            let got: Vec<i64> = decoder
+                .frames(from, to)
+                .map(|f| index(&f.unwrap()))
+                .collect();
+            let end = ((to * FPS).ceil() as i64).min(FRAMES);
+            assert_eq!(
+                got,
+                (first..end).collect::<Vec<_>>(),
+                "step {step}: {from} to {to}"
+            );
+            on_hardware |= decoder.hardware();
+        }
+    }
+    if !on_hardware {
+        note_fallback(&decoder, name);
+    }
+}
+
 /// VideoToolbox gives the same pictures as software, frame by frame: the same bytes for 8-bit
 /// video, full range too, and within 1 for 10-bit video, whose NV12 is rounded on another path.
 ///
@@ -251,6 +322,7 @@ fn videotoolbox_gives_the_same_pictures_as_software() {
         ("video-rotated.mp4", 0),
         ("video-full-range.mp4", 0),
         ("video-hevc-10bit.mp4", 1),
+        ("video-hevc-444-full-range.mp4", 0),
     ] {
         'format: for format in [PixelFormat::Nv12, PixelFormat::Rgba] {
             let open = |hardware| {
@@ -296,7 +368,6 @@ fn videotoolbox_gives_the_same_pictures_as_software() {
             }
             assert!(ours.next().is_none(), "{name} {format:?}: as many frames");
             assert!(count > 0);
-            drop(ours);
             note_fallback(&hardware, name);
         }
     }
@@ -403,21 +474,51 @@ fn rgba_is_upright_like_ffmpeg_shows_it() {
     assert_eq!(ours.planes[0].stride, 360 * 4);
 
     // The ffmpeg command turns it upright by itself.
+    let difference = mean_difference_from_ffmpeg(&path, &ours);
+    assert!(difference < 4.0, "mean difference {difference}");
+}
+
+/// How far an RGBA frame at 1 s is from what the `ffmpeg` command makes of it, on average.
+fn mean_difference_from_ffmpeg(path: &Path, ours: &VideoFrame) -> f64 {
     let theirs = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-ss", "1", "-i"])
-        .arg(&path)
+        .arg(path)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .output()
         .unwrap()
         .stdout;
     assert_eq!(theirs.len(), ours.planes[0].data.len());
-    let difference: f64 = theirs
+    theirs
         .iter()
         .zip(&ours.planes[0].data)
         .map(|(a, b)| f64::from(a.abs_diff(*b)))
         .sum::<f64>()
-        / theirs.len() as f64;
-    assert!(difference < 4.0, "mean difference {difference}");
+        / theirs.len() as f64
+}
+
+/// Full-range video shows as the `ffmpeg` command shows it, however the decoder marks the range:
+/// the H.264 decoder as a `yuvj` format, the HEVC decoder in `color_range` alone. 4:4:4 needs no
+/// chroma scaling, so it comes out the same; read as limited range, it was 0.8 off on average.
+#[test]
+fn full_range_video_keeps_its_range() {
+    let Some(dir) = fixtures() else { return };
+    for (name, most) in [
+        ("video-full-range.mp4", 1.0),
+        ("video-hevc-444-full-range.mp4", 0.1),
+    ] {
+        let path = dir.join(name);
+        let options = VideoOptions {
+            format: PixelFormat::Rgba,
+            ..VideoOptions::default()
+        };
+        let ours = VideoDecoder::open(&path, options)
+            .unwrap()
+            .seek(1.0)
+            .unwrap()
+            .unwrap();
+        let difference = mean_difference_from_ffmpeg(&path, &ours);
+        assert!(difference < most, "{name}: mean difference {difference}");
+    }
 }
 
 fn decode_all(decoder: &mut AudioDecoder) -> (f64, Vec<f32>) {

@@ -5,7 +5,7 @@
 //!
 //! Without files, it makes 20-second 1080p30 H.264 and HEVC clips with the `ffmpeg` command
 //! (moving test pattern with grain, a keyframe each second, about 20 and 10 Mbit/s) in
-//! `target/decode-speed`. CPU time is the whole process's, from `ps`.
+//! `decode-speed` in the target folder it runs from. CPU time is the whole process's, from `ps`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,10 +109,16 @@ fn cpu_seconds() -> f64 {
         })
 }
 
-/// Makes the two test clips once, in `target/decode-speed`.
+/// Makes the two test clips once, in `decode-speed` in the target folder: the one this example
+/// runs from (`<target>/release/examples/decode_speed`), wherever `CARGO_TARGET_DIR` puts it.
 fn make_clips() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/decode-speed");
-    std::fs::create_dir_all(&dir).expect("make target/decode-speed");
+    let exe = std::env::current_exe().expect("where this example runs from");
+    let target = exe
+        .ancestors()
+        .nth(3)
+        .expect("<target>/<profile>/examples/decode_speed");
+    let dir = target.join("decode-speed");
+    std::fs::create_dir_all(&dir).expect("make the decode-speed folder");
     let source = "testsrc2=size=1920x1080:rate=30:duration=20,noise=alls=12:allf=t";
     let clips = [
         (

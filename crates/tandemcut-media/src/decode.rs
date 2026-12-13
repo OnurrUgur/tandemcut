@@ -161,6 +161,9 @@ pub struct VideoDecoder {
     position: Option<f64>,
     /// Where the file was last sought to, in seconds.
     sought: f64,
+    /// The pts of the first packet since then: the keyframe decoding starts from (`i64::MIN`
+    /// when it has none). `None` until that packet is read.
+    keyframe: Option<i64>,
     /// Presentation time of the last frame the decoder put out since then.
     decoded: Option<f64>,
     /// While seeking to this time, frames that end before it and that no other frame refers to
@@ -220,6 +223,7 @@ impl VideoDecoder {
             last: None,
             position: None,
             sought: 0.0,
+            keyframe: None,
             decoded: None,
             skip_before: None,
             skipped: None,
@@ -391,13 +395,31 @@ impl VideoDecoder {
         if self.input.seek(ts, ..ts).is_err() {
             self.input.seek(i64::MIN, ..)?;
         }
-        self.decoder().flush();
+        if self.on_hardware {
+            self.reopen_hardware();
+        } else {
+            self.software.flush();
+        }
         self.ahead = None;
         self.sought = target;
+        self.keyframe = None;
         self.decoded = None;
         self.sent_eof = false;
         self.done = false;
         Ok(())
+    }
+
+    /// Starts VideoToolbox again with a new decoder. A flush is not enough: VideoToolbox keeps
+    /// the frames it decoded before, and after a seek into an open GOP, frames then refer to
+    /// those and show wrong pictures. When no new decoder opens, software carries on.
+    fn reopen_hardware(&mut self) {
+        let stream = self.input.stream(self.stream).expect("the decoded stream");
+        self.hardware = open_hardware(stream.parameters());
+        if self.hardware.is_none() {
+            tracing::warn!("VideoToolbox does not open again; decoding in software from here");
+            self.on_hardware = false;
+            self.software.flush();
+        }
     }
 
     fn time(&self, frame: &ffmpeg::frame::Video) -> f64 {
@@ -453,8 +475,15 @@ impl VideoDecoder {
                 return Ok(None);
             }
             match self.decoder().receive_frame(&mut frame) {
-                Ok(()) if self.on_hardware => return self.download(&frame).map(Some),
-                Ok(()) => return Ok(Some(frame)),
+                Ok(()) => {
+                    let mut frame = if self.on_hardware {
+                        self.download(&frame)?
+                    } else {
+                        frame
+                    };
+                    range_in_format(&mut frame);
+                    return Ok(Some(frame));
+                }
                 Err(ffmpeg::Error::Eof) => {
                     self.done = true;
                     return Ok(None);
@@ -494,6 +523,16 @@ impl VideoDecoder {
             let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut self.input) {
                 Ok(()) if packet.stream() == self.stream => {
+                    let pts = packet.pts();
+                    let keyframe = *self.keyframe.get_or_insert(pts.unwrap_or(i64::MIN));
+                    // An open GOP's leading frames: shown before the keyframe a seek starts
+                    // from, decoded after it, and referring to frames before it. Software makes
+                    // something of them; a new VideoToolbox decoder fails, so they are not sent.
+                    // None of them is the frame showing at the seek's target: when one would be,
+                    // `jump` goes further back.
+                    if self.on_hardware && pts.is_some_and(|pts| pts < keyframe) {
+                        continue;
+                    }
                     let skip = self.skippable(&packet);
                     let hardware = self.on_hardware;
                     let decoder = self.decoder();
@@ -591,6 +630,35 @@ impl VideoDecoder {
             format: self.format,
             planes,
         })
+    }
+}
+
+/// Puts a picture's range into its format, where swscale reads it: full-range YUV is `yuvj…`,
+/// limited range is the plain format. The H.264 decoder gives full range as `yuvj…`, but the HEVC
+/// decoder marks it in `color_range` alone, and VideoToolbox gives it as NV12 marked full range
+/// (`download` turns that into `yuvj420p`). So every path takes the range from `color_range`.
+/// 10-bit formats have no `yuvj` form: they stay as they are, read as limited range.
+fn range_in_format(frame: &mut ffmpeg::frame::Video) {
+    use ffmpeg::color::Range;
+    use ffmpeg::format::Pixel;
+    const PAIRS: [(Pixel, Pixel); 5] = [
+        (Pixel::YUV420P, Pixel::YUVJ420P),
+        (Pixel::YUV422P, Pixel::YUVJ422P),
+        (Pixel::YUV444P, Pixel::YUVJ444P),
+        (Pixel::YUV440P, Pixel::YUVJ440P),
+        (Pixel::YUV411P, Pixel::YUVJ411P),
+    ];
+    let format = frame.format();
+    let to = match frame.color_range() {
+        Range::JPEG => PAIRS
+            .iter()
+            .find(|(plain, _)| *plain == format)
+            .map(|p| p.1),
+        Range::MPEG => PAIRS.iter().find(|(_, full)| *full == format).map(|p| p.0),
+        _ => None,
+    };
+    if let Some(to) = to {
+        frame.set_format(to);
     }
 }
 
