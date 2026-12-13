@@ -439,6 +439,76 @@ fn captions_show_on_the_frames_of_their_time() {
     assert_eq!(n, 90);
 }
 
+/// `tandemcut frame` (#18): a frame made on its own, captions and all, is the frame a full
+/// render writes at that time, give or take the encoder's loss. The band says the source frame
+/// is the same one; the mean luma difference says the picture is.
+#[test]
+fn a_still_is_the_frame_the_full_render_writes() {
+    let Some(source) = source("code-320x240-30s.mp4", 320, 240, 30, false) else {
+        return;
+    };
+    let mut p = project(
+        &source,
+        640,
+        360,
+        json!([clip(1, 0.0, 0.0, 2.0), clip(2, 2.5, 10.25, 1.5)]),
+    );
+    let mut with_captions = serde_json::to_value(&p).unwrap();
+    with_captions["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "a_font", "kind": "font", "path": dejavu().to_str().unwrap()}));
+    with_captions["tracks"].as_array_mut().unwrap().push(json!(
+        {"id": "t_s", "kind": "subtitle", "language": "tr",
+         "style": {"font": "a_font", "size": 28, "color": "#FFFFFF", "y": 0.8},
+         "captions": [{"id": "s_1", "start": 0.5, "end": 3.0, "text": "Işık ğüşİı"}]}
+    ));
+    p = serde_json::from_value(with_captions).unwrap();
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join("stills.mp4");
+    let options = RenderOptions {
+        range: Some((0.0, 4.0)),
+        ..RenderOptions::new(&output)
+    };
+    let rendered = render(&p, Path::new("/"), &options, |_| {}).unwrap();
+    assert_eq!(rendered.frames, 120);
+
+    let options = VideoOptions {
+        format: PixelFormat::Nv12,
+        hardware: Hardware::Off,
+        ..VideoOptions::default()
+    };
+    let mut video = VideoDecoder::open(&output, options).unwrap();
+    // Before the captions, under them, a clip's last frame, the gap, the first frame after it
+    // and the last frame of the edit.
+    let wanted = [0usize, 20, 59, 65, 75, 119];
+    let mut n = 0;
+    while let Some(frame) = video.next_frame().unwrap() {
+        if wanted.contains(&n) {
+            let still = tandemcut_render::still(&p, Path::new("/"), n as f64 / FPS, None).unwrap();
+            assert_eq!(still.frame, n as i64);
+            let (a, b) = (&frame.planes[0], &still.picture.planes[0]);
+            let (w, h) = (frame.width as usize, frame.height as usize);
+            let difference: u64 = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (y, x)))
+                .map(|(y, x)| {
+                    u64::from(a.data[y * a.stride + x].abs_diff(b.data[y * b.stride + x]))
+                })
+                .sum();
+            let mean = difference as f64 / (w * h) as f64;
+            assert!(mean < 3.0, "frame {n}: mean luma difference {mean:.2}");
+            if !(60..75).contains(&n) {
+                assert_eq!(
+                    read_number(&still.picture),
+                    read_number(&frame),
+                    "frame {n}"
+                );
+            }
+        }
+        n += 1;
+    }
+    assert_eq!(n, 120);
+}
+
 /// A new, empty folder for one test.
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);

@@ -7,6 +7,7 @@ mod decode;
 mod demux;
 mod encode;
 mod frame;
+mod jpeg;
 mod log;
 mod probe;
 #[cfg(target_os = "macos")]
@@ -23,6 +24,7 @@ pub use encode::{EncodeOptions, Mp4Writer};
 /// crate's own API, not FFmpeg directly.
 pub use ffmpeg_next as ffmpeg;
 pub use frame::{Framer, Framing, Yuv};
+pub use jpeg::encode_jpeg;
 pub use probe::{Kind, MediaInfo, Probed, cache_dir, probe, probe_cached, probe_cached_in};
 
 /// Everything that can go wrong in this crate.
