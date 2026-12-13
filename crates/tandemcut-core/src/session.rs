@@ -507,7 +507,7 @@ impl Session {
             && copy.rev > project.rev
         {
             if copy.rev < last {
-                self.finish_on_copy(copy, &pending, last, &aborted)?;
+                self.finish_on_copy(copy, &pending, last)?;
             }
             return Ok(project);
         }
@@ -586,19 +586,19 @@ impl Session {
 
     /// Finishes a crashed change on the copy of the last written state alone, leaving the file
     /// (a person's save) for the caller to merge: the logged records past the copy are applied
-    /// to it again if what they expected still holds, otherwise cancelled with an `aborted`
-    /// record. Call with the lock held.
+    /// to it again if what they expected still holds (a direct edit from its patch), otherwise
+    /// cancelled with an `aborted` record, so the copy never claims a change it lacks. Call with
+    /// the lock held.
     fn finish_on_copy(
         &self,
         mut copy: Project,
         pending: &[&Record],
         last: u64,
-        aborted: &HashSet<u64>,
     ) -> Result<(), ApplyError> {
         let past: Vec<&Record> = pending
             .iter()
             .copied()
-            .filter(|r| r.rev > copy.rev && !aborted.contains(&r.rev))
+            .filter(|r| r.rev > copy.rev)
             .collect();
         let next = replay(&copy, &past).filter(|next| new_issues(&copy, next).is_empty());
         let last_path = log::last_path(&self.path);
@@ -1035,11 +1035,23 @@ pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<H
 }
 
 /// `project` with the logged `records` applied again, or None if one no longer fits: what it
-/// expected does not hold, or it fails. Direct edits and cancellations are skipped.
+/// expected does not hold, or it fails. A direct edit is applied again from its patch, and fails
+/// when the patch does not apply; one logged without a patch cannot be repeated and is skipped,
+/// as are cancellations.
 fn replay(project: &Project, records: &[&Record]) -> Option<Project> {
     let mut state = to_value(project);
     for record in records {
-        if record.op == EXTERNAL_EDIT || record.op == ABORTED {
+        if record.op == ABORTED {
+            continue;
+        }
+        if record.op == EXTERNAL_EDIT {
+            let Some(patch) = record.args.get("patch").and_then(Value::as_array) else {
+                continue;
+            };
+            let op = Op::Patch {
+                patch: patch.clone(),
+            };
+            ops::apply(&mut state, &op, Checks { locks: false }).ok()?;
             continue;
         }
         let holds = record

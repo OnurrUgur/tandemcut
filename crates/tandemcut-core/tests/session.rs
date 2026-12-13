@@ -1359,3 +1359,47 @@ fn a_stale_save_after_a_crash_keeps_every_logged_change() {
         json!({"patch": [{"op": "replace", "path": "/tracks/0/name", "value": "Talking head"}]})
     );
 }
+
+#[test]
+fn a_stale_save_after_a_crashed_hand_edit_keeps_the_hand_edit() {
+    let dir = Scratch::new("stale-after-crashed-hand-edit");
+    let path = dir.example();
+    let last_path = log::last_path(&path);
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.9}}),
+            )],
+            0,
+        )
+        .unwrap();
+    drop(agent);
+    let file_1 = std::fs::read(&path).unwrap();
+    let last_1 = std::fs::read(&last_path).unwrap();
+    let edited = String::from_utf8(file_1.clone())
+        .unwrap()
+        .replace("second point", "HANDLABEL");
+    std::fs::write(&path, edited).unwrap();
+    Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(records(&path)[1].op, "external_edit");
+    // As if logging the hand edit crashed after its log write, then an old buffer is saved.
+    std::fs::write(&path, &file_1).unwrap();
+    std::fs::write(&last_path, &last_1).unwrap();
+    std::fs::write(&path, buffer.replace("#000000", "#112233")).unwrap();
+
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(
+        s.project().markers.as_ref().unwrap()[0].label.as_deref(),
+        Some("HANDLABEL")
+    );
+    assert_eq!(s.project().settings.background.as_deref(), Some("#112233"));
+    assert_eq!(s.project().tracks[4].clips()[0].volume, Some(0.9));
+    let log = records(&path);
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log[2].op, "external_edit");
+    let last: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&last_path).unwrap()).unwrap();
+    assert_eq!(last["markers"][0]["label"], "HANDLABEL");
+}

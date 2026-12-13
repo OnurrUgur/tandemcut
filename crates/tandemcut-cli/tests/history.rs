@@ -620,3 +620,47 @@ fn a_stale_save_after_a_crash_keeps_every_logged_change() {
     assert_eq!(project["tracks"][0]["name"], "Main");
     assert_eq!(project["tracks"][0]["clips"][0]["opacity"], 0.8);
 }
+
+/// The same with a hand edit as the change that stopped after its log write: it is applied again
+/// from its patch, so the copy of the last state never claims a change it lacks (#70).
+#[test]
+fn a_stale_save_after_a_crashed_hand_edit_keeps_the_hand_edit() {
+    let dir = Scratch::project("stale-after-crashed-hand-edit");
+    let file = dir.0.join("film.tandem.json");
+    let last = dir.0.join(".film.tandem.last");
+    let buffer = std::fs::read_to_string(&file).unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+    let (file_at, last_at) = (std::fs::read(&file).unwrap(), std::fs::read(&last).unwrap());
+    let edited = String::from_utf8(file_at.clone())
+        .unwrap()
+        .replace("\"intro\"", "\"HANDLABEL\"");
+    std::fs::write(&file, edited).unwrap();
+    // The next command logs the hand edit before its own change.
+    ok(&dir.0, &["marker", "add", "--at", "2", "--label", "outro"]);
+    let logged = log_without_times(&dir.0);
+    let edit = logged.iter().position(|l| l.contains("external")).unwrap();
+    // As if logging the hand edit stopped after its log write: drop the records after it, put
+    // the file and the copy back, then the person saves a buffer opened before the marker.
+    let log_path = dir.0.join("film.tandem.log.jsonl");
+    let lines: Vec<String> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .take(edit + 1)
+        .map(str::to_owned)
+        .collect();
+    std::fs::write(&log_path, lines.join("\n") + "\n").unwrap();
+    std::fs::write(&last, last_at).unwrap();
+    std::fs::write(&file, buffer.replace("\"Main\"", "\"Interview\"")).unwrap();
+
+    ok(&dir.0, &["marker", "add", "--at", "3", "--label", "end"]);
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(project["tracks"][0]["name"], "Interview");
+    assert_eq!(project["markers"][0]["label"], "HANDLABEL");
+
+    // Taking back every change after the marker leaves the hand edit's own undo to do real work.
+    ok(&dir.0, &["undo"]);
+    ok(&dir.0, &["undo"]);
+    ok(&dir.0, &["undo"]);
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(project["markers"][0]["label"], "intro");
+}
