@@ -3,3 +3,8 @@
 //! both export and preview. See decisions D3 and D10.
 
 pub mod audio;
+mod render;
+mod system;
+
+pub use render::{Progress, RenderOptions, Rendered, render};
+pub use system::Memory;
