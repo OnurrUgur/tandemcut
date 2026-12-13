@@ -6,7 +6,8 @@
 //! most two decoded frames of its own (the one handed out last and one read ahead), plus what
 //! FFmpeg's decode threads hold, so memory does not grow with the length of the video (D10).
 //!
-//! Software decoding only for now; VideoToolbox (with software fallback) is still to come.
+//! Video decodes in software, or on VideoToolbox on macOS when asked ([`Hardware`]), with a
+//! fallback to software wherever VideoToolbox cannot decode.
 
 use std::path::Path;
 
@@ -14,6 +15,29 @@ use ffmpeg::util::error::EAGAIN;
 use ffmpeg_next as ffmpeg;
 
 use crate::Error;
+
+#[cfg(target_os = "macos")]
+use crate::videotoolbox;
+
+/// Other systems have no VideoToolbox: their decoders always run in software.
+#[cfg(not(target_os = "macos"))]
+mod videotoolbox {
+    use ffmpeg_next as ffmpeg;
+
+    pub(crate) fn attach(_: &mut ffmpeg::codec::Context) -> bool {
+        false
+    }
+
+    pub(crate) fn is_hardware(_: &ffmpeg::frame::Video) -> bool {
+        false
+    }
+
+    pub(crate) fn download(
+        frame: &ffmpeg::frame::Video,
+    ) -> Result<ffmpeg::frame::Video, ffmpeg::Error> {
+        Ok(frame.clone())
+    }
+}
 
 /// How far ahead of the current position a [`VideoDecoder::seek`] still decodes forward instead
 /// of seeking: about one keyframe interval of common files.
@@ -37,12 +61,37 @@ impl PixelFormat {
     }
 }
 
+/// When a [`VideoDecoder`] decodes on VideoToolbox, Apple's hardware decoder (macOS only).
+///
+/// VideoToolbox uses about a tenth of the CPU time per frame. On an M1 Pro it is still slower
+/// than the threaded software decoder for 1080p, and as it hands out one frame at a time, exact
+/// seeks in H.264 are slower too. `examples/decode_speed.rs` measures both.
+///
+/// Where VideoToolbox cannot decode, the decoder falls back to software by itself: on other
+/// systems, for a codec, profile, size or pixel format VideoToolbox does not take, when the device
+/// does not open, and when it fails in the middle of a stream. [`VideoDecoder::hardware`] says
+/// which one decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hardware {
+    /// Software only.
+    #[default]
+    Off,
+    /// VideoToolbox for runs of frames: [`VideoDecoder::frames`] and the
+    /// [`VideoDecoder::next_frame`] calls after it. A [`VideoDecoder::seek`] decodes in software.
+    /// For a render or playback, which should leave the CPU free (D10).
+    Ranges,
+    /// VideoToolbox for everything, seeks too: the least CPU.
+    Always,
+}
+
 /// How to open a [`VideoDecoder`].
 #[derive(Debug, Clone, Copy)]
 pub struct VideoOptions {
     pub format: PixelFormat,
-    /// Decode threads. Each holds a frame, so more threads also mean more memory.
+    /// Software decode threads. Each holds a frame, so more threads also mean more memory.
     pub threads: usize,
+    /// When to decode on VideoToolbox. Off by default.
+    pub hardware: Hardware,
 }
 
 impl Default for VideoOptions {
@@ -50,6 +99,7 @@ impl Default for VideoOptions {
         VideoOptions {
             format: PixelFormat::Nv12,
             threads: default_threads(),
+            hardware: Hardware::Off,
         }
     }
 }
@@ -84,7 +134,14 @@ pub struct VideoFrame {
 pub struct VideoDecoder {
     input: ffmpeg::format::context::Input,
     stream: usize,
-    decoder: ffmpeg::decoder::Video,
+    /// FFmpeg's threaded software decoder.
+    software: ffmpeg::decoder::Video,
+    /// The VideoToolbox decoder; `None` when it is not wanted, cannot decode this stream, or
+    /// failed.
+    hardware: Option<ffmpeg::decoder::Video>,
+    /// Whether `hardware` decodes now; otherwise `software` does.
+    on_hardware: bool,
+    mode: Hardware,
     time_base: f64,
     /// Start of the file in the stream's time base: time 0.
     origin: f64,
@@ -102,6 +159,19 @@ pub struct VideoDecoder {
     last: Option<ffmpeg::frame::Video>,
     /// Presentation time of the frame handed out last.
     position: Option<f64>,
+    /// Where the file was last sought to, in seconds.
+    sought: f64,
+    /// Presentation time of the last frame the decoder put out since then.
+    decoded: Option<f64>,
+    /// While seeking to this time, frames that end before it and that no other frame refers to
+    /// are not decoded.
+    skip_before: Option<f64>,
+    /// The latest start of a frame that may have been left out that way.
+    skipped: Option<f64>,
+    /// Test hook: VideoToolbox fails after this many more frames.
+    fail_after: Option<u32>,
+    /// Test hook: every packet's duration seems to reach the seek target.
+    durations_lie: bool,
     sent_eof: bool,
     done: bool,
 }
@@ -128,12 +198,19 @@ impl VideoDecoder {
             ffmpeg::codec::threading::Config::kind(ffmpeg::codec::threading::Type::Frame);
         threading.count = opts.threads.max(1);
         context.set_threading(threading);
-        let decoder = context.decoder().video()?;
+        let software = context.decoder().video()?;
+        let hardware = match opts.hardware {
+            Hardware::Off => None,
+            Hardware::Ranges | Hardware::Always => open_hardware(stream.parameters()),
+        };
         let origin = origin(&input) / time_base;
         Ok(VideoDecoder {
             input,
             stream: index,
-            decoder,
+            software,
+            on_hardware: hardware.is_some(),
+            hardware,
+            mode: opts.hardware,
             time_base,
             origin,
             rotation,
@@ -142,6 +219,12 @@ impl VideoDecoder {
             ahead: None,
             last: None,
             position: None,
+            sought: 0.0,
+            decoded: None,
+            skip_before: None,
+            skipped: None,
+            fail_after: None,
+            durations_lie: false,
             sent_eof: false,
             done: false,
         })
@@ -149,7 +232,7 @@ impl VideoDecoder {
 
     /// Width and height as shown, after rotation.
     pub fn size(&self) -> (u32, u32) {
-        let (w, h) = (self.decoder.width(), self.decoder.height());
+        let (w, h) = (self.software.width(), self.software.height());
         if self.rotation % 180 == 90 {
             (h, w)
         } else {
@@ -157,37 +240,21 @@ impl VideoDecoder {
         }
     }
 
+    /// Whether frames come from VideoToolbox now. Turns false for good when VideoToolbox falls
+    /// back to software, which may only show at the first frame it decodes.
+    pub fn hardware(&self) -> bool {
+        self.on_hardware
+    }
+
     /// The frame that shows at `t` seconds: the last one that starts at or before `t`, or the first
     /// frame when `t` is before it. `None` only for a stream with no frames.
     pub fn seek(&mut self, t: f64) -> Result<Option<VideoFrame>, Error> {
-        let near_ahead = matches!(self.position, Some(p) if p <= t && t - p < FORWARD_WINDOW);
-        if !near_ahead {
-            self.reposition(t)?;
-        }
-        let mut current = if near_ahead { self.last.take() } else { None };
-        loop {
-            let Some(frame) = self.next_raw()? else {
-                break;
-            };
-            if self.time(&frame) > t + 1e-9 && current.is_some() {
-                self.ahead = Some(frame);
-                break;
-            }
-            let late = self.time(&frame) > t + 1e-9;
-            current = Some(frame);
-            if late {
-                break;
-            }
-        }
-        // Past the last frame: that last frame still shows.
-        match current {
-            Some(frame) => self.hand_out(&frame).map(Some),
-            None => Ok(None),
-        }
+        self.seek_on(t, self.mode == Hardware::Always)
     }
 
     /// The next frame after the one handed out last, in presentation order.
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>, Error> {
+        self.skip_before = None;
         match self.next_raw()? {
             Some(frame) => self.hand_out(&frame).map(Some),
             None => Ok(None),
@@ -205,23 +272,103 @@ impl VideoDecoder {
         }
     }
 
+    /// Test hook: VideoToolbox fails as if broken after `frames` more decoded frames, so the
+    /// fallback to software can be tested. Not part of the API.
+    #[doc(hidden)]
+    pub fn fail_hardware_after(&mut self, frames: u32) {
+        self.fail_after = Some(frames);
+    }
+
+    /// Test hook: while seeking, every frame before the target that no other frame refers to is
+    /// left out, as if each packet's duration reached the target. The seek must notice when it
+    /// left out the frame showing there. Not part of the API.
+    #[doc(hidden)]
+    pub fn pretend_durations_lie(&mut self) {
+        self.durations_lie = true;
+    }
+
+    /// [`VideoDecoder::seek`] on VideoToolbox (when it can) or in software.
+    fn seek_on(&mut self, t: f64, hardware: bool) -> Result<Option<VideoFrame>, Error> {
+        // Frames before the target that no other frame refers to are left out: VideoToolbox
+        // then reaches the target about a quarter sooner in a file with B-frames (#6, #10). A
+        // left-out frame can still be the one showing at `t`, in a file whose frame durations
+        // are off; then the seek runs again without leaving anything out.
+        let mut skip = true;
+        loop {
+            self.skip_before = skip.then_some(t);
+            self.skipped = None;
+            let same_decoder = self.wants(hardware) == self.on_hardware;
+            let near_ahead = skip
+                && same_decoder
+                && matches!(self.position, Some(p) if p <= t && t - p < FORWARD_WINDOW);
+            if !near_ahead {
+                self.reposition(t, hardware)?;
+            }
+            let mut current = if near_ahead { self.last.take() } else { None };
+            loop {
+                let Some(frame) = self.next_raw()? else {
+                    break;
+                };
+                if self.time(&frame) > t + 1e-9 && current.is_some() {
+                    self.ahead = Some(frame);
+                    break;
+                }
+                let late = self.time(&frame) > t + 1e-9;
+                current = Some(frame);
+                if late {
+                    break;
+                }
+            }
+            self.skip_before = None;
+            let missed = matches!((&current, self.skipped),
+                (Some(frame), Some(skipped)) if skipped > self.time(frame) + 1e-9);
+            if skip && missed {
+                skip = false;
+                continue;
+            }
+            // Past the last frame: that last frame still shows.
+            return match current {
+                Some(frame) => self.hand_out(&frame).map(Some),
+                None => Ok(None),
+            };
+        }
+    }
+
+    /// Whether asking for VideoToolbox gets it.
+    fn wants(&self, hardware: bool) -> bool {
+        hardware && self.hardware.is_some()
+    }
+
+    /// The decoder that decodes now.
+    fn decoder(&mut self) -> &mut ffmpeg::decoder::Video {
+        match &mut self.hardware {
+            Some(hardware) if self.on_hardware => hardware,
+            _ => &mut self.software,
+        }
+    }
+
+    /// Picks VideoToolbox (when asked and it can) or software, then seeks to the frame showing at
+    /// `t`.
+    fn reposition(&mut self, t: f64, hardware: bool) -> Result<(), Error> {
+        let hardware = self.wants(hardware);
+        if hardware != self.on_hardware {
+            // Let go of the frames the other decoder holds.
+            self.decoder().flush();
+            self.on_hardware = hardware;
+        }
+        self.last = None;
+        self.position = None;
+        self.jump(t)
+    }
+
     /// Seeks the file to the keyframe at or before `t` and empties the decoder, going further back
-    /// while the first frame after the seek still starts after `t`.
-    fn reposition(&mut self, t: f64) -> Result<(), Error> {
+    /// while the first frame after the seek still starts after `t`. That first frame is read
+    /// ahead.
+    fn jump(&mut self, t: f64) -> Result<(), Error> {
         let mut back = 0.0;
         loop {
             let target = (t - back).max(0.0);
-            let ts = ((target + self.origin * self.time_base) * 1e6).floor() as i64;
-            // A seek can fail on a file without an index; reading from the start then still works.
-            if self.input.seek(ts, ..ts).is_err() {
-                self.input.seek(i64::MIN, ..)?;
-            }
-            self.decoder.flush();
-            self.ahead = None;
-            self.last = None;
-            self.position = None;
-            self.sent_eof = false;
-            self.done = false;
+            self.seek_file(target)?;
             if target <= 0.0 {
                 return Ok(());
             }
@@ -236,22 +383,76 @@ impl VideoDecoder {
         }
     }
 
+    /// Seeks the file to the keyframe at or before `target` and empties the decoder.
+    fn seek_file(&mut self, target: f64) -> Result<(), Error> {
+        let ts = ((target + self.origin * self.time_base) * 1e6).floor() as i64;
+        // A seek can fail on a file without an index; reading from the start then still works.
+        if self.input.seek(ts, ..ts).is_err() {
+            self.input.seek(i64::MIN, ..)?;
+        }
+        self.decoder().flush();
+        self.ahead = None;
+        self.sought = target;
+        self.decoded = None;
+        self.sent_eof = false;
+        self.done = false;
+        Ok(())
+    }
+
     fn time(&self, frame: &ffmpeg::frame::Video) -> f64 {
         let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
         (ts as f64 - self.origin) * self.time_base
     }
 
-    /// The next decoded frame, the one read ahead first.
+    /// The next decoded frame, the one read ahead first. Falls back to software when VideoToolbox
+    /// fails.
     fn next_raw(&mut self) -> Result<Option<ffmpeg::frame::Video>, Error> {
-        if let Some(frame) = self.ahead.take() {
-            return Ok(Some(frame));
+        loop {
+            if let Some(frame) = self.ahead.take() {
+                return Ok(Some(frame));
+            }
+            match self.decode() {
+                Ok(frame) => {
+                    if let Some(frame) = &frame {
+                        self.decoded = Some(self.time(frame));
+                    }
+                    return Ok(frame);
+                }
+                Err(e) if self.on_hardware => self.fall_back(&e)?,
+                Err(e) => return Err(e),
+            }
         }
+    }
+
+    /// Carries on in software from where VideoToolbox stopped: the frames after the last one it
+    /// put out come next, as if nothing happened.
+    fn fall_back(&mut self, error: &Error) -> Result<(), Error> {
+        tracing::warn!("VideoToolbox failed ({error}); decoding in software from here");
+        self.hardware = None;
+        self.on_hardware = false;
+        let Some(decoded) = self.decoded else {
+            // Nothing came out since the last seek: seek there again.
+            return self.seek_file(self.sought);
+        };
+        self.jump(decoded)?;
+        while let Some(frame) = self.next_raw()? {
+            if self.time(&frame) > decoded + 1e-9 {
+                self.ahead = Some(frame);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next frame out of the decoder that decodes now, in memory.
+    fn decode(&mut self) -> Result<Option<ffmpeg::frame::Video>, Error> {
         let mut frame = ffmpeg::frame::Video::empty();
         loop {
             if self.done {
                 return Ok(None);
             }
-            match self.decoder.receive_frame(&mut frame) {
+            match self.decoder().receive_frame(&mut frame) {
+                Ok(()) if self.on_hardware => return self.download(&frame).map(Some),
                 Ok(()) => return Ok(Some(frame)),
                 Err(ffmpeg::Error::Eof) => {
                     self.done = true;
@@ -268,6 +469,22 @@ impl VideoDecoder {
         }
     }
 
+    /// Copies a VideoToolbox frame into memory. An error when VideoToolbox did not decode it.
+    fn download(&mut self, frame: &ffmpeg::frame::Video) -> Result<ffmpeg::frame::Video, Error> {
+        if !videotoolbox::is_hardware(frame) {
+            return Err(Error::Media(
+                "VideoToolbox does not decode this stream".to_owned(),
+            ));
+        }
+        if let Some(left) = &mut self.fail_after {
+            if *left == 0 {
+                return Err(Error::Media("test hook: VideoToolbox broke".to_owned()));
+            }
+            *left -= 1;
+        }
+        Ok(videotoolbox::download(frame)?)
+    }
+
     /// Sends the next packet of the stream to the decoder, or the end of the stream.
     fn feed(&mut self) -> Result<(), Error> {
         loop {
@@ -276,21 +493,48 @@ impl VideoDecoder {
             let mut packet = ffmpeg::Packet::empty();
             match packet.read(&mut self.input) {
                 Ok(()) if packet.stream() == self.stream => {
-                    match self.decoder.send_packet(&packet) {
-                        // A broken packet: skip it, as players do.
-                        Ok(()) | Err(ffmpeg::Error::InvalidData) => return Ok(()),
+                    let skip = self.skippable(&packet);
+                    let hardware = self.on_hardware;
+                    let decoder = self.decoder();
+                    decoder.skip_frame(if skip {
+                        ffmpeg::Discard::NonReference
+                    } else {
+                        ffmpeg::Discard::Default
+                    });
+                    match decoder.send_packet(&packet) {
+                        Ok(()) => return Ok(()),
+                        // A broken packet: skip it, as players do. On VideoToolbox, it falls
+                        // back instead: software may still read the packet.
+                        Err(ffmpeg::Error::InvalidData) if !hardware => return Ok(()),
                         Err(e) => return Err(e.into()),
                     }
                 }
                 Ok(()) => {}
                 Err(ffmpeg::Error::Eof) => {
-                    self.decoder.send_eof()?;
+                    self.decoder().send_eof()?;
                     self.sent_eof = true;
                     return Ok(());
                 }
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// Whether a packet's frame may be left undecoded while seeking: the frame after it starts at
+    /// or before the target, so it is not the one showing there. Only a frame no other frame
+    /// refers to is left out.
+    fn skippable(&mut self, packet: &ffmpeg::Packet) -> bool {
+        let (Some(before), Some(pts)) = (self.skip_before, packet.pts()) else {
+            return false;
+        };
+        let duration = packet.duration();
+        let time = |ts: i64| (ts as f64 - self.origin) * self.time_base;
+        let lie = self.durations_lie && time(pts) < before;
+        if !lie && (duration <= 0 || time(pts + duration) > before + 1e-9) {
+            return false;
+        }
+        self.skipped = Some(self.skipped.map_or(time(pts), |s| s.max(time(pts))));
+        true
     }
 
     /// Converts, turns upright and remembers the position.
@@ -349,6 +593,19 @@ impl VideoDecoder {
     }
 }
 
+/// A VideoToolbox decoder for a stream, or `None` when VideoToolbox cannot have it.
+fn open_hardware(parameters: ffmpeg::codec::Parameters) -> Option<ffmpeg::decoder::Video> {
+    let mut context = ffmpeg::codec::Context::from_parameters(parameters).ok()?;
+    if !videotoolbox::attach(&mut context) {
+        return None;
+    }
+    context
+        .decoder()
+        .video()
+        .inspect_err(|e| tracing::debug!("VideoToolbox decoder does not open ({e})"))
+        .ok()
+}
+
 /// The iterator [`VideoDecoder::frames`] returns.
 pub struct Frames<'a> {
     decoder: &'a mut VideoDecoder,
@@ -365,7 +622,8 @@ impl Iterator for Frames<'_> {
             self.decoder.next_frame()
         } else {
             self.started = true;
-            self.decoder.seek(self.from)
+            let hardware = self.decoder.mode != Hardware::Off;
+            self.decoder.seek_on(self.from, hardware)
         };
         match frame {
             Ok(Some(f)) if !self.started_after_end(&f) => Some(Ok(f)),
