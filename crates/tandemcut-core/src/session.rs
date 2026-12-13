@@ -497,13 +497,20 @@ impl Session {
         if pending.is_empty() {
             return Ok(project);
         }
+        let last = history.iter().map(|r| r.rev).max().unwrap_or(project.rev);
         // The copy of the last written state is newer than the file: someone put an older file
-        // back (from git, say) after it was written. Not a crash; the caller logs it as a
-        // direct edit.
-        if read_file(&log::last_path(&self.path)).is_ok_and(|last| last.rev > project.rev) {
+        // back (an editor buffer, or git) after it was written. The caller merges or logs it as
+        // a direct edit. If a writer also stopped after logging, the copy is behind the log too:
+        // finish that change on the copy first, so the merge starts from every logged change
+        // (#70).
+        if let Ok(copy) = read_file(&log::last_path(&self.path))
+            && copy.rev > project.rev
+        {
+            if copy.rev < last {
+                self.finish_on_copy(copy, &pending, last)?;
+            }
             return Ok(project);
         }
-        let last = history.iter().map(|r| r.rev).max().unwrap_or(project.rev);
         let revs: Vec<u64> = pending.iter().map(|r| r.rev).collect();
         let at = log::now();
 
@@ -553,33 +560,7 @@ impl Session {
             return Ok(project);
         }
 
-        let mut state = to_value(&project);
-        let mut ok = true;
-        for record in &pending {
-            if record.op == EXTERNAL_EDIT || record.op == ABORTED {
-                continue;
-            }
-            let holds = record
-                .pre
-                .iter()
-                .all(|(path, v)| ops::same_value(v, &ops::read_path(&state, path)));
-            let applied = holds
-                && Op::from_parts(&record.op, &record.args)
-                    .ok()
-                    .is_some_and(|op| ops::apply(&mut state, &op, Checks::default()).is_ok());
-            if !applied {
-                ok = false;
-                break;
-            }
-        }
-        let next = if ok {
-            normalize_numbers(&mut state);
-            serde_json::from_value::<Project>(state)
-                .ok()
-                .filter(|next| new_issues(&project, next).is_empty())
-        } else {
-            None
-        };
+        let next = replay(&project, &pending).filter(|next| new_issues(&project, next).is_empty());
         match next {
             Some(mut next) => {
                 next.rev = last;
@@ -601,6 +582,49 @@ impl Session {
                 Ok(project)
             }
         }
+    }
+
+    /// Finishes a crashed change on the copy of the last written state alone, leaving the file
+    /// (a person's save) for the caller to merge: the logged records past the copy are applied
+    /// to it again if what they expected still holds (a direct edit from its patch), otherwise
+    /// cancelled with an `aborted` record, so the copy never claims a change it lacks. Call with
+    /// the lock held.
+    fn finish_on_copy(
+        &self,
+        mut copy: Project,
+        pending: &[&Record],
+        last: u64,
+    ) -> Result<(), ApplyError> {
+        let past: Vec<&Record> = pending
+            .iter()
+            .copied()
+            .filter(|r| r.rev > copy.rev)
+            .collect();
+        let next = replay(&copy, &past).filter(|next| new_issues(&copy, next).is_empty());
+        let last_path = log::last_path(&self.path);
+        match next {
+            Some(mut next) => {
+                next.rev = last;
+                next.head = Some(content_hash(&next));
+                write_file(&last_path, &next)?;
+            }
+            None => {
+                let revs: Vec<u64> = past.iter().map(|r| r.rev).collect();
+                let record = self.record(
+                    last + 1,
+                    copy.rev,
+                    &log::now(),
+                    &new_token("b", &self.path),
+                    ABORTED,
+                    json!({ "revs": revs }),
+                );
+                log::append(&log::log_path(&self.path), &[record])?;
+                copy.rev = last + 1;
+                copy.head = Some(content_hash(&copy));
+                write_file(&last_path, &copy)?;
+            }
+        }
+        Ok(())
     }
 
     fn write(&self, project: &mut Project) -> Result<(), ApplyError> {
@@ -1008,6 +1032,42 @@ pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<H
         since: project.rev,
         problem: issues.first().map(ToString::to_string),
     }))
+}
+
+/// `project` with the logged `records` applied again, or None if one no longer fits: what it
+/// expected does not hold, or it fails. A direct edit is applied again from its patch, and fails
+/// when the patch does not apply; one logged without a patch cannot be repeated and is skipped,
+/// as are cancellations.
+fn replay(project: &Project, records: &[&Record]) -> Option<Project> {
+    let mut state = to_value(project);
+    for record in records {
+        if record.op == ABORTED {
+            continue;
+        }
+        if record.op == EXTERNAL_EDIT {
+            let Some(patch) = record.args.get("patch").and_then(Value::as_array) else {
+                continue;
+            };
+            let op = Op::Patch {
+                patch: patch.clone(),
+            };
+            ops::apply(&mut state, &op, Checks { locks: false }).ok()?;
+            continue;
+        }
+        let holds = record
+            .pre
+            .iter()
+            .all(|(path, v)| ops::same_value(v, &ops::read_path(&state, path)));
+        let applied = holds
+            && Op::from_parts(&record.op, &record.args)
+                .ok()
+                .is_some_and(|op| ops::apply(&mut state, &op, Checks::default()).is_ok());
+        if !applied {
+            return None;
+        }
+    }
+    normalize_numbers(&mut state);
+    serde_json::from_value::<Project>(state).ok()
 }
 
 /// Problems in `next` that `before` did not have. Old problems do not block edits.
