@@ -44,7 +44,14 @@ fn note_fallback(decoder: &VideoDecoder, name: &str) {
     if std::env::var_os("TANDEMCUT_REQUIRE_VIDEOTOOLBOX").is_some() {
         panic!("{message}");
     }
-    eprintln!("note: {message}");
+    note(&message);
+}
+
+/// Prints a note that shows when the test passes too: the test harness keeps what `eprintln!`
+/// prints to itself unless the test fails.
+fn note(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "note: {message}");
 }
 
 /// The frame index the luma of a frame encodes.
@@ -308,11 +315,12 @@ fn seeks_and_ranges_take_turns_in_any_order() {
     }
 }
 
-/// VideoToolbox gives the same pictures as software, frame by frame: the same bytes for 8-bit
-/// video, full range too, and within 1 for 10-bit video, whose NV12 is rounded on another path.
+/// VideoToolbox gives the same pictures as software, frame by frame and after seeks: the same
+/// bytes for 8-bit video, full range too, and within 1 for 10-bit video, whose NV12 is rounded on
+/// another path.
 ///
-/// On a virtual Mac, VideoToolbox can give other pictures (CI's hosted runner does): there this
-/// says so and goes on.
+/// On a virtual Mac, VideoToolbox can give other pictures (CI's hosted runner did): there this
+/// says how they differ and goes on.
 #[test]
 fn videotoolbox_gives_the_same_pictures_as_software() {
     let Some(dir) = fixtures() else { return };
@@ -324,7 +332,7 @@ fn videotoolbox_gives_the_same_pictures_as_software() {
         ("video-hevc-10bit.mp4", 1),
         ("video-hevc-444-full-range.mp4", 0),
     ] {
-        'format: for format in [PixelFormat::Nv12, PixelFormat::Rgba] {
+        for format in [PixelFormat::Nv12, PixelFormat::Rgba] {
             let open = |hardware| {
                 let options = VideoOptions {
                     format,
@@ -335,42 +343,66 @@ fn videotoolbox_gives_the_same_pictures_as_software() {
             };
             let mut software = open(Hardware::Off);
             let mut hardware = open(Hardware::Always);
-            let mut previous: Option<VideoFrame> = None;
-            let mut count = 0;
-            let mut ours = hardware.frames(0.0, f64::MAX);
-            for theirs in software.frames(0.0, f64::MAX) {
-                let theirs = theirs.unwrap();
-                let ours = ours.next().expect("as many frames").unwrap();
-                assert_eq!(
-                    (ours.pts, ours.width, ours.height),
-                    (theirs.pts, theirs.width, theirs.height),
-                    "{name} {format:?}"
-                );
-                if let Some(report) = difference(&ours, &theirs, tolerance) {
-                    let mut message =
-                        format!("{name} {format:?} at {}: differs:{report}", theirs.pts);
-                    if let Some(previous) = &previous {
-                        let mean =
-                            difference(&ours, previous, 0).unwrap_or_else(|| " the same".into());
-                        message.push_str(&format!(" against the frame before:{mean}"));
-                    }
-                    if virtual_machine {
-                        eprintln!(
-                            "note: VideoToolbox gives other pictures in this virtual machine, so \
-                             this does not check them: {message}"
-                        );
-                        continue 'format;
-                    }
-                    panic!("{message}");
-                }
-                previous = Some(theirs);
-                count += 1;
+            match first_difference(&mut software, &mut hardware, tolerance) {
+                None => note_fallback(&hardware, name),
+                Some(how) if virtual_machine => note(&format!(
+                    "VideoToolbox gives other pictures in this virtual machine, so this does not \
+                     check them: {name} {format:?} {how}"
+                )),
+                Some(how) => panic!("{name} {format:?} {how}"),
             }
-            assert!(ours.next().is_none(), "{name} {format:?}: as many frames");
-            assert!(count > 0);
-            note_fallback(&hardware, name);
         }
     }
+}
+
+/// Compares every frame two decoders give, then the frames that a few seeks give (those leave
+/// frames out and open VideoToolbox again). The first difference beyond `tolerance`, in words.
+fn first_difference(
+    software: &mut VideoDecoder,
+    hardware: &mut VideoDecoder,
+    tolerance: u8,
+) -> Option<String> {
+    let mut previous: Option<VideoFrame> = None;
+    let mut ours = hardware.frames(0.0, f64::MAX);
+    for theirs in software.frames(0.0, f64::MAX) {
+        let theirs = theirs.unwrap();
+        let ours = ours.next().expect("as many frames").unwrap();
+        if let Some(how) = compare(&ours, &theirs, previous.as_ref(), tolerance) {
+            return Some(how);
+        }
+        previous = Some(theirs);
+    }
+    assert!(previous.is_some(), "no frames");
+    assert!(ours.next().is_none(), "as many frames");
+    for t in [1.0, 0.5, 1.9] {
+        let theirs = software.seek(t).unwrap().unwrap();
+        let ours = hardware.seek(t).unwrap().unwrap();
+        if let Some(how) = compare(&ours, &theirs, None, tolerance) {
+            return Some(format!("after a seek to {t}, {how}"));
+        }
+    }
+    None
+}
+
+/// How two frames differ beyond `tolerance`, and how the first compares with the frame before
+/// the second.
+fn compare(
+    ours: &VideoFrame,
+    theirs: &VideoFrame,
+    before: Option<&VideoFrame>,
+    tolerance: u8,
+) -> Option<String> {
+    assert_eq!(
+        (ours.pts, ours.width, ours.height),
+        (theirs.pts, theirs.width, theirs.height)
+    );
+    let report = difference(ours, theirs, tolerance)?;
+    let mut how = format!("at {}: differs:{report}", theirs.pts);
+    if let Some(before) = before {
+        let against = difference(ours, before, 0).unwrap_or_else(|| " the same".into());
+        how.push_str(&format!(" against the frame before:{against}"));
+    }
+    Some(how)
 }
 
 /// VideoToolbox refuses index.mp4 (lossless High 4:4:4, 64x48), and a PNG has no VideoToolbox
