@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tandemcut-ass.workspace = true
 tandemcut-core.workspace = true
 tandemcut-media.workspace = true
 

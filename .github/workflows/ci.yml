@@ -29,8 +29,8 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       # FFmpeg 9.1 for tandemcut-media (decision D2), libass for tandemcut-ass (D4); the libass
       # tests compare with committed goldens and need no `ffmpeg`. Homebrew's FFmpeg is GPL:
-      # fine for tests, never shipped. Its version is part of the cache key: ffmpeg-sys-next does not rebuild
-      # its bindings when Homebrew moves to a new FFmpeg.
+      # fine for tests, never shipped. Its version is part of the cache key: ffmpeg-sys-next
+      # does not rebuild its bindings when Homebrew moves to a new FFmpeg.
       - id: ffmpeg
         run: |
           brew install ffmpeg pkg-config libass

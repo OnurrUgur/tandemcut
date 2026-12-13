@@ -260,12 +260,15 @@ fn index_first(path: &Path) -> bool {
 }
 
 /// Renders and checks: every frame from the right source frame, the background in gaps, the
-/// sound as long as the video and each beep within a frame of its flash.
+/// sound as long as the video and each beep within a frame of its flash. `captions`, as
+/// `(start, end)`, go on a subtitle track low on the picture, clear of the band and of the
+/// corner the background is read at.
 fn render_and_check(
     name: &str,
     source: &Path,
     size: (u32, u32),
     clips: &[(f64, f64, f64)],
+    captions: &[(f64, f64)],
     mut on_progress: impl FnMut(&Progress),
 ) -> (Check, tandemcut_render::Rendered, Vec<Progress>) {
     let values = clips
@@ -273,7 +276,32 @@ fn render_and_check(
         .enumerate()
         .map(|(i, (start, length, at))| clip(i, *start, *at, *length))
         .collect();
-    let p = project(source, size.0, size.1, Value::Array(values));
+    let mut p = project(source, size.0, size.1, Value::Array(values));
+    if !captions.is_empty() {
+        let captions: Vec<Value> = captions
+            .iter()
+            .enumerate()
+            .map(|(i, (start, end))| {
+                json!({"id": format!("s_{i}"), "start": start, "end": end,
+                       "text": format!("Altyazı {i}: ışık, gölge ve şarkı")})
+            })
+            .collect();
+        p.assets.push(
+            serde_json::from_value(
+                json!({"id": "a_font", "kind": "font", "path": dejavu().to_str().unwrap()}),
+            )
+            .unwrap(),
+        );
+        p.tracks.push(
+            serde_json::from_value(json!({
+                "id": "t_s", "kind": "subtitle", "language": "tr",
+                "style": {"font": "a_font", "size": f64::from(size.1) / 18.0,
+                          "color": "#FFFFFF", "outline": 2, "y": 0.88},
+                "captions": captions
+            }))
+            .unwrap(),
+        );
+    }
     let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.mp4"));
     let mut reports = Vec::new();
     let rendered = render(&p, Path::new("/"), &RenderOptions::new(&output), |p| {
@@ -338,7 +366,8 @@ fn every_frame_comes_from_the_right_source_frame_and_the_sound_keeps_up() {
         (8.5, 0.7, 1.0),
         (9.2, 3.0, 26.5),
     ];
-    let (found, rendered, reports) = render_and_check("cuts", &source, (640, 360), &clips, |_| {});
+    let (found, rendered, reports) =
+        render_and_check("cuts", &source, (640, 360), &clips, &[], |_| {});
     eprintln!("{found:?}");
     // Seconds 1, 11, 5, 22, 23, 27, 28 and 29 of the source; the others start a clip, or come
     // right after one starts, or fall in the gap.
@@ -347,6 +376,67 @@ fn every_frame_comes_from_the_right_source_frame_and_the_sound_keeps_up() {
     assert_eq!((last.frame, last.total), (rendered.frames, rendered.frames));
     assert!(last.memory.is_some_and(|m| m.peak >= m.resident));
     assert!(reports.windows(2).all(|w| w[0].frame < w[1].frame));
+}
+
+/// The font the libass bindings test with.
+fn dejavu() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf")
+}
+
+/// Captions (#16) are burned into the frames of their time and no others, low on the picture
+/// where the style puts them. No source is needed: the captions go over the background.
+#[test]
+fn captions_show_on_the_frames_of_their_time() {
+    let p: Project = serde_json::from_value(json!({
+        "tandemcut": "0.1",
+        "rev": 0,
+        "head": "0000000000000000",
+        "settings": {"width": 320, "height": 240, "fps": FPS, "sample_rate": 48000,
+                     "background": "#336699"},
+        "assets": [{"id": "a_font", "kind": "font", "path": dejavu().to_str().unwrap()}],
+        "tracks": [
+            {"id": "t_v", "kind": "video", "clips": []},
+            {"id": "t_s", "kind": "subtitle", "language": "tr",
+             "style": {"font": "a_font", "size": 28, "color": "#FFFFFF", "y": 0.8},
+             "captions": [{"id": "s_1", "start": 1.0, "end": 2.0, "text": "Işık ğüşİı"}]}
+        ]
+    }))
+    .unwrap();
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join("captions.mp4");
+    let options = RenderOptions {
+        range: Some((0.0, 3.0)),
+        ..RenderOptions::new(&output)
+    };
+    let rendered = render(&p, Path::new("/"), &options, |_| {}).unwrap();
+    assert_eq!(rendered.frames, 90);
+
+    let options = VideoOptions {
+        format: PixelFormat::Nv12,
+        hardware: Hardware::Off,
+        ..VideoOptions::default()
+    };
+    let mut video = VideoDecoder::open(&output, options).unwrap();
+    let mut n = 0;
+    while let Some(frame) = video.next_frame().unwrap() {
+        let luma = &frame.planes[0];
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        // Rows of the white ink: the background is far darker (luma about 97).
+        let rows: Vec<usize> = (0..h)
+            .filter(|&y| luma.data[y * luma.stride..][..w].iter().any(|&l| l > 200))
+            .collect();
+        if (30..60).contains(&n) {
+            assert!(rows.len() >= 15, "frame {n}: ink on {} rows", rows.len());
+            let middle = (rows[0] + rows[rows.len() - 1]) as f64 / 2.0 / h as f64;
+            assert!(
+                (middle - 0.8).abs() < 0.05,
+                "frame {n}: the caption is at {middle:.2}"
+            );
+        } else {
+            assert!(rows.is_empty(), "frame {n}: ink on rows {rows:?}");
+        }
+        n += 1;
+    }
+    assert_eq!(n, 90);
 }
 
 /// A new, empty folder for one test.
@@ -542,7 +632,7 @@ fn priorities() -> String {
 }
 
 /// D10's benchmark with #12's measures: 10 minutes of 1080p30 with 20 cuts, from a 12-minute
-/// source. Run it with:
+/// source, with a caption every two seconds burned in (#16). Run it with:
 ///
 /// `cargo test --release -p tandemcut-render --test render -- --ignored --nocapture`
 #[test]
@@ -572,12 +662,21 @@ fn ten_minutes_of_1080p_with_20_cuts() {
         clips.push((start, length, at));
         start += length;
     }
+    // Captions of 1.5 s every 2 s, as speech gives them.
+    let captions: Vec<(f64, f64)> = (0..300)
+        .map(|i| (f64::from(i) * 2.0, f64::from(i) * 2.0 + 1.5))
+        .collect();
     let cpu = cpu_seconds();
     let mut render_cpu = 0.0;
     let mut threads = String::new();
     let mut said = std::time::Instant::now();
-    let (found, rendered, _) =
-        render_and_check("ten-minutes", &source, (1920, 1080), &clips, |p| {
+    let (found, rendered, _) = render_and_check(
+        "ten-minutes",
+        &source,
+        (1920, 1080),
+        &clips,
+        &captions,
+        |p| {
             if p.frame == p.total {
                 render_cpu = cpu_seconds() - cpu;
             }
@@ -596,7 +695,8 @@ fn ten_minutes_of_1080p_with_20_cuts() {
                     m.peak >> 20
                 );
             }
-        });
+        },
+    );
     let seconds = rendered.elapsed.as_secs_f64();
     eprintln!(
         "render CPU time {render_cpu:.0} s: {:.2} cores on average",

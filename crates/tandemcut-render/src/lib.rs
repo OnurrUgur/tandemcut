@@ -3,6 +3,7 @@
 //! both export and preview. See decisions D3 and D10.
 
 pub mod audio;
+mod captions;
 mod render;
 mod system;
 
