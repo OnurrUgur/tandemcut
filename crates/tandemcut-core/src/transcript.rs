@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::caption::wrap;
+use crate::caption::{uppercase, wrap};
 use crate::model::{Caption, Clip, Extra, Settings, Track, Word};
 use crate::ops::{Op, OpError};
 
@@ -29,6 +29,11 @@ pub struct Rules {
     pub max_duration: f64,
     /// A silence longer than this, in seconds, starts a new caption.
     pub max_pause: f64,
+    /// Lines are measured in capitals, for `language`, when the track shows captions that way,
+    /// so they break where the renderer breaks them (`ß` is drawn as `SS`).
+    pub uppercase: bool,
+    /// The track's language, for capitals.
+    pub language: Option<String>,
 }
 
 impl Rules {
@@ -44,20 +49,27 @@ impl Rules {
             min_duration: 1.0,
             max_duration: 3.5,
             max_pause: 0.3,
+            uppercase: track.style.as_ref().and_then(|s| s.uppercase) == Some(true),
+            language: track.language.clone(),
         }
     }
 }
 
 /// The `replace_captions` operation that puts `words`, recognized in `clip`'s source, on
-/// `track` as captions. It covers exactly the clip's time range on the timeline, so captions
-/// elsewhere on the track, and edits to them, stay as they are; no words clears the range.
+/// `track` as captions. It covers the clip's time range on the timeline, so captions elsewhere
+/// on the track, and edits to them, stay as they are; no words clears the range.
+///
+/// The earlier caption owns an overlap: where clips overlap (a transition) or a kept caption
+/// starts before the clip and runs into it, the range starts where the last such caption ends,
+/// and words whose middle is before that are dropped, so the new captions never overlap the
+/// kept ones. `None` when kept captions cover the whole clip, so there is nothing to write.
 pub fn captions_op(
     track: &Track,
     clip: &Clip,
     words: &[SpokenWord],
     settings: &Settings,
-) -> Result<Op, OpError> {
-    let (Some(_), Some(end)) = (clip.source_out, clip.end()) else {
+) -> Result<Option<Op>, OpError> {
+    let (Some(_), Some(_), Some(end)) = (clip.source_in, clip.source_out, clip.end()) else {
         return Err(OpError::new(
             "BAD_ARGS",
             format!(
@@ -66,11 +78,20 @@ pub fn captions_op(
             ),
         ));
     };
-    let captions = group(
-        &on_timeline(words, clip),
-        &Rules::for_track(track, settings),
-        end,
-    );
+    let from = free_from(track.captions(), clip.start);
+    if from >= end {
+        return Ok(None);
+    }
+    let words: Vec<Word> = on_timeline(words, clip)
+        .into_iter()
+        .filter(|w| (w.start + w.end) / 2.0 >= from)
+        .map(|mut w| {
+            w.start = w.start.max(from);
+            w.end = w.end.max(w.start);
+            w
+        })
+        .collect();
+    let captions = group(&words, &Rules::for_track(track, settings), end);
     let captions = captions
         .into_iter()
         .map(|caption| {
@@ -82,24 +103,45 @@ pub fn captions_op(
             value
         })
         .collect();
-    Ok(Op::ReplaceCaptions {
+    Ok(Some(Op::ReplaceCaptions {
         track: track.id.clone(),
         captions: Value::Array(captions),
-        from: Some(clip.start),
+        from: Some(from),
         to: Some(end),
-    })
+    }))
+}
+
+/// Where a range that should start at `start` can start: past the end of every caption that
+/// starts before it and ends after it. Repeated, because moving past one caption can put
+/// another (which now starts before the range) in the way.
+fn free_from(captions: &[Caption], start: f64) -> f64 {
+    let mut from = start;
+    loop {
+        let end = captions
+            .iter()
+            .filter(|c| c.start < from && c.end > from)
+            .map(|c| c.end)
+            .fold(from, f64::max);
+        if end <= from {
+            return from;
+        }
+        from = end;
+    }
 }
 
 /// The words heard in the part of the source that `clip` uses, at their times on the timeline:
 /// `clip.start + (t − in)`. A word is kept when its middle is in `[in, out)` and its times are
 /// clamped to that range, so a word cut by the clip's edge is shown once, by the clip that holds
-/// most of it. Words are trimmed, punctuation on its own joins the word before it, and a word
-/// never runs into the next one, as the project format requires.
+/// most of it. Words are trimmed, punctuation on its own joins the word before it (an opening
+/// quote or bracket joins the word after it), and a word never runs into the next one, as the
+/// project format requires.
 pub fn on_timeline(words: &[SpokenWord], clip: &Clip) -> Vec<Word> {
-    let (Some(out), source_in) = (clip.source_out, clip.source_in.unwrap_or(0.0)) else {
+    // `validate` requires both on a clip with a source; a clip without them has no words.
+    let (Some(source_in), Some(out)) = (clip.source_in, clip.source_out) else {
         return Vec::new();
     };
     let mut cleaned: Vec<(String, f64, Option<f64>)> = Vec::new();
+    let mut opening: Option<(String, f64)> = None;
     let mut sorted: Vec<&SpokenWord> = words
         .iter()
         .filter(|w| w.start.is_finite() && !w.text.trim().is_empty())
@@ -108,8 +150,23 @@ pub fn on_timeline(words: &[SpokenWord], clip: &Clip) -> Vec<Word> {
     for word in sorted {
         let text = word.text.trim();
         let end = word.end.filter(|e| e.is_finite());
+        let mark = !text.chars().any(char::is_alphanumeric);
+        if let Some((open, start)) = opening.take() {
+            // An opening quote or bracket held back from the word before joins this one.
+            let text = format!("{open}{text}");
+            if mark && opens(&text) {
+                opening = Some((text, start));
+            } else {
+                cleaned.push((text, start, end));
+            }
+            continue;
+        }
+        if mark && opens(text) {
+            opening = Some((text.to_owned(), word.start));
+            continue;
+        }
         match cleaned.last_mut() {
-            Some((last, _, last_end)) if !text.chars().any(char::is_alphanumeric) => {
+            Some((last, _, last_end)) if mark => {
                 last.push_str(text);
                 *last_end = match (*last_end, end) {
                     (Some(a), Some(b)) => Some(a.max(b)),
@@ -118,6 +175,12 @@ pub fn on_timeline(words: &[SpokenWord], clip: &Clip) -> Vec<Word> {
             }
             _ => cleaned.push((text.to_owned(), word.start, end)),
         }
+    }
+    // An opening mark with no word after it joins the word before, like any other mark.
+    if let Some((open, _)) = opening
+        && let Some((last, ..)) = cleaned.last_mut()
+    {
+        last.push_str(&open);
     }
     let mut timed = Vec::with_capacity(cleaned.len());
     for (i, (text, start, end)) in cleaned.iter().enumerate() {
@@ -163,7 +226,7 @@ pub fn group(words: &[Word], rules: &Rules, until: f64) -> Vec<Caption> {
                 || (ends_clause(&last.text) && ms(last.end - first.start) >= ms(rules.min_duration))
                 || ms(word.start - last.end) > ms(rules.max_pause)
                 || ms(word.end - first.start) > ms(rules.max_duration)
-                || lines(current.iter().chain([word]), rules.max_chars).len() > rules.max_lines)
+                || lines(current.iter().chain([word]), rules).len() > rules.max_lines)
         {
             captions.push(caption(std::mem::take(&mut current), rules));
         }
@@ -187,7 +250,7 @@ pub fn group(words: &[Word], rules: &Rules, until: f64) -> Vec<Caption> {
 }
 
 fn caption(words: Vec<Word>, rules: &Rules) -> Caption {
-    let text = lines(words.iter(), rules.max_chars)
+    let text = lines(words.iter(), rules)
         .iter()
         .map(|line| line.join(" "))
         .collect::<Vec<_>>()
@@ -202,9 +265,25 @@ fn caption(words: Vec<Word>, rules: &Rules) -> Caption {
     }
 }
 
-/// The caption's words broken into lines, the same way the renderer breaks them.
-fn lines<'a>(words: impl Iterator<Item = &'a Word>, max_chars: usize) -> Vec<Vec<String>> {
-    wrap(words.map(|w| w.text.clone()).collect(), max_chars)
+/// The caption's words broken into lines, the same way the renderer breaks them: measured as
+/// shown (in capitals when the track uses them), returned as written.
+fn lines<'a>(words: impl Iterator<Item = &'a Word>, rules: &Rules) -> Vec<Vec<String>> {
+    let written: Vec<String> = words.map(|w| w.text.clone()).collect();
+    let shown = written
+        .iter()
+        .map(|w| {
+            if rules.uppercase {
+                uppercase(w, rules.language.as_deref())
+            } else {
+                w.clone()
+            }
+        })
+        .collect();
+    let mut written = written.into_iter();
+    wrap(shown, rules.max_chars)
+        .into_iter()
+        .map(|line| written.by_ref().take(line.len()).collect())
+        .collect()
 }
 
 /// Whole milliseconds, so a pause of exactly 300 ms is not taken as longer through float noise.
@@ -218,6 +297,12 @@ fn ends_sentence(text: &str) -> bool {
 
 fn ends_clause(text: &str) -> bool {
     matches!(last_mark(text), Some(',' | ';' | ':'))
+}
+
+/// Whether a mark opens something that the next word belongs to: `"`, `(`, `[`, `«`, `“`, `‘`.
+fn opens(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, '"' | '(' | '[' | '«' | '“' | '‘'))
 }
 
 /// The last character, past closing quotes and brackets: `"Hello."` ends a sentence.
