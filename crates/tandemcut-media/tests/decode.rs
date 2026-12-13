@@ -48,9 +48,16 @@ fn note_fallback(decoder: &VideoDecoder, name: &str) {
 }
 
 /// Prints a note that shows when the test passes too: the test harness keeps what `eprintln!`
-/// prints to itself unless the test fails.
+/// prints to itself unless the test fails. Each note once: in a virtual machine every H.264 seek
+/// would say the same.
 fn note(message: &str) {
     use std::io::Write;
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|m| m == message) {
+        return;
+    }
+    said.push(message.to_owned());
     let _ = writeln!(std::io::stderr(), "note: {message}");
 }
 
