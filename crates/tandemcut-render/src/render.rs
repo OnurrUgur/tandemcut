@@ -19,8 +19,9 @@
 //! itself: threads FFmpeg starts would run at default QoS, as macOS gives a new thread default
 //! QoS whatever its creator's.
 //!
-//! Clips start and end on the output's frame grid: a clip covers frames `round(start × fps)`
-//! to `round(end × fps)`. Where clips overlap, the later one shows from its start.
+//! Clips and captions start and end on the output's frame grid ([`frame_of`]): each covers
+//! frames `round(start × fps)` up to, not including, `round(end × fps)`. Where clips overlap, the
+//! later one shows from its start.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
@@ -314,7 +315,7 @@ impl Plan {
                 (0.0, video_end.max(Mixer::new(project, base).duration()))
             }
         };
-        let grid = |t: f64| (t * fps).round() as i64;
+        let grid = |t: f64| frame_of(t, fps);
         let (first, last) = (grid(from), grid(to));
         if last <= first {
             return Err(Error::Media(format!(
@@ -360,6 +361,12 @@ impl Plan {
     fn time(&self, n: u64) -> f64 {
         (self.first + n as i64) as f64 / self.fps
     }
+}
+
+/// The frame of the timeline that `seconds` falls on at `fps`: the nearest one. Clips and
+/// captions both start and end on it, so a cut and a caption at the same time share a frame.
+pub(crate) fn frame_of(seconds: f64, fps: f64) -> i64 {
+    (seconds * fps).round() as i64
 }
 
 /// The clips of `track` that show a picture (video and images), sorted by start, as
@@ -810,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn a_caption_shows_from_the_first_frame_at_or_after_its_start_to_the_first_at_its_end() {
+    fn a_caption_shows_on_the_frames_a_clip_with_its_times_would_cover() {
         // Millisecond times that centiseconds put on the wrong frame, and rates where a frame is
         // shorter than a centisecond or not a whole number of them.
         for (start, end) in [(0.065, 1.101), (1.234, 1.5), (0.0, 0.05), (1.0, 1.1)] {
@@ -824,11 +831,13 @@ mod tests {
                     };
                     let plan = Plan::new(&p, Path::new("/"), &options).unwrap();
                     let frames = compose(&plan);
-                    // Worked out from each frame's time, apart from how the overlay is timed.
+                    // The documented rule for frame `k` of the timeline, worked out here apart
+                    // from how the overlay is timed.
+                    let (from, to) = ((start * fps).round(), (end * fps).round());
                     let shows: Vec<bool> = (0..plan.frames)
                         .map(|n| {
-                            let time = plan.time(n);
-                            time >= start - 1e-9 && time < end - 1e-9
+                            let k = (plan.first + n as i64) as f64;
+                            from <= k && k < to
                         })
                         .collect();
                     let blank = shows.iter().position(|s| !s).map(|n| &frames[n]);
@@ -847,5 +856,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_caption_and_a_clip_starting_at_the_same_time_start_on_the_same_frame() {
+        // 1.234 s at 30 fps is frame 37.02: both start on frame 37.
+        let mut p = captions_only(&[(1.234, 2.0)]);
+        p.assets.push(
+            serde_json::from_value(json!({"id": "a_img", "kind": "image", "path": "still.png"}))
+                .unwrap(),
+        );
+        p.tracks.insert(
+            0,
+            serde_json::from_value(json!({"id": "t_v", "kind": "video", "clips": [
+                {"id": "c_1", "asset": "a_img", "start": 1.234, "duration": 1.0}
+            ]}))
+            .unwrap(),
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let cut = plan
+            .segments
+            .iter()
+            .find(|s| s.clip.is_some())
+            .map(|s| s.from)
+            .unwrap();
+        assert_eq!(cut, 37);
+        // Composed from the background alone: only the caption tells the frames apart.
+        let frames = compose(&plan);
+        let caption = (0..frames.len())
+            .find(|&n| !Arc::ptr_eq(&frames[n], &frames[0]))
+            .unwrap();
+        assert_eq!(caption as u64, cut);
     }
 }

@@ -143,7 +143,7 @@ A 20-second talking-head clip with music, a title, and generated subtitles.
 
 ### Time
 
-- All times are **seconds as numbers** (`7.8`). The renderer snaps them to the nearest frame of `settings.fps`.
+- All times are **seconds as numbers** (`7.8`). The renderer snaps them to the nearest frame of `settings.fps`, clips and captions alike: each shows from frame `round(start × fps)` up to, not including, `round(end × fps)`, so a cut and a caption at the same time land on the same frame.
 - `start`: where a clip begins on the timeline.
 - `in` / `out`: the part of the source asset that is used. The clip's length on the timeline is `out - in`.
 - Text clips and captions have no source, so they use `start` + `duration` (text) or `start` + `end` (captions).

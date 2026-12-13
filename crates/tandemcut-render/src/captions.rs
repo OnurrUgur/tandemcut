@@ -5,14 +5,13 @@
 //! libass [`Library`], renderers and tracks are made on the thread that composes, because libass
 //! takes one thread per library.
 //!
-//! **The scripts count frames, not seconds.** A caption shows from the first frame whose time is
-//! at or after its start, up to the first frame at or after its end, as a clip would if its times
-//! were frames. ASS times are centiseconds, too coarse to say that at every frame rate: at 30 fps
-//! a start of 1.234 s rounds to 1.23 s, before frame 37 (1.2333 s), so the caption would show a
-//! frame early. So the scripts drawn here say "frame 37" as 0.37 s, one centisecond per frame of
-//! the timeline, and frame `k` is drawn at `k` centiseconds (see [`Overlay::frame`]). Every
-//! frame rate is exact that way, and `--range` needs nothing of its own, since the frames are
-//! counted from 0 on the timeline. The scripts have no timed effects (fades, moves, karaoke); if
+//! **The scripts count frames, not seconds.** A caption is on the frame grid as a clip is: it
+//! shows on frames `round(start × fps)` to `round(end × fps) − 1` ([`frame_of`]), so a caption and
+//! a cut at the same time land on the same frame. ASS times are centiseconds, too coarse to say
+//! that at every frame rate: at 120 fps a frame is shorter than one. So the scripts drawn here
+//! say "frame 37" as 0.37 s, one centisecond per frame of the timeline, and frame `k` is drawn at
+//! `k` centiseconds (see [`Overlay::frame`]). Every frame rate is exact that way, and `--range`
+//! needs nothing of its own, since the frames are counted from 0 on the timeline. The scripts have no timed effects (fades, moves, karaoke); if
 //! they gain some, these would run at the wrong speed here. Exported `.ass` files keep seconds.
 
 use std::path::{Path, PathBuf};
@@ -21,6 +20,8 @@ use std::sync::Arc;
 use tandemcut_ass::{Fonts, Library, Nv12, Renderer, Track, blend_nv12, font_name};
 use tandemcut_core::{AssetKind, Project, Track as Timeline, TrackKind};
 use tandemcut_media::{Error, PixelFormat, VideoFrame};
+
+use crate::render::frame_of;
 
 /// The subtitle tracks to draw, as libass scripts.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -96,10 +97,9 @@ impl Subtitles {
     }
 }
 
-/// The frame `seconds` shows from at `fps`: the first whose time is at or after it, never
-/// before frame 0. A time a hair past a frame's, as `1.1 * 30` comes out, counts as that frame.
-pub(crate) fn frame_at(seconds: f64, fps: f64) -> i64 {
-    ((seconds * fps - 1e-6).ceil() as i64).max(0)
+/// The frame of `seconds` at `fps`, as for clips ([`frame_of`]), never before frame 0.
+fn frame_at(seconds: f64, fps: f64) -> i64 {
+    frame_of(seconds, fps).max(0)
 }
 
 /// `track` with every caption and word time turned to its frame (see [`frame_at`]), written as
@@ -278,7 +278,7 @@ mod tests {
         }
         // Read once, though two tracks use it.
         assert_eq!(subtitles.fonts, [dejavu()]);
-        // Frame 128 at 30 fps, the first at or after 4.25 s.
+        // Frame 128 at 30 fps: 4.25 s is frame 127.5, which rounds up.
         assert_eq!(subtitles.end, 128.0 / 30.0);
         assert!(
             subtitles.scripts[1].contains("Dialogue: 0,0:00:00.90,0:00:01.28,"),

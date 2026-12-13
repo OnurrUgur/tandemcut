@@ -12,10 +12,10 @@ The captions of every subtitle track are burned in after composition (#16): each
 libass script (`tandemcut_core::caption::to_ass`) and is drawn with `tandemcut-ass` on the compose
 thread. A track's font asset is found by the name inside the file (its full name, such as
 `Inter Bold`); a font no one has falls back to the computer's default. A frame with no caption
-goes on as it is, and a frame that shows again under the same captions is drawn once. A caption
-shows from the first frame at or after its start up to the first frame at or after its end, at
-any frame rate: the scripts drawn here count one centisecond per frame, since ASS centiseconds
-are too coarse to land between frames (an exported `.ass` keeps seconds).
+goes on as it is, and a frame that shows again under the same captions is drawn once. Captions are
+on the same frame grid as clips, at any frame rate: each shows from frame `round(start × fps)` up
+to, not including, `round(end × fps)`. The scripts drawn here count one centisecond per frame,
+since ASS centiseconds are too coarse to land between frames (an exported `.ass` keeps seconds).
 
 The benchmark D10 asks for, 10 minutes of 1080p with 20 cuts and a caption every two seconds,
 checks every frame and prints speed, memory and CPU:
