@@ -82,6 +82,8 @@ fn a_download_with_the_right_hash_is_kept_and_reports_rising_progress() {
     let m = model();
     let mut seen = Vec::new();
     let path = models::download(&dir, &m, &Fake::new(BODY), &mut |b| seen.push(b)).unwrap();
+    assert_eq!(path.model(), &m);
+    let path = path.path().to_path_buf();
     assert_eq!(path, dir.join(m.file));
     assert_eq!(std::fs::read(&path).unwrap(), BODY);
     assert_eq!(files(&dir), [m.file]);
@@ -145,7 +147,10 @@ fn ensure_downloads_only_once() {
 fn verify_catches_a_file_changed_on_disk() {
     let dir = scratch("verify");
     let m = model();
-    let path = models::download(&dir, &m, &Fake::new(BODY), &mut |_| {}).unwrap();
+    let path = models::download(&dir, &m, &Fake::new(BODY), &mut |_| {})
+        .unwrap()
+        .path()
+        .to_path_buf();
     std::fs::write(&path, b"changed on disk").unwrap();
     assert!(!models::verify(&path, &m).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
@@ -233,5 +238,21 @@ fn a_download_cleans_up_after_one_that_was_killed() {
     std::fs::write(dir.join("ggml-tiny-test.bin.part-4000000000"), b"half").unwrap();
     models::download(&dir, &model(), &Fake::new(BODY), &mut |_| {}).unwrap();
     assert_eq!(files(&dir), ["ggml-tiny-test.bin"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_outside_the_cache_is_checked_before_it_counts_as_the_model() {
+    let dir = scratch("outside");
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = dir.join("mine.bin");
+    std::fs::write(&good, BODY).unwrap();
+    let checked = models::CheckedModel::verify(&model(), &good).unwrap();
+    assert_eq!(checked.path(), good);
+    assert_eq!(checked.model(), &model());
+    let cut = dir.join("cut.bin");
+    std::fs::write(&cut, &BODY[..10]).unwrap();
+    let err = models::CheckedModel::verify(&model(), &cut).unwrap_err();
+    assert!(matches!(err, Error::HashMismatch { .. }), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

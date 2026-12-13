@@ -131,9 +131,50 @@ pub fn path_in(dir: &Path, model: &Model) -> Option<PathBuf> {
 
 /// Whether the file at `path` has `model`'s pinned hash. Reads the whole file.
 pub fn verify(path: &Path, model: &Model) -> io::Result<bool> {
+    Ok(hash_file(path)? == model.sha256)
+}
+
+fn hash_file(path: &Path) -> io::Result<String> {
     let mut hash = Sha256::new();
     io::copy(&mut std::fs::File::open(path)?, &mut HashWriter(&mut hash))?;
-    Ok(hex(hash) == model.sha256)
+    Ok(hex(hash))
+}
+
+/// A model file known to be `model`'s: it came out of [`ensure`] or [`download`], which only
+/// name checked files, or [`CheckedModel::verify`] hashed it. The engine loads only these,
+/// because whisper.cpp aborts the whole process on some broken or mismatched files instead of
+/// returning an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedModel {
+    model: Model,
+    path: PathBuf,
+}
+
+impl CheckedModel {
+    /// Hashes the file at `path` and returns it as `model` only if it matches (reads the whole
+    /// file). For a file outside the cache folder; the cache's files come from [`ensure`].
+    pub fn verify(model: &Model, path: &Path) -> Result<CheckedModel, Error> {
+        let found = hash_file(path)?;
+        if found != model.sha256 {
+            return Err(Error::HashMismatch {
+                file: model.file,
+                expected: model.sha256,
+                found,
+            });
+        }
+        Ok(CheckedModel {
+            model: *model,
+            path: path.to_owned(),
+        })
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Fetches a URL's bytes. The real one runs `curl`; tests use a fake.
@@ -224,17 +265,21 @@ impl Source for Curl {
     }
 }
 
-/// Makes sure `model` is in `dir` and returns its path. A file already there is kept as it is;
-/// otherwise it is fetched into a temporary file beside it, hashed on the way, and renamed only
-/// when the hash matches. `progress` gets the bytes written so far, rising.
+/// Makes sure `model` is in `dir` and returns it. A file already there is kept as it is (only a
+/// checked file gets that name); otherwise it is fetched into a temporary file beside it, hashed
+/// on the way, and renamed only when the hash matches. `progress` gets the bytes written so
+/// far, rising.
 pub fn ensure(
     dir: &Path,
     model: &Model,
     source: &dyn Source,
     progress: &mut dyn FnMut(u64),
-) -> Result<PathBuf, Error> {
+) -> Result<CheckedModel, Error> {
     if let Some(path) = path_in(dir, model) {
-        return Ok(path);
+        return Ok(CheckedModel {
+            model: *model,
+            path,
+        });
     }
     download(dir, model, source, progress)
 }
@@ -245,7 +290,7 @@ pub fn download(
     model: &Model,
     source: &dyn Source,
     progress: &mut dyn FnMut(u64),
-) -> Result<PathBuf, Error> {
+) -> Result<CheckedModel, Error> {
     std::fs::create_dir_all(dir)?;
     remove_stale_parts(dir, model, &process_alive)?;
     let target = dir.join(model.file);
@@ -270,7 +315,10 @@ pub fn download(
             });
         }
         std::fs::rename(&part, &target)?;
-        Ok(target.clone())
+        Ok(CheckedModel {
+            model: *model,
+            path: target.clone(),
+        })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&part);

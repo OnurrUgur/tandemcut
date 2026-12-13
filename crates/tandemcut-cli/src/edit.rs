@@ -3,7 +3,7 @@
 //! [`Session`], so it is locked, checked, logged and undoable like any other change.
 //!
 //! Exit codes are part of the interface: 0 ok, 1 invalid input, 2 validation failed, 3 conflict,
-//! 4 locked track.
+//! 4 locked track (5, a failed model download, is `tandemcut models`' own).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
