@@ -3,7 +3,9 @@
 //! valid JSON that is not a request with no `id` at all, which a strict client may drop (#77).
 //! Here every complete line is parsed first. One that does not parse gets a JSON-RPC parse
 //! error (`-32700`) that names the problem; valid JSON that is not a request or a response gets
-//! an Invalid Request error (`-32600`); every other line goes on to `rmcp` unchanged.
+//! an Invalid Request error (`-32600`); every other line goes on to `rmcp` unchanged. On the
+//! way out, an error reply from `rmcp` that has no `id` gets `"id": null`, so every error the
+//! client sees carries one, whatever shape `rmcp` rejected (#77).
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -67,7 +69,7 @@ pub(crate) async fn screen(
 }
 
 /// Copies `server`'s output to `replies` one whole line at a time, so a parse error can never
-/// land inside one of its lines.
+/// land inside one of its lines, and gives each error reply without an `id` a null one.
 pub(crate) async fn lines_of(
     server: impl AsyncRead + Unpin,
     replies: Sender<Vec<u8>>,
@@ -78,10 +80,42 @@ pub(crate) async fn lines_of(
         if server.read_until(b'\n', &mut line).await? == 0 {
             return Ok(());
         }
-        if replies.send(line).await.is_err() {
+        if replies.send(with_id(line)).await.is_err() {
             return Ok(());
         }
     }
+}
+
+/// `line` with `"id": null` added when it is an error reply with no `id` key, and unchanged
+/// otherwise. JSON-RPC requires the key on every response; `rmcp` leaves it out when it can't
+/// read the request's id, and a strict client may then drop the reply (#77). Patching every
+/// such reply here covers each shape `rmcp` rejects, rather than this layer guessing them.
+/// Only lines that mention `"error"` are parsed, so large tool results go through untouched.
+pub(crate) fn with_id(line: Vec<u8>) -> Vec<u8> {
+    if !line.windows(7).any(|w| w == b"\"error\"") {
+        return line;
+    }
+    let needs_id = matches!(
+        serde_json::from_slice::<Value>(&line),
+        Ok(Value::Object(ref reply)) if reply.contains_key("error") && !reply.contains_key("id")
+    );
+    let open = line.iter().position(|b| *b == b'{');
+    let Some(open) = open.filter(|_| needs_id) else {
+        return line;
+    };
+    let mut patched = Vec::with_capacity(line.len() + 10);
+    patched.extend_from_slice(&line[..=open]);
+    patched.extend_from_slice(b"\"id\":null");
+    let rest = &line[open + 1..];
+    if !rest
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'}')
+    {
+        patched.push(b',');
+    }
+    patched.extend_from_slice(rest);
+    patched
 }
 
 /// The error this layer answers `line` with, a line with its newline, or None when the line
@@ -273,6 +307,29 @@ mod tests {
         assert_eq!(r["id"], Value::Null);
         let r = reply(r#"{"a":"\"id\":9","id":3,"x":NaN}"#);
         assert_eq!(r["id"], json!(3));
+    }
+
+    #[test]
+    fn an_error_reply_without_an_id_gets_a_null_one() {
+        let patched = with_id(b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600}}\n".to_vec());
+        assert!(patched.ends_with(b"\n"));
+        let r: Value = serde_json::from_slice(&patched).unwrap();
+        assert_eq!(r.get("id"), Some(&Value::Null));
+        assert_eq!(r["error"]["code"], json!(-32600));
+        for line in [
+            &b"{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{}}\n"[..],
+            b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"text\":\"\\\"error\\\"\"}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"result\":{\"error\":1}}\n",
+        ] {
+            assert_eq!(
+                with_id(line.to_vec()),
+                line,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
     }
 
     #[test]

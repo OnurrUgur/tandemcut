@@ -156,6 +156,28 @@ async fn valid_json_that_is_not_a_request_gets_one_invalid_request_reply_with_an
         assert_eq!(reply.get("id"), Some(&id), "{line}: {reply}");
     }
 
+    // Objects that look like messages but are malformed go on to `rmcp`, which rejects them;
+    // its reply gets `"id": null` on the way out when it has none.
+    for line in [
+        r#"{"jsonrpc":"2.0","id":9,"method":5}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":null}"#,
+        r#"{"id":9,"method":"ping"}"#,
+        r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":2.5,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"ping","params":"x"}"#,
+        r#"{"jsonrpc":"2.0","result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"ping","result":{}}"#,
+    ] {
+        client_out
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = next().await;
+        assert!(reply.get("error").is_some(), "{line}: {reply}");
+        assert!(reply.get("id").is_some(), "{line}: {reply}");
+    }
+
     // The next request is still answered, and it is the next line out: nothing else came back
     // for the lines above.
     client_out
