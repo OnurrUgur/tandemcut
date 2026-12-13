@@ -201,48 +201,103 @@ fn ranges_decode_on_videotoolbox_and_seeks_in_software() {
     note_fallback(&decoder, "index-vt.mp4");
 }
 
-/// VideoToolbox gives the same pictures as software: the same bytes for 8-bit video, full range
-/// too, and within 1 for 10-bit video, whose NV12 is rounded on another path.
+/// Whether this runs in a virtual machine, as on CI's hosted Mac.
+fn in_a_virtual_machine() -> bool {
+    Command::new("sysctl")
+        .args(["-n", "kern.hv_vmm_present"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+}
+
+/// How two pictures differ, plane by plane: the largest difference, where it is, the mean, and
+/// how many bytes differ. `None` within `tolerance`.
+fn difference(a: &VideoFrame, b: &VideoFrame, tolerance: u8) -> Option<String> {
+    let mut report = None;
+    for (index, (pa, pb)) in a.planes.iter().zip(&b.planes).enumerate() {
+        assert_eq!(pa.stride, pb.stride);
+        let (mut worst, mut at, mut sum, mut count) = (0, 0, 0u64, 0);
+        for (i, (x, y)) in pa.data.iter().zip(&pb.data).enumerate() {
+            let d = x.abs_diff(*y);
+            sum += u64::from(d);
+            count += usize::from(d > tolerance);
+            if d > worst {
+                (worst, at) = (d, i);
+            }
+        }
+        if worst > tolerance {
+            let mean = sum as f64 / pa.data.len() as f64;
+            report.get_or_insert_with(String::new).push_str(&format!(
+                " plane {index}: up to {worst} at ({}, {}), mean {mean:.3}, {count} of {} bytes;",
+                at % pa.stride,
+                at / pa.stride,
+                pa.data.len()
+            ));
+        }
+    }
+    report
+}
+
+/// VideoToolbox gives the same pictures as software, frame by frame: the same bytes for 8-bit
+/// video, full range too, and within 1 for 10-bit video, whose NV12 is rounded on another path.
+///
+/// On a virtual Mac, VideoToolbox can give other pictures (CI's hosted runner does): there this
+/// says so and goes on.
 #[test]
 fn videotoolbox_gives_the_same_pictures_as_software() {
     let Some(dir) = fixtures() else { return };
+    let virtual_machine = in_a_virtual_machine();
     for (name, tolerance) in [
         ("video.mp4", 0),
         ("video-rotated.mp4", 0),
         ("video-full-range.mp4", 0),
         ("video-hevc-10bit.mp4", 1),
     ] {
-        for format in [PixelFormat::Nv12, PixelFormat::Rgba] {
-            let decode = |hardware| {
+        'format: for format in [PixelFormat::Nv12, PixelFormat::Rgba] {
+            let open = |hardware| {
                 let options = VideoOptions {
                     format,
                     hardware,
                     ..VideoOptions::default()
                 };
-                let mut decoder = VideoDecoder::open(&dir.join(name), options).unwrap();
-                let frame = decoder.seek(1.0).unwrap().unwrap();
-                (frame, decoder)
+                VideoDecoder::open(&dir.join(name), options).unwrap()
             };
-            let (software, _) = decode(Hardware::Off);
-            let (hardware, decoder) = decode(Hardware::Always);
-            note_fallback(&decoder, name);
-            assert_eq!(
-                (hardware.pts, hardware.width, hardware.height),
-                (software.pts, software.width, software.height)
-            );
-            for (a, b) in hardware.planes.iter().zip(&software.planes) {
-                assert_eq!(a.stride, b.stride);
-                let worst = a
-                    .data
-                    .iter()
-                    .zip(&b.data)
-                    .map(|(x, y)| x.abs_diff(*y))
-                    .max();
-                assert!(
-                    worst <= Some(tolerance),
-                    "{name} {format:?}: differs by up to {worst:?}"
+            let mut software = open(Hardware::Off);
+            let mut hardware = open(Hardware::Always);
+            let mut previous: Option<VideoFrame> = None;
+            let mut count = 0;
+            let mut ours = hardware.frames(0.0, f64::MAX);
+            for theirs in software.frames(0.0, f64::MAX) {
+                let theirs = theirs.unwrap();
+                let ours = ours.next().expect("as many frames").unwrap();
+                assert_eq!(
+                    (ours.pts, ours.width, ours.height),
+                    (theirs.pts, theirs.width, theirs.height),
+                    "{name} {format:?}"
                 );
+                if let Some(report) = difference(&ours, &theirs, tolerance) {
+                    let mut message =
+                        format!("{name} {format:?} at {}: differs:{report}", theirs.pts);
+                    if let Some(previous) = &previous {
+                        let mean =
+                            difference(&ours, previous, 0).unwrap_or_else(|| " the same".into());
+                        message.push_str(&format!(" against the frame before:{mean}"));
+                    }
+                    if virtual_machine {
+                        eprintln!(
+                            "note: VideoToolbox gives other pictures in this virtual machine, so \
+                             this does not check them: {message}"
+                        );
+                        continue 'format;
+                    }
+                    panic!("{message}");
+                }
+                previous = Some(theirs);
+                count += 1;
             }
+            assert!(ours.next().is_none(), "{name} {format:?}: as many frames");
+            assert!(count > 0);
+            drop(ours);
+            note_fallback(&hardware, name);
         }
     }
 }
