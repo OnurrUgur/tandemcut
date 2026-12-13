@@ -416,6 +416,19 @@ fn path_rules() {
         "tracks.t_subs.caption",
         "tracks.t_subs.captions@2..5"
     ));
+    // Two ranges on one track overlap when they share a moment; touching ranges do not.
+    assert!(ops::paths_overlap(
+        "tracks.t_subs.captions@2.5..4.5",
+        "tracks.t_subs.captions@1.5..3.2"
+    ));
+    assert!(!ops::paths_overlap(
+        "tracks.t_subs.captions@1.5..3",
+        "tracks.t_subs.captions@3..4"
+    ));
+    assert!(!ops::paths_overlap(
+        "tracks.t_subs.captions@1..5",
+        "tracks.t_other.captions@1..5"
+    ));
     assert!(ops::same_value(&json!(1), &json!(1.0)));
     assert!(ops::same_value(
         &json!({"a": [1, 2.5]}),
@@ -602,6 +615,8 @@ fn a_ranged_replace_refuses_captions_outside_the_range_and_bad_ranges() {
         // An empty or backwards range.
         json!({"track": "t_subs", "from": 4, "to": 4, "captions": []}),
         json!({"track": "t_subs", "from": 4, "to": 2, "captions": []}),
+        json!({"track": "t_subs", "from": -5, "to": 0.5, "captions": null}),
+        json!({"track": "t_subs", "from": -5, "to": -1, "captions": []}),
     ];
     for args in refused {
         let mut after = v.clone();

@@ -141,7 +141,8 @@ pub enum Op {
     ///
     /// With `from` and `to`, only the captions that start in `[from, to)` are replaced and the
     /// new ones must start there too, so re-transcribing one clip leaves the rest of the track,
-    /// and edits to it, alone (#15). `null` then removes those captions, and the list once empty.
+    /// and edits to it, alone (#15). `null` then removes only those captions, and the list once
+    /// empty. Times are never negative, so `from` must be 0 or more.
     ReplaceCaptions {
         track: String,
         captions: Value,
@@ -987,8 +988,16 @@ pub fn pointer_to_path(root: &Value, pointer: &str) -> Option<String> {
 }
 
 /// Whether two `pre` paths overlap: the same path, or one is the whole thing the other is part of
-/// (`tracks.t_subs.captions` holds `tracks.t_subs.captions@2..5`).
+/// (`tracks.t_subs.captions` holds `tracks.t_subs.captions@2..5`). Two caption ranges on the same
+/// track overlap when they share a moment, so `[1.5, 3)` and `[3, 4)` do not.
 pub fn paths_overlap(a: &str, b: &str) -> bool {
+    if let (Some((a_list, a_range)), Some((b_list, b_range))) =
+        (a.split_once('@'), b.split_once('@'))
+        && a_list == b_list
+        && let (Some(a), Some(b)) = (CaptionRange::parse(a_range), CaptionRange::parse(b_range))
+    {
+        return a.from < b.to && b.from < a.to;
+    }
     let part = |rest: &str| rest.starts_with('.') || rest.starts_with('@');
     a == b || a.strip_prefix(b).is_some_and(part) || b.strip_prefix(a).is_some_and(part)
 }
@@ -1061,12 +1070,12 @@ impl CaptionRange {
 fn caption_range(from: Option<f64>, to: Option<f64>) -> R<Option<CaptionRange>> {
     match (from, to) {
         (None, None) => Ok(None),
-        (Some(from), Some(to)) if from.is_finite() && to.is_finite() && from < to => {
+        (Some(from), Some(to)) if from >= 0.0 && to.is_finite() && from < to => {
             Ok(Some(CaptionRange { from, to }))
         }
         (Some(_), Some(_)) => Err(OpError::new(
             "BAD_ARGS",
-            "from must be less than to, and both finite",
+            "from must be 0 or more and less than to, and both finite",
         )),
         _ => Err(OpError::new(
             "BAD_ARGS",

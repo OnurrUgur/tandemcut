@@ -1112,6 +1112,12 @@ fn a_ranged_caption_replace_conflicts_only_inside_its_range() {
                 {"id": "s_n", "start": 3.2, "end": 3.8, "text": "theirs"}}}),
             "add_caption",
         ),
+        (
+            "ranged-overlapping-range",
+            json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 3, "to": 4.5,
+                "captions": [{"id": "s_m", "start": 3.2, "end": 3.8, "text": "theirs"}]}}),
+            "replace_captions",
+        ),
     ] {
         let (_, _dir, result) = run(name, theirs);
         match result {
