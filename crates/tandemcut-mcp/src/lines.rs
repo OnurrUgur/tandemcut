@@ -1,7 +1,11 @@
 //! The line layer between the client and `rmcp` (#68). `rmcp` drops a line that is not valid
-//! JSON without a word, so a client that sent one waits until it times out. Here every complete
-//! line is parsed first; one that does not parse gets a JSON-RPC parse error (`-32700`) that
-//! names the problem, and every other line goes on to `rmcp` unchanged.
+//! JSON without a word, so a client that sent one waits until it times out, and it answers
+//! valid JSON that is not a request with no `id` at all, which a strict client may drop (#77).
+//! Here every complete line is parsed first. One that does not parse gets a JSON-RPC parse
+//! error (`-32700`) that names the problem; valid JSON that is not a request or a response gets
+//! an Invalid Request error (`-32600`); every other line goes on to `rmcp` unchanged. On the
+//! way out, an error reply from `rmcp` that has no `id` gets `"id": null`, so every error the
+//! client sees carries one, whatever shape `rmcp` rejected (#77).
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -13,8 +17,9 @@ const MAX_LINE: u64 = 16 * 1024 * 1024;
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
-/// Copies `input` to `server` line by line, and sends a parse error to `replies` for each line
-/// that is not valid JSON instead of passing it on. Ends at the end of `input`.
+/// Copies `input` to `server` line by line, and sends an error to `replies` for each line that
+/// is not valid JSON or not a JSON-RPC message, instead of passing it on. Ends at the end of
+/// `input`.
 pub(crate) async fn screen(
     input: impl AsyncRead + Unpin,
     mut server: impl AsyncWrite + Unpin,
@@ -48,7 +53,7 @@ pub(crate) async fn screen(
             server.flush().await?;
             continue;
         }
-        match parse_error(&line) {
+        match refusal(&line) {
             Some(reply) => {
                 // Waits while the queue is full, so a flood of bad lines can't grow memory.
                 if replies.send(reply).await.is_err() {
@@ -64,7 +69,7 @@ pub(crate) async fn screen(
 }
 
 /// Copies `server`'s output to `replies` one whole line at a time, so a parse error can never
-/// land inside one of its lines.
+/// land inside one of its lines, and gives each error reply without an `id` a null one.
 pub(crate) async fn lines_of(
     server: impl AsyncRead + Unpin,
     replies: Sender<Vec<u8>>,
@@ -75,33 +80,97 @@ pub(crate) async fn lines_of(
         if server.read_until(b'\n', &mut line).await? == 0 {
             return Ok(());
         }
-        if replies.send(line).await.is_err() {
+        if replies.send(with_id(line)).await.is_err() {
             return Ok(());
         }
     }
 }
 
-/// The JSON-RPC parse error for `line`, a line with its newline, or None when it is valid JSON
-/// (or empty). Like `rmcp`, a byte-order mark and a carriage return are ignored.
-pub(crate) fn parse_error(line: &[u8]) -> Option<Vec<u8>> {
+/// `line` with `"id": null` added when it is an error reply with no `id` key, and unchanged
+/// otherwise. JSON-RPC requires the key on every response; `rmcp` leaves it out when it can't
+/// read the request's id, and a strict client may then drop the reply (#77). Patching every
+/// such reply here covers each shape `rmcp` rejects, rather than this layer guessing them.
+/// Only lines that mention `"error"` are parsed, so large tool results go through untouched.
+pub(crate) fn with_id(line: Vec<u8>) -> Vec<u8> {
+    if !line.windows(7).any(|w| w == b"\"error\"") {
+        return line;
+    }
+    let needs_id = matches!(
+        serde_json::from_slice::<Value>(&line),
+        Ok(Value::Object(ref reply)) if reply.contains_key("error") && !reply.contains_key("id")
+    );
+    let open = line.iter().position(|b| *b == b'{');
+    let Some(open) = open.filter(|_| needs_id) else {
+        return line;
+    };
+    let mut patched = Vec::with_capacity(line.len() + 10);
+    patched.extend_from_slice(&line[..=open]);
+    patched.extend_from_slice(b"\"id\":null");
+    let rest = &line[open + 1..];
+    if !rest
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'}')
+    {
+        patched.push(b',');
+    }
+    patched.extend_from_slice(rest);
+    patched
+}
+
+/// The error this layer answers `line` with, a line with its newline, or None when the line
+/// goes on to `rmcp`: a request, a notification or a response (or an empty line). A line that
+/// is not valid JSON gets a parse error (`-32700`); valid JSON that is none of those gets an
+/// Invalid Request error (`-32600`) with the message's `id`, or null when it has none (#77).
+/// Like `rmcp`, a byte-order mark and a carriage return are ignored.
+pub(crate) fn refusal(line: &[u8]) -> Option<Vec<u8>> {
     let text = line.strip_suffix(b"\n").unwrap_or(line);
     let text = text.strip_suffix(b"\r").unwrap_or(text);
     let text = text.strip_prefix(UTF8_BOM).unwrap_or(text);
     if text.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
-    let error = serde_json::from_slice::<Value>(text).err()?;
+    let (id, code, message) = match serde_json::from_slice::<Value>(text) {
+        Err(error) => (
+            top_level_id(text),
+            -32700,
+            format!("the request is not valid JSON: {error}"),
+        ),
+        Ok(message) => {
+            let problem = not_a_message(&message)?;
+            let id = match message.get("id") {
+                Some(id @ (Value::Number(_) | Value::String(_))) => id.clone(),
+                _ => Value::Null,
+            };
+            (id, -32600, format!("not a JSON-RPC request: {problem}"))
+        }
+    };
     let reply = json!({
         "jsonrpc": "2.0",
-        "id": top_level_id(text),
-        "error": {
-            "code": -32700,
-            "message": format!("the request is not valid JSON: {error}"),
-        },
+        "id": id,
+        "error": { "code": code, "message": message },
     });
     let mut reply = serde_json::to_vec(&reply).ok()?;
     reply.push(b'\n');
     Some(reply)
+}
+
+/// Why `message` is not a JSON-RPC message, or None when it is one: an object with a `method`
+/// (a request or a notification) or with a `result` or an `error` (the client's answer to a
+/// request from the server). Anything else gets no answer from `rmcp` that a client can match.
+fn not_a_message(message: &Value) -> Option<&'static str> {
+    match message {
+        Value::Object(object)
+            if ["method", "result", "error"]
+                .iter()
+                .any(|key| object.contains_key(*key)) =>
+        {
+            None
+        }
+        Value::Object(_) => Some("it has no \"method\""),
+        Value::Array(_) => Some("batches are not supported (MCP dropped them in 2025-06-18)"),
+        _ => Some("it is not a JSON object"),
+    }
 }
 
 /// The request's `id` when it can still be read from a line that does not parse: a number or a
@@ -179,16 +248,39 @@ mod tests {
     use super::*;
 
     fn reply(line: &str) -> Value {
-        let reply = parse_error(format!("{line}\n").as_bytes()).expect("a parse error");
+        let reply = refusal(format!("{line}\n").as_bytes()).expect("an error");
         serde_json::from_slice(&reply).unwrap()
     }
 
     #[test]
-    fn valid_and_empty_lines_pass() {
-        assert!(parse_error(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n").is_none());
-        assert!(parse_error(b"\xEF\xBB\xBF{\"id\":1}\r\n").is_none());
-        assert!(parse_error(b"\n").is_none());
-        assert!(parse_error(b"  \r\n").is_none());
+    fn messages_and_empty_lines_pass() {
+        assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n").is_none());
+        assert!(refusal(b"\xEF\xBB\xBF{\"method\":\"notifications/initialized\"}\r\n").is_none());
+        assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}\n").is_none());
+        assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{}}\n").is_none());
+        assert!(refusal(b"\n").is_none());
+        assert!(refusal(b"  \r\n").is_none());
+    }
+
+    #[test]
+    fn valid_json_that_is_not_a_message_is_an_invalid_request() {
+        for (line, id) in [
+            ("42", Value::Null),
+            ("null", Value::Null),
+            ("{}", Value::Null),
+            ("[]", Value::Null),
+            (r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, Value::Null),
+            (r#"{"jsonrpc":"2.0","id":7}"#, json!(7)),
+            (r#"{"id":"x","params":{}}"#, json!("x")),
+            (r#"{"id":{"a":1}}"#, Value::Null),
+        ] {
+            let r = reply(line);
+            assert_eq!(r["error"]["code"], json!(-32600), "{line}");
+            assert_eq!(r["id"], id, "{line}");
+            assert!(r.as_object().unwrap().contains_key("id"), "{line}");
+        }
+        let message = reply("[]")["error"]["message"].as_str().unwrap().to_owned();
+        assert!(message.contains("batches"), "{message}");
     }
 
     #[test]
@@ -215,6 +307,29 @@ mod tests {
         assert_eq!(r["id"], Value::Null);
         let r = reply(r#"{"a":"\"id\":9","id":3,"x":NaN}"#);
         assert_eq!(r["id"], json!(3));
+    }
+
+    #[test]
+    fn an_error_reply_without_an_id_gets_a_null_one() {
+        let patched = with_id(b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600}}\n".to_vec());
+        assert!(patched.ends_with(b"\n"));
+        let r: Value = serde_json::from_slice(&patched).unwrap();
+        assert_eq!(r.get("id"), Some(&Value::Null));
+        assert_eq!(r["error"]["code"], json!(-32600));
+        for line in [
+            &b"{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{}}\n"[..],
+            b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"text\":\"\\\"error\\\"\"}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"result\":{\"error\":1}}\n",
+        ] {
+            assert_eq!(
+                with_id(line.to_vec()),
+                line,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
     }
 
     #[test]
