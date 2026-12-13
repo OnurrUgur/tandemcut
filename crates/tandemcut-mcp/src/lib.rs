@@ -11,6 +11,7 @@
 //! Media tools (`add_media`, `transcribe`, `preview_frame`, `contact_sheet`) come with the media
 //! and render crates.
 
+mod lines;
 mod tools;
 
 use std::path::{Path, PathBuf};
@@ -123,11 +124,45 @@ pub fn run_stdio(options: Options) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        let service = Server::new(options).serve(rmcp::transport::stdio()).await?;
+    runtime.block_on(serve(options, tokio::io::stdin(), tokio::io::stdout()))
+}
+
+/// Serves the tools on `input` and `output`, one JSON-RPC message per line, until the client
+/// disconnects. A line that is not valid JSON gets a parse error naming the problem (#68).
+pub async fn serve<R, W>(options: Options, input: R, mut output: W) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let (to_server, server_input) = tokio::io::duplex(1 << 16);
+    let (server_output, from_server) = tokio::io::duplex(1 << 16);
+    // Bounded, so a client that stops reading holds up its own input instead of growing memory.
+    let (replies, mut outgoing) = tokio::sync::mpsc::channel(64);
+    let screen = tokio::spawn(lines::screen(input, to_server, replies.clone()));
+    let lines = tokio::spawn(lines::lines_of(from_server, replies));
+    let writer = tokio::spawn(async move {
+        while let Some(line) = outgoing.recv().await {
+            output.write_all(&line).await?;
+            output.flush().await?;
+        }
+        std::io::Result::Ok(())
+    });
+    let served = async {
+        let service = Server::new(options)
+            .serve((server_input, server_output))
+            .await?;
         service.waiting().await?;
-        Ok(())
-    })
+        anyhow::Ok(())
+    }
+    .await;
+    // The server has stopped: its last lines are written once its output ends, then reading
+    // the client stops too.
+    let _ = lines.await;
+    screen.abort();
+    let _ = writer.await;
+    served
 }
 
 /// The MCP server. Cheap to clone; clones share one session.
