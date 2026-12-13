@@ -240,8 +240,9 @@ impl VideoDecoder {
         }
     }
 
-    /// Whether frames come from VideoToolbox now. Turns false for good when VideoToolbox falls
-    /// back to software, which may only show at the first frame it decodes.
+    /// Whether frames come from VideoToolbox now (with [`Hardware::Ranges`], not after a seek).
+    /// Turns false for good when VideoToolbox falls back to software, which may only show at the
+    /// first frame it decodes.
     pub fn hardware(&self) -> bool {
         self.on_hardware
     }
