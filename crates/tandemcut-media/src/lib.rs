@@ -6,12 +6,14 @@
 mod decode;
 mod log;
 mod probe;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
 
 use std::sync::OnceLock;
 
 pub use decode::{
-    AudioBlock, AudioDecoder, Frames, PixelFormat, Plane, VideoDecoder, VideoFrame, VideoOptions,
-    default_threads,
+    AudioBlock, AudioDecoder, Frames, Hardware, PixelFormat, Plane, VideoDecoder, VideoFrame,
+    VideoOptions, default_threads,
 };
 /// The FFmpeg bindings, for the rest of this crate and for spikes. Other crates use this
 /// crate's own API, not FFmpeg directly.

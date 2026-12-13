@@ -8,3 +8,9 @@ Development links Homebrew's FFmpeg (`brew install ffmpeg pkg-config`). Releases
 scripts/build-ffmpeg-lgpl.sh
 PKG_CONFIG_PATH="$PWD/vendor/ffmpeg/9.1/lib/pkgconfig" cargo test --release -p tandemcut-media
 ```
+
+Video decodes in software by default; `VideoOptions::hardware` turns on VideoToolbox, with a fallback to software wherever it cannot decode. To compare their speed on a Mac:
+
+```sh
+cargo run --release -p tandemcut-media --example decode_speed [FILE ...]
+```

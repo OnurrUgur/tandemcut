@@ -1,6 +1,10 @@
 //! Frame-accurate decoding (#10) on the fixtures `scripts/make-test-media.sh` makes. In the
 //! `index*` fixtures every pixel's luma is 16 + 2 × the frame's index, so a test can tell which
 //! frame it got. Without the `ffmpeg` command these tests say so and pass.
+//!
+//! The VideoToolbox tests (macOS) pass wherever they run: without a VideoToolbox device the decoder
+//! falls back to software, and they say so. Set `TANDEMCUT_REQUIRE_VIDEOTOOLBOX=1` to make them
+//! fail instead, on a Mac known to have one.
 
 mod common;
 
@@ -9,7 +13,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use common::fixtures;
-use tandemcut_media::{AudioDecoder, PixelFormat, VideoDecoder, VideoFrame, VideoOptions};
+use tandemcut_media::{
+    AudioDecoder, Hardware, PixelFormat, VideoDecoder, VideoFrame, VideoOptions,
+};
 
 const FPS: f64 = 30.0;
 const FRAMES: i64 = 120;
@@ -19,6 +25,33 @@ fn nv12() -> VideoOptions {
         format: PixelFormat::Nv12,
         ..VideoOptions::default()
     }
+}
+
+fn on(hardware: Hardware) -> VideoOptions {
+    VideoOptions { hardware, ..nv12() }
+}
+
+/// Says when VideoToolbox did not decode `name`, where a test meant it to: the frames came from
+/// the software fallback. Fails instead with `TANDEMCUT_REQUIRE_VIDEOTOOLBOX` set.
+fn note_fallback(decoder: &VideoDecoder, name: &str) {
+    if decoder.hardware() {
+        return;
+    }
+    let message = format!(
+        "VideoToolbox did not decode {name} here (no VideoToolbox device?), so this checked the \
+         software fallback instead"
+    );
+    if std::env::var_os("TANDEMCUT_REQUIRE_VIDEOTOOLBOX").is_some() {
+        panic!("{message}");
+    }
+    note(&message);
+}
+
+/// Prints a note that shows when the test passes too: the test harness keeps what `eprintln!`
+/// prints to itself unless the test fails.
+fn note(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "note: {message}");
 }
 
 /// The frame index the luma of a frame encodes.
@@ -47,9 +80,15 @@ impl Lcg {
 }
 
 /// Seeks to 1 000 random times, some before the start and after the end, and checks each frame.
-fn seek_randomly(name: &str, kept: impl Fn(i64) -> bool, size: (u32, u32)) {
-    let Some(dir) = fixtures() else { return };
-    let mut decoder = VideoDecoder::open(&dir.join(name), nv12()).unwrap();
+/// Returns the decoder, or `None` without fixtures.
+fn seek_randomly(
+    name: &str,
+    kept: impl Fn(i64) -> bool,
+    size: (u32, u32),
+    hardware: Hardware,
+) -> Option<VideoDecoder> {
+    let dir = fixtures()?;
+    let mut decoder = VideoDecoder::open(&dir.join(name), on(hardware)).unwrap();
     assert_eq!(decoder.size(), size);
     let mut random = Lcg(9);
     let mut checked = 0;
@@ -79,21 +118,341 @@ fn seek_randomly(name: &str, kept: impl Fn(i64) -> bool, size: (u32, u32)) {
         );
         checked += 1;
     }
+    Some(decoder)
+}
+
+/// [`seek_randomly`] on VideoToolbox.
+fn seek_randomly_on_videotoolbox(name: &str, kept: impl Fn(i64) -> bool, size: (u32, u32)) {
+    if let Some(decoder) = seek_randomly(name, kept, size, Hardware::Always) {
+        note_fallback(&decoder, name);
+    }
 }
 
 #[test]
 fn seeking_finds_the_frame_showing_at_any_time() {
-    seek_randomly("index.mp4", |_| true, (64, 48));
+    seek_randomly("index.mp4", |_| true, (64, 48), Hardware::Off);
+    seek_randomly("index-vt.mp4", |_| true, (128, 96), Hardware::Off);
+    seek_randomly("index-vt-open-gop.mp4", |_| true, (128, 96), Hardware::Off);
 }
 
 #[test]
 fn seeking_works_on_a_variable_frame_rate() {
-    seek_randomly("index-vfr.mp4", kept_in_vfr, (64, 48));
+    seek_randomly("index-vfr.mp4", kept_in_vfr, (64, 48), Hardware::Off);
+    seek_randomly("index-vt-vfr.mp4", kept_in_vfr, (128, 96), Hardware::Off);
 }
 
 #[test]
 fn seeking_works_on_a_rotated_video() {
-    seek_randomly("index-rotated.mp4", |_| true, (48, 64));
+    seek_randomly("index-rotated.mp4", |_| true, (48, 64), Hardware::Off);
+    seek_randomly("index-vt-rotated.mp4", |_| true, (96, 128), Hardware::Off);
+}
+
+#[test]
+fn seeking_on_videotoolbox_finds_the_frame_showing_at_any_time() {
+    seek_randomly_on_videotoolbox("index-vt.mp4", |_| true, (128, 96));
+    seek_randomly_on_videotoolbox("index-vt-hevc.mp4", |_| true, (128, 96));
+    seek_randomly_on_videotoolbox("index-vt-open-gop.mp4", |_| true, (128, 96));
+}
+
+#[test]
+fn seeking_on_videotoolbox_works_on_a_variable_frame_rate() {
+    seek_randomly_on_videotoolbox("index-vt-vfr.mp4", kept_in_vfr, (128, 96));
+}
+
+#[test]
+fn seeking_on_videotoolbox_works_on_a_rotated_video() {
+    seek_randomly_on_videotoolbox("index-vt-rotated.mp4", |_| true, (96, 128));
+}
+
+/// A seek leaves out frames that end before its target, by their packet's duration. When a
+/// file's durations are wrong, the frame showing at the target can be one of them: the seek then
+/// runs again without leaving anything out.
+#[test]
+fn a_seek_notices_a_frame_it_left_out() {
+    let Some(dir) = fixtures() else { return };
+    for hardware in [Hardware::Off, Hardware::Always] {
+        let mut decoder = VideoDecoder::open(&dir.join("index-vt.mp4"), on(hardware)).unwrap();
+        decoder.pretend_durations_lie();
+        // Backwards, so that each seek starts again from a keyframe. Mid-frame, so the frames
+        // before the target would all be left out.
+        for n in (0..FRAMES).rev() {
+            let t = (n as f64 + 0.5) / FPS;
+            let frame = decoder.seek(t).unwrap().unwrap();
+            assert_eq!(index(&frame), n, "{hardware:?} at {t}");
+        }
+    }
+}
+
+/// With `Hardware::Ranges`, a seek decodes in software and a range on VideoToolbox, and the two
+/// take turns without losing a frame.
+#[test]
+fn ranges_decode_on_videotoolbox_and_seeks_in_software() {
+    let Some(dir) = fixtures() else { return };
+    let mut decoder = VideoDecoder::open(&dir.join("index-vt.mp4"), on(Hardware::Ranges)).unwrap();
+    let got: Vec<i64> = decoder
+        .frames(1.0, 2.0)
+        .map(|f| index(&f.unwrap()))
+        .collect();
+    assert_eq!(got, (30..60).collect::<Vec<_>>());
+    note_fallback(&decoder, "index-vt.mp4");
+
+    let frame = decoder.seek(2.51).unwrap().unwrap();
+    assert_eq!(index(&frame), 75);
+    assert!(!decoder.hardware(), "a seek decodes in software");
+    assert_eq!(index(&decoder.next_frame().unwrap().unwrap()), 76);
+
+    // A range right after the seek goes back to VideoToolbox.
+    let got: Vec<i64> = decoder
+        .frames(2.6, 3.0)
+        .map(|f| index(&f.unwrap()))
+        .collect();
+    assert_eq!(got, (78..90).collect::<Vec<_>>());
+    note_fallback(&decoder, "index-vt.mp4");
+}
+
+/// Whether this runs in a virtual machine, as on CI's hosted Mac.
+fn in_a_virtual_machine() -> bool {
+    Command::new("sysctl")
+        .args(["-n", "kern.hv_vmm_present"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+}
+
+/// How two pictures differ, plane by plane: the largest difference, where it is, the mean, and
+/// how many bytes differ. `None` within `tolerance`.
+fn difference(a: &VideoFrame, b: &VideoFrame, tolerance: u8) -> Option<String> {
+    let mut report = None;
+    for (index, (pa, pb)) in a.planes.iter().zip(&b.planes).enumerate() {
+        assert_eq!(pa.stride, pb.stride);
+        let (mut worst, mut at, mut sum, mut count) = (0, 0, 0u64, 0);
+        for (i, (x, y)) in pa.data.iter().zip(&pb.data).enumerate() {
+            let d = x.abs_diff(*y);
+            sum += u64::from(d);
+            count += usize::from(d > tolerance);
+            if d > worst {
+                (worst, at) = (d, i);
+            }
+        }
+        if worst > tolerance {
+            let mean = sum as f64 / pa.data.len() as f64;
+            report.get_or_insert_with(String::new).push_str(&format!(
+                " plane {index}: up to {worst} at ({}, {}), mean {mean:.3}, {count} of {} bytes;",
+                at % pa.stride,
+                at / pa.stride,
+                pa.data.len()
+            ));
+        }
+    }
+    report
+}
+
+/// After a seek, VideoToolbox shows no frame it decoded before. In a file with open GOPs, seeking
+/// into the second GOP from some frames of the first showed pictures 29 frames old: here from
+/// each of them, with a seek and with a range.
+#[test]
+fn a_seek_into_an_open_gop_shows_the_right_frame() {
+    let Some(dir) = fixtures() else { return };
+    let name = "index-vt-open-gop.mp4";
+    let at = |n: i64| (n as f64 + 0.5) / FPS;
+    for hardware in [Hardware::Always, Hardware::Ranges] {
+        for from in 0..58 {
+            let mut decoder = VideoDecoder::open(&dir.join(name), on(hardware)).unwrap();
+            for frame in decoder.frames(0.0, at(from)) {
+                frame.unwrap();
+            }
+            // More than 2 s on, so that the decoder seeks rather than decodes on.
+            for to in [from + 61, 119] {
+                let got: Vec<i64> = match hardware {
+                    Hardware::Ranges => decoder
+                        .frames(at(to), at(to) + 0.01)
+                        .map(|f| index(&f.unwrap()))
+                        .collect(),
+                    _ => vec![index(&decoder.seek(at(to)).unwrap().unwrap())],
+                };
+                assert_eq!(got, [to], "{hardware:?} from frame {from}");
+            }
+            note_fallback(&decoder, name);
+        }
+    }
+}
+
+/// With `Hardware::Ranges`, random seeks and ranges on one decoder, in a file with open GOPs:
+/// software and VideoToolbox take turns, and every frame is the right one.
+#[test]
+fn seeks_and_ranges_take_turns_in_any_order() {
+    let Some(dir) = fixtures() else { return };
+    let name = "index-vt-open-gop.mp4";
+    let mut decoder = VideoDecoder::open(&dir.join(name), on(Hardware::Ranges)).unwrap();
+    let near_a_boundary = |t: f64| (t * FPS - (t * FPS).round()).abs() < 0.01;
+    let mut random = Lcg(5);
+    let mut on_hardware = false;
+    for step in 0..1000 {
+        let from = random.next() * 4.0;
+        let to = from + 0.01 + random.next() * 0.5;
+        if near_a_boundary(from) || near_a_boundary(to) {
+            continue;
+        }
+        let first = (from * FPS).floor() as i64;
+        if random.next() < 0.5 {
+            let frame = decoder.seek(from).unwrap().unwrap();
+            assert_eq!(index(&frame), first, "step {step}: seek to {from}");
+        } else {
+            let got: Vec<i64> = decoder
+                .frames(from, to)
+                .map(|f| index(&f.unwrap()))
+                .collect();
+            let end = ((to * FPS).ceil() as i64).min(FRAMES);
+            assert_eq!(
+                got,
+                (first..end).collect::<Vec<_>>(),
+                "step {step}: {from} to {to}"
+            );
+            on_hardware |= decoder.hardware();
+        }
+    }
+    if !on_hardware {
+        note_fallback(&decoder, name);
+    }
+}
+
+/// VideoToolbox gives the same pictures as software, frame by frame and after seeks: the same
+/// bytes for 8-bit video, full range too, and within 1 for 10-bit video, whose NV12 is rounded on
+/// another path.
+///
+/// On a virtual Mac, VideoToolbox can give other pictures (CI's hosted runner did): there this
+/// says how they differ and goes on.
+#[test]
+fn videotoolbox_gives_the_same_pictures_as_software() {
+    let Some(dir) = fixtures() else { return };
+    let virtual_machine = in_a_virtual_machine();
+    for (name, tolerance) in [
+        ("video.mp4", 0),
+        ("video-rotated.mp4", 0),
+        ("video-full-range.mp4", 0),
+        ("video-hevc-10bit.mp4", 1),
+        ("video-hevc-444-full-range.mp4", 0),
+    ] {
+        for format in [PixelFormat::Nv12, PixelFormat::Rgba] {
+            let open = |hardware| {
+                let options = VideoOptions {
+                    format,
+                    hardware,
+                    ..VideoOptions::default()
+                };
+                VideoDecoder::open(&dir.join(name), options).unwrap()
+            };
+            let mut software = open(Hardware::Off);
+            let mut hardware = open(Hardware::Always);
+            match first_difference(&mut software, &mut hardware, tolerance) {
+                None => note_fallback(&hardware, name),
+                Some(how) if virtual_machine => note(&format!(
+                    "VideoToolbox gives other pictures in this virtual machine, so this does not \
+                     check them: {name} {format:?} {how}"
+                )),
+                Some(how) => panic!("{name} {format:?} {how}"),
+            }
+        }
+    }
+}
+
+/// Compares every frame two decoders give, then the frames that a few seeks give (those leave
+/// frames out and open VideoToolbox again). The first difference beyond `tolerance`, in words.
+fn first_difference(
+    software: &mut VideoDecoder,
+    hardware: &mut VideoDecoder,
+    tolerance: u8,
+) -> Option<String> {
+    let mut previous: Option<VideoFrame> = None;
+    let mut ours = hardware.frames(0.0, f64::MAX);
+    for theirs in software.frames(0.0, f64::MAX) {
+        let theirs = theirs.unwrap();
+        let ours = ours.next().expect("as many frames").unwrap();
+        if let Some(how) = compare(&ours, &theirs, previous.as_ref(), tolerance) {
+            return Some(how);
+        }
+        previous = Some(theirs);
+    }
+    assert!(previous.is_some(), "no frames");
+    assert!(ours.next().is_none(), "as many frames");
+    for t in [1.0, 0.5, 1.9] {
+        let theirs = software.seek(t).unwrap().unwrap();
+        let ours = hardware.seek(t).unwrap().unwrap();
+        if let Some(how) = compare(&ours, &theirs, None, tolerance) {
+            return Some(format!("after a seek to {t}, {how}"));
+        }
+    }
+    None
+}
+
+/// How two frames differ beyond `tolerance`, and how the first compares with the frame before
+/// the second.
+fn compare(
+    ours: &VideoFrame,
+    theirs: &VideoFrame,
+    before: Option<&VideoFrame>,
+    tolerance: u8,
+) -> Option<String> {
+    assert_eq!(
+        (ours.pts, ours.width, ours.height),
+        (theirs.pts, theirs.width, theirs.height)
+    );
+    let report = difference(ours, theirs, tolerance)?;
+    let mut how = format!("at {}: differs:{report}", theirs.pts);
+    if let Some(before) = before {
+        let against = difference(ours, before, 0).unwrap_or_else(|| " the same".into());
+        how.push_str(&format!(" against the frame before:{against}"));
+    }
+    Some(how)
+}
+
+/// VideoToolbox refuses index.mp4 (lossless High 4:4:4, 64x48), and a PNG has no VideoToolbox
+/// decoder: both decode in software.
+#[test]
+fn what_videotoolbox_refuses_decodes_in_software() {
+    let Some(dir) = fixtures() else { return };
+    let decoder = seek_randomly("index.mp4", |_| true, (64, 48), Hardware::Always).unwrap();
+    assert!(!decoder.hardware(), "VideoToolbox decoded index.mp4");
+
+    let mut decoder = VideoDecoder::open(&dir.join("image.png"), on(Hardware::Always)).unwrap();
+    assert!(!decoder.hardware(), "no VideoToolbox decoder for PNG");
+    let frame = decoder.seek(0.0).unwrap().unwrap();
+    assert_eq!((frame.width, frame.height), (200, 100));
+}
+
+/// When VideoToolbox fails in the middle of a stream, software carries on from the next frame:
+/// none is lost or repeated.
+#[test]
+fn videotoolbox_failing_mid_stream_falls_back_to_software() {
+    let Some(dir) = fixtures() else { return };
+    let path = dir.join("index-vt.mp4");
+    for fail_after in [0, 1, 29, 30, 45, 119] {
+        let mut decoder = VideoDecoder::open(&path, on(Hardware::Always)).unwrap();
+        decoder.fail_hardware_after(fail_after);
+        let got: Vec<i64> = decoder
+            .frames(0.0, 4.0)
+            .map(|f| index(&f.unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            (0..120).collect::<Vec<_>>(),
+            "failing after {fail_after}"
+        );
+        assert!(!decoder.hardware(), "failing after {fail_after}");
+    }
+
+    // In the middle of a seek, and of a range after a seek.
+    let mut decoder = VideoDecoder::open(&path, on(Hardware::Always)).unwrap();
+    decoder.fail_hardware_after(5);
+    assert_eq!(index(&decoder.seek(3.31).unwrap().unwrap()), 99);
+    let mut decoder = VideoDecoder::open(&path, on(Hardware::Always)).unwrap();
+    assert_eq!(index(&decoder.seek(1.51).unwrap().unwrap()), 45);
+    decoder.fail_hardware_after(3);
+    let got: Vec<i64> = decoder
+        .frames(1.6, 2.2)
+        .map(|f| index(&f.unwrap()))
+        .collect();
+    assert_eq!(got, (48..66).collect::<Vec<_>>());
+    assert!(!decoder.hardware());
 }
 
 #[test]
@@ -147,21 +506,51 @@ fn rgba_is_upright_like_ffmpeg_shows_it() {
     assert_eq!(ours.planes[0].stride, 360 * 4);
 
     // The ffmpeg command turns it upright by itself.
+    let difference = mean_difference_from_ffmpeg(&path, &ours);
+    assert!(difference < 4.0, "mean difference {difference}");
+}
+
+/// How far an RGBA frame at 1 s is from what the `ffmpeg` command makes of it, on average.
+fn mean_difference_from_ffmpeg(path: &Path, ours: &VideoFrame) -> f64 {
     let theirs = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-ss", "1", "-i"])
-        .arg(&path)
+        .arg(path)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .output()
         .unwrap()
         .stdout;
     assert_eq!(theirs.len(), ours.planes[0].data.len());
-    let difference: f64 = theirs
+    theirs
         .iter()
         .zip(&ours.planes[0].data)
         .map(|(a, b)| f64::from(a.abs_diff(*b)))
         .sum::<f64>()
-        / theirs.len() as f64;
-    assert!(difference < 4.0, "mean difference {difference}");
+        / theirs.len() as f64
+}
+
+/// Full-range video shows as the `ffmpeg` command shows it, however the decoder marks the range:
+/// the H.264 decoder as a `yuvj` format, the HEVC decoder in `color_range` alone. 4:4:4 needs no
+/// chroma scaling, so it comes out the same; read as limited range, it was 0.8 off on average.
+#[test]
+fn full_range_video_keeps_its_range() {
+    let Some(dir) = fixtures() else { return };
+    for (name, most) in [
+        ("video-full-range.mp4", 1.0),
+        ("video-hevc-444-full-range.mp4", 0.1),
+    ] {
+        let path = dir.join(name);
+        let options = VideoOptions {
+            format: PixelFormat::Rgba,
+            ..VideoOptions::default()
+        };
+        let ours = VideoDecoder::open(&path, options)
+            .unwrap()
+            .seek(1.0)
+            .unwrap()
+            .unwrap();
+        let difference = mean_difference_from_ffmpeg(&path, &ours);
+        assert!(difference < most, "{name}: mean difference {difference}");
+    }
 }
 
 fn decode_all(decoder: &mut AudioDecoder) -> (f64, Vec<f32>) {
@@ -279,15 +668,17 @@ fn skipped_packets_of_another_stream_are_not_kept() {
     assert!(growth < 15, "memory grew by {growth} MB");
 }
 
-/// Ten minutes of 1080p30 H.264 with sound, decoded through by both decoders: memory must stay
-/// flat. Slow (it first makes the file), so it runs only when asked: `cargo test -p
-/// tandemcut-media --test decode -- --ignored --nocapture`. Prints the decode speed for the PR.
+/// Ten minutes of 1080p30 H.264 with sound, decoded through by both decoders, the video in
+/// software and on VideoToolbox: memory must stay flat. Slow (it first makes the file), so it runs
+/// only when asked: `cargo test --release -p tandemcut-media --test decode -- --ignored
+/// --nocapture`. Prints the decode speed.
 #[test]
 #[ignore = "makes and decodes ten minutes of 1080p; run with --ignored"]
 fn ten_minutes_of_1080p_decode_in_flat_memory() {
     let Some(dir) = fixtures() else { return };
     let path = make_1080p_with_sound(dir, "long-1080p-aac.mp4", 600);
-    measure(&path, PixelFormat::Nv12);
+    measure(&path, PixelFormat::Nv12, Hardware::Off);
+    measure(&path, PixelFormat::Nv12, Hardware::Always);
     let growth = measure_audio(&path);
     assert!(growth < 20, "audio: memory grew by {growth} MB");
 }
@@ -320,11 +711,12 @@ fn measure_audio(path: &Path) -> u64 {
     growth
 }
 
-fn measure(path: &Path, format: PixelFormat) {
+fn measure(path: &Path, format: PixelFormat, hardware: Hardware) {
     let mut decoder = VideoDecoder::open(
         path,
         VideoOptions {
             format,
+            hardware,
             ..VideoOptions::default()
         },
     )
@@ -348,13 +740,20 @@ fn measure(path: &Path, format: PixelFormat) {
     }
     let seconds = started.elapsed().as_secs_f64();
     let growth = peak.saturating_sub(before) / 1024;
+    let decoder_name = if decoder.hardware() {
+        "VideoToolbox".to_owned()
+    } else {
+        format!("software, {} threads", tandemcut_media::default_threads())
+    };
     println!(
-        "{}: {frames} frames to {last:.1} s, {:.0} fps with {} threads (software), memory {} MB at the start, grew {growth} MB",
+        "{}: {frames} frames to {last:.1} s, {:.0} fps ({decoder_name}), memory {} MB at the start, grew {growth} MB",
         path.display(),
         (frames - 31) as f64 / seconds,
-        tandemcut_media::default_threads(),
         before / 1024,
     );
+    if hardware != Hardware::Off {
+        note_fallback(&decoder, "the ten-minute file");
+    }
     assert!(frames >= 17_990, "{frames} frames");
     assert!(growth < 20, "memory grew by {growth} MB");
 }

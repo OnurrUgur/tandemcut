@@ -405,6 +405,23 @@ mod tests {
         }
     }
 
+    /// `VideoDecoder` decodes H.264 and HEVC on VideoToolbox, so the release build must have
+    /// those hardware decoders.
+    #[test]
+    fn the_release_build_decodes_h264_and_hevc_on_videotoolbox() {
+        assert!(SCRIPT.contains("\n    --enable-videotoolbox \\\n"));
+        let hwaccels = script_list("HWACCELS");
+        let decoders = script_list("DECODERS");
+        for codec in ["h264", "hevc"] {
+            assert!(decoders.contains(&codec), "{codec} is not in DECODERS");
+            let hwaccel = format!("{codec}_videotoolbox");
+            assert!(
+                hwaccels.contains(&hwaccel.as_str()),
+                "{hwaccel} is not in the build script's HWACCELS"
+            );
+        }
+    }
+
     /// BUILD.md is the LGPL source offer: its configure line lists what the script enables.
     #[test]
     fn build_md_matches_the_build_script() {
