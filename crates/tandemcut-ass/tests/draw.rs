@@ -3,10 +3,10 @@
 //! below, in floating point. The two must agree within 1 on every sample. On top of that, each
 //! case checks what the picture must show: where the ink is, how many lines, how strong.
 //!
-//! Fonts come from the operating system, so the expected picture is drawn fresh on each machine
-//! and none is committed. `tests/ffmpeg.rs` also compares with FFmpeg where its FFmpeg can.
+//! The font is the committed DejaVu Sans, with system fonts off. `tests/golden.rs` compares the
+//! same kind of frames with goldens FFmpeg drew.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::json;
 use tandemcut_ass::{Fonts, Image, Library, Nv12, Renderer, Track, blend_nv12};
@@ -14,21 +14,13 @@ use tandemcut_ass::{Fonts, Image, Library, Nv12, Renderer, Track, blend_nv12};
 const W: usize = 320;
 const H: usize = 180;
 
-/// Fonts with Turkish letters that come with the operating system, and their family names.
-const FONTS: &[(&str, &str)] = &[
-    (
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "DejaVu Sans",
-    ),
-    ("/System/Library/Fonts/Supplemental/Arial.ttf", "Arial"),
-];
-
+/// The committed font (DejaVu Sans, see `THIRD_PARTY/dejavu`) and its family name. System fonts
+/// stay off in every test, so each machine draws with the same font.
 fn font() -> (PathBuf, &'static str) {
-    FONTS
-        .iter()
-        .find(|(path, _)| Path::new(path).exists())
-        .map(|(path, family)| (PathBuf::from(path), *family))
-        .unwrap_or_else(|| panic!("none of the test fonts is installed: {FONTS:?}"))
+    (
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/DejaVuSans.ttf"),
+        "DejaVu Sans",
+    )
 }
 
 /// A one-event script: `text` from 0 to 5 s in `family` at `size`, centred at (160, 140).
@@ -204,18 +196,10 @@ fn images(ass: &str, ms: i64, fonts: &Fonts<'_>, add_font: bool) -> Vec<Owned> {
         .collect()
 }
 
-/// Draws `ass` at 0 ms with the test font (and system fonts), checks `blend_nv12` against the
+/// Draws `ass` at 0 ms with the test font, checks `blend_nv12` against the
 /// reference, and returns the frame.
 fn draw(name: &str, ass: &str) -> Planes {
-    let found = images(
-        ass,
-        0,
-        &Fonts {
-            system: true,
-            ..Fonts::default()
-        },
-        true,
-    );
+    let found = images(ass, 0, &Fonts::default(), true);
     let under = background();
     let ours = blended(&found, &under);
     let expected = reference(&found, &under);
