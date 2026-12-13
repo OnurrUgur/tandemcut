@@ -261,21 +261,57 @@ fn inked_rows(frame: &Planes) -> Vec<(usize, usize)> {
     runs
 }
 
-/// No sample more than 3 apart, and no more than 0.5 % of samples more than 1 apart (the two
-/// blenders round alpha differently).
-fn assert_close(name: &str, drawn: &Planes, expected: &Planes) {
-    for (plane, a, b) in [
-        ("Y", &drawn.y, &expected.y),
-        ("U", &drawn.u, &expected.u),
-        ("V", &drawn.v, &expected.v),
+/// Within the golden's rows: no sample more than 3 apart, and no more than 0.5 % of those rows'
+/// samples more than 1 apart (the two blenders round alpha differently). Outside them: the plain
+/// background, within 1.
+fn assert_close(name: &str, drawn: &Planes, golden: &Golden) {
+    let expected = golden.frame();
+    for (plane, a, b, width, rows) in [
+        (
+            "Y",
+            &drawn.y,
+            &expected.y,
+            W,
+            golden.top..golden.top + golden.count,
+        ),
+        (
+            "U",
+            &drawn.u,
+            &expected.u,
+            W / 2,
+            golden.top / 2..(golden.top + golden.count) / 2,
+        ),
+        (
+            "V",
+            &drawn.v,
+            &expected.v,
+            W / 2,
+            golden.top / 2..(golden.top + golden.count) / 2,
+        ),
     ] {
-        let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).collect();
+        let inside = rows.start * width..rows.end * width;
+        let diffs: Vec<u8> = a[inside.clone()]
+            .iter()
+            .zip(&b[inside.clone()])
+            .map(|(a, b)| a.abs_diff(*b))
+            .collect();
         let worst = diffs.iter().copied().max().unwrap();
         let off = diffs.iter().filter(|d| **d > 1).count();
         assert!(
             worst <= 3 && off * 200 <= diffs.len(),
-            "{name}: {plane} plane differs from the golden by up to {worst}, {off} of {} samples by more than 1",
+            "{name}: {plane} plane differs from the golden by up to {worst}, {off} of {} samples in its rows by more than 1",
             diffs.len()
+        );
+        let outside = a[..inside.start]
+            .iter()
+            .zip(&b[..inside.start])
+            .chain(a[inside.end..].iter().zip(&b[inside.end..]))
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            outside <= 1,
+            "{name}: {plane} plane differs by {outside} outside the golden's rows"
         );
     }
     // A blank frame would match a blank golden too.
@@ -299,7 +335,7 @@ fn check(name: &str) -> Planes {
         golden.top,
         golden.top + golden.count
     );
-    assert_close(name, &drawn, &golden.frame());
+    assert_close(name, &drawn, &golden);
     drawn
 }
 
@@ -385,7 +421,7 @@ fn the_goldens_are_what_ffmpeg_draws() {
         if bless {
             Golden::cut(&frame).write(name);
         } else {
-            assert_close(name, &frame, &Golden::load(name).frame());
+            assert_close(name, &frame, &Golden::load(name));
         }
     }
 }

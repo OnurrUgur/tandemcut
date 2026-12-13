@@ -211,7 +211,7 @@ impl<'l> Renderer<'l> {
 
     /// The images that show `track` at `ms` milliseconds, bottom first. They stay valid until
     /// the next call, which the borrows enforce.
-    pub fn render<'r>(&'r mut self, track: &'r mut Track<'_>, ms: i64) -> Images<'r> {
+    pub fn render<'r>(&'r mut self, track: &'r mut Track<'l>, ms: i64) -> Images<'r> {
         let mut change: c_int = 0;
         // SAFETY: renderer and track are live and come from the same library (both borrow
         // one); libass owns the returned list until the next call on this renderer.
@@ -350,7 +350,8 @@ pub struct Nv12<'f> {
 /// Draws `images` on `frame` in order, each over what is there. A pixel's alpha is its coverage
 /// times the image's opacity; luma takes it pixel by pixel, and each chroma pair takes the mean
 /// alpha of the 2 × 2 pixels it covers (premultiplied: the color weighs in only where there is
-/// ink). Parts outside the frame are left out.
+/// ink). At the right or bottom edge of an odd-sized frame a chroma pair covers fewer pixels, and
+/// the mean is over those. Parts outside the frame are left out.
 pub fn blend_nv12<'r>(images: impl IntoIterator<Item = Image<'r>>, frame: &mut Nv12<'_>) {
     let (w, h) = (frame.width, frame.height);
     // Per chroma sample: summed alpha of its four pixels, for the current image.
@@ -398,7 +399,9 @@ pub fn blend_nv12<'r>(images: impl IntoIterator<Item = Image<'r>>, frame: &mut N
                 if sum == 0 {
                     continue;
                 }
-                let alpha = (sum + 2) / 4;
+                // Pixels under this chroma pair that exist: 4, or fewer at an odd edge.
+                let pixels = ((w - 2 * cx).min(2) * (h - 2 * cy).min(2)) as u32;
+                let alpha = (sum + pixels / 2) / pixels;
                 pairs[2 * cx] = mix(pairs[2 * cx], u_ink, alpha);
                 pairs[2 * cx + 1] = mix(pairs[2 * cx + 1], v_ink, alpha);
             }
@@ -498,5 +501,47 @@ mod tests {
         ]);
         // The top left chroma pair is covered by all four of its pixels, the others by none.
         assert_eq!(chroma, [128, 128, 100, 200, 100, 200, 100, 200]);
+    }
+
+    #[test]
+    fn at_the_edge_of_an_odd_sized_frame_chroma_takes_the_mean_of_the_pixels_that_exist() {
+        // A 3 × 3 frame: its right chroma column covers one luma column, its bottom chroma row
+        // one luma row. A white column on the frame's last luma column covers all of them.
+        let bitmap = [255u8; 3];
+        let image = Image {
+            x: 2,
+            y: 0,
+            width: 1,
+            height: 3,
+            stride: 1,
+            bitmap: &bitmap,
+            color: Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            },
+        };
+        let mut luma = vec![16u8; 3 * 3];
+        // Chroma rows padded to 4 bytes, red under it.
+        let mut chroma = [100u8, 200].repeat(2 * 2);
+        let mut frame = Nv12 {
+            width: 3,
+            height: 3,
+            luma: &mut luma,
+            luma_stride: 3,
+            chroma: &mut chroma,
+            chroma_stride: 4,
+        };
+        blend_nv12([image], &mut frame);
+        #[rustfmt::skip]
+        assert_eq!(luma, [
+            16, 16, 235,
+            16, 16, 235,
+            16, 16, 235,
+        ]);
+        // Left pairs: no ink. Right pairs: fully covered, so fully white, the bottom right one
+        // (one pixel) as much as the top right one (two).
+        assert_eq!(chroma, [100, 200, 128, 128, 100, 200, 128, 128]);
     }
 }

@@ -28,8 +28,8 @@ jobs:
       # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
       - run: rustup show active-toolchain || rustup toolchain install
       # FFmpeg 9.1 for tandemcut-media (decision D2), libass for tandemcut-ass (D4); the libass
-      # tests also run the `ffmpeg` command. Homebrew's FFmpeg is GPL: fine for tests,
-      # never shipped. Its version is part of the cache key: ffmpeg-sys-next does not rebuild
+      # tests compare with committed goldens and need no `ffmpeg`. Homebrew's FFmpeg is GPL:
+      # fine for tests, never shipped. Its version is part of the cache key: ffmpeg-sys-next does not rebuild
       # its bindings when Homebrew moves to a new FFmpeg.
       - id: ffmpeg
         run: |
