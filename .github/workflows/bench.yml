@@ -22,9 +22,11 @@ on:
 permissions:
   contents: read
 
+# One group per kind of run, so a push to main never cancels the weekly 60-minute run. Only a
+# pull request's newer push cancels its older run.
 concurrency:
-  group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  group: bench-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -55,8 +57,8 @@ jobs:
           key: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-
       # The runner is a virtual Mac: H.264 decodes in software there (#86), so its numbers
-      # differ from a real Mac's. D10's 500 MB limit applies here; #12's 300 MB is for a real
-      # Mac (see bench/README.md).
+      # differ from a real Mac's. The script sees that and uses D10's 500 MB limit; on a real
+      # Mac it uses #12's 300 MB (see bench/README.md).
       - name: Render and measure
         env:
           MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || (github.event_name == 'schedule' && '1 10 60' || '1 10') }}

@@ -2,7 +2,7 @@
 # Peak memory while rendering 1080p30 projects of several lengths (#13, decision D10). macOS only:
 # it reads `/usr/bin/time -l`.
 #
-#   bench/memory.sh [MINUTES ...]        default: 1 10 60
+#   bench/memory.sh [MINUTES ...]        whole minutes, shortest first; default: 1 10 60
 #
 # 1. Makes a 5-minute 1080p30 source with the ffmpeg command, once: testsrc2 and a 440 Hz sine,
 #    H.264 at 12 Mbit/s with a keyframe every 2 s, AAC. Kept in target/bench-media.
@@ -10,24 +10,28 @@
 #    renders it with the render_memory example under `/usr/bin/time -l`.
 # 3. Writes bench/results/<date>-<commit>.json and .md and prints the table.
 #
-# Fails when a run's peak memory (maximum resident set size) is
-#   - over MAX_PEAK_MB, default 500: D10's limit for a 10-minute render, or
+# Records the maximum resident set size and the peak memory footprint of each run, and fails
+# when the maximum resident set size is
+#   - over MAX_PEAK_MB: by default 300 on a real Mac (#12) and 500 in a virtual machine, such as
+#     CI's (D10), where H.264 decodes in software; or
 #   - more than MAX_GROWTH_MB, default 50, above the run before it (10 minutes against 1, 60
-#     against 10): memory must stay flat. Name the lengths shortest first.
+#     against 10): memory must stay flat.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MINUTES=${*:-1 10 60}
-MAX_PEAK_MB=${MAX_PEAK_MB:-500}
-MAX_GROWTH_MB=${MAX_GROWTH_MB:-50}
 
-for m in $MINUTES; do
-    case $m in
-    '' | *[!0-9.]* | .*)
-        echo "not a number of minutes: $m" >&2
+# Whole numbers of 1 or more only.
+whole() {
+    case $2 in
+    '' | *[!0-9]* | 0*)
+        echo "$1 must be a whole number of 1 or more, not \"$2\"" >&2
         exit 2
         ;;
     esac
+}
+for m in $MINUTES; do
+    whole minutes "$m"
 done
 if [ "$(uname)" != Darwin ]; then
     echo "bench/memory.sh runs on macOS only (it reads /usr/bin/time -l)" >&2
@@ -37,6 +41,21 @@ command -v ffmpeg >/dev/null || {
     echo "the ffmpeg command is missing (brew install ffmpeg)" >&2
     exit 2
 }
+
+VIRTUAL=$(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 0)
+if [ -n "${MAX_PEAK_MB:-}" ]; then
+    LIMIT_WHY="set by MAX_PEAK_MB"
+elif [ "$VIRTUAL" = 1 ]; then
+    MAX_PEAK_MB=500
+    LIMIT_WHY="the default in a virtual machine, D10"
+else
+    MAX_PEAK_MB=300
+    LIMIT_WHY="the default on a real Mac, #12"
+fi
+MAX_GROWTH_MB=${MAX_GROWTH_MB:-50}
+whole MAX_PEAK_MB "$MAX_PEAK_MB"
+whole MAX_GROWTH_MB "$MAX_GROWTH_MB"
+echo "limits: peak memory under $MAX_PEAK_MB MB ($LIMIT_WHY), at most $MAX_GROWTH_MB MB above the run before"
 
 cd "$ROOT"
 cargo build --release --locked -p tandemcut-render --example render_memory
@@ -64,15 +83,15 @@ COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 CPU=$(sysctl -n machdep.cpu.brand_string)
 CORES=$(sysctl -n hw.ncpu)
 OS=$(sw_vers -productVersion)
-if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 0)" = 1 ]; then
+if [ "$VIRTUAL" = 1 ]; then
     MACHINE="$CPU, $CORES cores, macOS $OS, virtual machine"
 else
     MACHINE="$CPU, $CORES cores, macOS $OS"
 fi
 
 RUNS=""
-TABLE="| Minutes | Cuts | Frames | Time | Speed | Peak memory |
-|---|---|---|---|---|---|"
+TABLE="| Minutes | Cuts | Frames | Time | Speed | Peak memory | Peak footprint |
+|---|---|---|---|---|---|---|"
 PREVIOUS_PEAK=""
 FAILED=""
 for m in $MINUTES; do
@@ -85,13 +104,15 @@ for m in $MINUTES; do
     RUN=$(cat "$WORK/run.json")
     PEAK_BYTES=$(awk '/maximum resident set size/ {print $1}' "$WORK/time.txt")
     PEAK_MB=$(awk -v b="$PEAK_BYTES" 'BEGIN {printf "%.0f", b / 1048576}')
+    # What macOS counts against the process, compressed memory included; older macOS has no line.
+    FOOTPRINT_MB=$(awk '/peak memory footprint/ {printf "%.0f", $1 / 1048576}' "$WORK/time.txt")
     field() { echo "$RUN" | sed -n "s/.*\"$1\":\([0-9.]*\).*/\1/p"; }
     SECONDS_=$(field seconds)
     SPEED=$(awk -v m="$m" -v s="$SECONDS_" 'BEGIN {printf "%.1f", m * 60 / s}')
     TABLE="$TABLE
-| $m | $(field cuts) | $(field frames) | ${SECONDS_} s | $(field fps) fps, ${SPEED}× real time | $PEAK_MB MB |"
+| $m | $(field cuts) | $(field frames) | ${SECONDS_} s | $(field fps) fps, ${SPEED}× real time | $PEAK_MB MB | ${FOOTPRINT_MB:-?} MB |"
     RUNS="$RUNS${RUNS:+,}
-    {\"minutes\": $m, \"cuts\": $(field cuts), \"frames\": $(field frames), \"seconds\": $SECONDS_, \"fps\": $(field fps), \"peak_mb\": $PEAK_MB}"
+    {\"minutes\": $m, \"cuts\": $(field cuts), \"frames\": $(field frames), \"seconds\": $SECONDS_, \"fps\": $(field fps), \"peak_mb\": $PEAK_MB, \"footprint_mb\": ${FOOTPRINT_MB:-null}}"
 
     if [ "$PEAK_MB" -gt "$MAX_PEAK_MB" ]; then
         FAILED="$FAILED
@@ -113,11 +134,13 @@ cat >"$OUT.json" <<EOF
   "commit": "$COMMIT",
   "machine": "$MACHINE",
   "limits": {"max_peak_mb": $MAX_PEAK_MB, "max_growth_mb": $MAX_GROWTH_MB},
+  "virtual_machine": $([ "$VIRTUAL" = 1 ] && echo true || echo false),
   "runs": [$RUNS
   ]
 }
 EOF
-printf '%s\n\n%s\n' "Peak memory while rendering 1080p30, $MACHINE, commit $COMMIT ($DATE):" "$TABLE" >"$OUT.md"
+printf '%s\n\n%s\n\n%s\n' "Peak memory while rendering 1080p30, $MACHINE, commit $COMMIT ($DATE):" "$TABLE" \
+    "Limits: peak memory (maximum resident set size) under $MAX_PEAK_MB MB, at most $MAX_GROWTH_MB MB above the run before." >"$OUT.md"
 echo
 cat "$OUT.md"
 echo
