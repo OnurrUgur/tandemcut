@@ -6,6 +6,7 @@
 
 mod audio;
 mod compose;
+mod frame_rate;
 mod video;
 
 use std::collections::{BTreeSet, VecDeque};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, Context, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Render,
-    RenderImage, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    RenderImage, Window, WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use serde_json::json;
 
@@ -149,6 +150,7 @@ struct Player {
     last_render: Option<Instant>,
     intervals: Vec<f64>,
     window_intervals: Vec<f64>,
+    active_renders: u64,
     done: bool,
 }
 
@@ -216,6 +218,7 @@ impl Player {
             last_render: None,
             intervals: Vec::new(),
             window_intervals: Vec::new(),
+            active_renders: 0,
             done: false,
         }
     }
@@ -433,6 +436,11 @@ impl Player {
             "render_interval_ms_p95": percentile(&self.window_intervals, 0.95),
             "render_interval_ms_max": percentile(&self.window_intervals, 1.0),
             "renders_in_window": self.window_intervals.len(),
+            // A gap means the window was hidden or covered: GPUI stops drawing it.
+            "render_gaps_over_100ms": self.window_intervals.iter().filter(|i| **i > 100.0).count(),
+            "active_window_render_share": self.active_renders as f64 / self.window_intervals.len().max(1) as f64,
+            "ordered_front_again": REORDERS.load(std::sync::atomic::Ordering::Relaxed),
+            "requested_frame_rate_hz": std::env::var("SPIKE_FPS").ok(),
         });
         let o = out.as_object_mut().unwrap();
         match self.args.mode {
@@ -508,6 +516,7 @@ impl Render for Player {
             self.intervals.push((now - prev).as_secs_f64() * 1000.0);
             if self.window_start.is_some() && self.window_end.is_none() {
                 self.window_intervals.push((now - prev).as_secs_f64() * 1000.0);
+                self.active_renders += window.is_window_active() as u64;
             }
         }
         match self.args.mode {
@@ -578,11 +587,31 @@ impl Player {
     }
 }
 
+static REORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Puts the window on screen even if macOS did not activate the app. A process started while the
+/// person types in another app is not activated (macOS 14+), and its window stays off screen, where
+/// GPUI does not draw it.
+fn order_front_regardless(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+    let view = appkit.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
+    // SAFETY: `view` is GPUI's live NSView, on the main thread; both messages exist on AppKit types.
+    unsafe {
+        let ns_window: *mut objc2::runtime::AnyObject = objc2::msg_send![view, window];
+        if !ns_window.is_null() {
+            let _: () = objc2::msg_send![ns_window, orderFrontRegardless];
+        }
+    }
+}
+
 fn main() {
     MAIN.set(Instant::now()).unwrap();
     ffmpeg_next::init().unwrap();
     ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Error);
     let args = args();
+    frame_rate::install_from_env();
     milestone("ffmpeg_ready");
     gpui_platform::application().run(move |cx: &mut App| {
         milestone("gpui_app_running");
@@ -590,12 +619,37 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // SPIKE_ON_TOP: a pop-up level window, so other windows cannot cover it mid-run.
+                kind: if std::env::var_os("SPIKE_ON_TOP").is_some() { WindowKind::PopUp } else { WindowKind::Normal },
                 focus: true,
                 ..Default::default()
             },
-            move |_, cx| {
+            move |window, cx| {
                 milestone("window_created");
-                cx.new(|_| Player::new(args))
+                let player = cx.new(|_| Player::new(args));
+                if std::env::var_os("SPIKE_ON_TOP").is_some() {
+                    order_front_regardless(window);
+                    // A window put on another Space (say, behind a full-screen app) is never drawn,
+                    // so the run would stall. While nothing renders, order it front again.
+                    let weak = player.downgrade();
+                    window
+                        .spawn(cx, async move |cx| loop {
+                            cx.background_executor().timer(Duration::from_millis(500)).await;
+                            let Some(player) = weak.upgrade() else { break };
+                            let stalled = cx
+                                .update(|_, app| {
+                                    let p = player.read(app);
+                                    !p.done && p.last_render.is_none_or(|t| t.elapsed() > Duration::from_millis(500))
+                                })
+                                .unwrap_or(false);
+                            if stalled {
+                                REORDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let _ = cx.update(|window, _| order_front_regardless(window));
+                            }
+                        })
+                        .detach();
+                }
+                player
             },
         )
         .detach();

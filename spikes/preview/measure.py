@@ -2,6 +2,7 @@
 
     python3 -I measure.py <clip.mp4>            # everything
     python3 -I measure.py <clip.mp4> --system   # CPU of the whole system, and ffplay for comparison
+    python3 -I measure.py <clip.mp4> --rates    # render rate: GPUI's default (120 Hz here), 60 Hz, 30 Hz
 
 Each scenario is its own process: playback (60 s), 100 scrubs, a drag, at 540p and 1080p,
 then five cold starts at 540p. It also tries to sample the CPU time of WindowServer and coreaudiod
@@ -44,7 +45,7 @@ def percent(before, after, seconds):
     }
 
 
-def run(clip, res, mode, name, seconds=None):
+def run(clip, res, mode, name, seconds=None, timeout=300):
     out = os.path.join(RUNS, name + ".json")
     args = [BIN, clip, res, mode, out] + ([str(seconds)] if seconds is not None else [])
     others = ["WindowServer", "coreaudiod"]
@@ -52,7 +53,7 @@ def run(clip, res, mode, name, seconds=None):
     env = dict(os.environ, SPIKE_SPAWN_NS=str(time.time_ns()))
     if name.startswith("play-"):
         env["SPIKE_SAVE_FRAME"] = "75"
-    subprocess.run(args, env=env, check=True, capture_output=True, timeout=300)
+    subprocess.run(args, env=env, check=True, capture_output=True, timeout=timeout)
     after, t1 = cpu_seconds(others), time.time()
     with open(out) as f:
         result = json.load(f)
@@ -121,8 +122,78 @@ def system(clip):
         json.dump(out, f, indent=2)
 
 
+def hid_idle_seconds():
+    """Seconds since the last keyboard, mouse or trackpad input."""
+    out = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if "HIDIdleTime" in line:
+            return int(line.split()[-1]) / 1e9
+    return None
+
+
+def rates(clip):
+    """Render rate, and its cost, at GPUI's default rate and at 60 and 30 Hz forced (SPIKE_FPS).
+
+    Writes runs/rates.json after every step. The window floats above the others (SPIKE_ON_TOP),
+    so switching apps during a run does not cover it; a run with a render gap over 100 ms was
+    disturbed anyway. WindowServer and coreaudiod are counted as in --system: their CPU time from
+    `ps` around each run, and over 20 s idle periods with no spike running.
+    """
+    out = {"idle": [], "runs": {}}
+    path = os.path.join(RUNS, "rates.json")
+
+    def save():
+        with open(path, "w") as f:
+            json.dump(out, f, indent=2)
+
+    def idle():
+        before = hid_idle_seconds()
+        out["idle"].append({**idle_baseline(20), "hid_idle_s_before": before,
+                            "hid_idle_s_after": hid_idle_seconds()})
+        save()
+
+    def one(name, res, mode, fps, seconds=None):
+        env = {"SPIKE_ON_TOP": "1"} | ({} if fps is None else {"SPIKE_FPS": str(fps)})
+        os.environ.update(env)
+        before = hid_idle_seconds()
+        try:
+            r = run(clip, res, mode, name, seconds, timeout=150)
+        except subprocess.TimeoutExpired:
+            r = {"timed_out": True}
+        finally:
+            for k in env:
+                os.environ.pop(k)
+        keys = ("timed_out", "requested_frame_rate_hz", "render_interval_ms_p50",
+                "render_interval_ms_p95", "render_interval_ms_max", "render_gaps_over_100ms",
+                "active_window_render_share", "ordered_front_again", "renders_in_window", "cpu_percent_of_one_core",
+                "other_processes_cpu_percent_of_one_core", "dropped_frames", "av_offset_ms_min",
+                "av_offset_ms_max", "av_offset_ms_p50", "scrub_ms_p50", "scrub_ms_p95",
+                "footprint_mb_peak_lifetime")
+        out["runs"][name] = {"hid_idle_s_before": before, "hid_idle_s_after": hid_idle_seconds(),
+                             **{k: r[k] for k in keys if k in r}}
+        save()
+        return not r.get("timed_out") and r.get("render_gaps_over_100ms") == 0
+
+    def measured(name, *a):
+        """Runs once more if the first run stalled or its window was hidden for a while."""
+        if not one(name, *a):
+            one(name + "-retry", *a)
+
+    idle()
+    for fps in (None, 60, 30):
+        tag = "default" if fps is None else str(fps)
+        measured("rate-%s-play-540" % tag, "540", "play", fps, 60)
+        measured("rate-%s-scrub-540" % tag, "540", "scrub", fps)
+        idle()
+    measured("rate-default-play-1080", "1080", "play", None, 60)
+    idle()
+
+
 if __name__ == "__main__":
-    if "--system" in sys.argv[2:]:
+    if "--rates" in sys.argv[2:]:
+        os.makedirs(RUNS, exist_ok=True)
+        rates(os.path.abspath(sys.argv[1]))
+    elif "--system" in sys.argv[2:]:
         os.makedirs(RUNS, exist_ok=True)
         system(os.path.abspath(sys.argv[1]))
     else:
