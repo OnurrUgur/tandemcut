@@ -1014,6 +1014,8 @@ fn plan_subs_import(
     ops.push(Op::ReplaceCaptions {
         track: track.clone(),
         captions: Value::Array(captions),
+        from: None,
+        to: None,
     });
     Ok(Plan {
         ops,

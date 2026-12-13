@@ -405,6 +405,11 @@ fn describe(record: &Record) -> String {
     {
         text.push_str(&format!(" at {} into {new_id}", short(&Value::from(at))));
     }
+    if record.op == "replace_captions"
+        && let (Some(from), Some(to)) = (args.get("from"), args.get("to"))
+    {
+        text.push_str(&format!(" from {} to {}", short(from), short(to)));
+    }
     let changes: Vec<String> = record
         .pre
         .iter()
