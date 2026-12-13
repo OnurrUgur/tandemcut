@@ -4,28 +4,40 @@
 //! The scripts and the font files are worked out with the plan, before anything is decoded. The
 //! libass [`Library`], renderers and tracks are made on the thread that composes, because libass
 //! takes one thread per library.
+//!
+//! **The scripts count frames, not seconds.** A caption shows from the first frame whose time is
+//! at or after its start, up to the first frame at or after its end, as a clip would if its times
+//! were frames. ASS times are centiseconds, too coarse to say that at every frame rate: at 30 fps
+//! a start of 1.234 s rounds to 1.23 s, before frame 37 (1.2333 s), so the caption would show a
+//! frame early. So the scripts drawn here say "frame 37" as 0.37 s, one centisecond per frame of
+//! the timeline, and frame `k` is drawn at `k` centiseconds (see [`Overlay::frame`]). Every
+//! frame rate is exact that way, and `--range` needs nothing of its own, since the frames are
+//! counted from 0 on the timeline. The scripts have no timed effects (fades, moves, karaoke); if
+//! they gain some, these would run at the wrong speed here. Exported `.ass` files keep seconds.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tandemcut_ass::{Fonts, Library, Nv12, Renderer, Track, blend_nv12, font_name};
-use tandemcut_core::{AssetKind, Project, TrackKind};
+use tandemcut_core::{AssetKind, Project, Track as Timeline, TrackKind};
 use tandemcut_media::{Error, PixelFormat, VideoFrame};
 
 /// The subtitle tracks to draw, as libass scripts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Subtitles {
     /// One script per subtitle track with captions, in the project's order: a later track draws
-    /// over an earlier one.
+    /// over an earlier one. Their times count frames (see the module's notes).
     pub scripts: Vec<String>,
     /// The font files the scripts' styles name, once each.
     pub fonts: Vec<PathBuf>,
-    /// Where the last caption ends, in seconds on the timeline; 0 without captions.
+    /// Where the last caption ends, in seconds on the timeline, at the frame it is gone on; 0
+    /// without captions.
     pub end: f64,
 }
 
 impl Subtitles {
-    /// The subtitle tracks of `project`, asset paths relative to `base`. Each font a track's
+    /// The subtitle tracks of `project`, asset paths relative to `base`, timed by its frame rate
+    /// (above 0, which the plan checks first). Each font a track's
     /// style names is read for the name libass finds it by (see [`font_name`]); a font file that
     /// cannot be read fails the render, as a missing video does.
     pub fn new(project: &Project, base: &Path) -> Result<Subtitles, Error> {
@@ -56,11 +68,12 @@ impl Subtitles {
                     .find(|(read, _)| read == id)
                     .map_or_else(|| id.to_owned(), |(_, name)| name.clone())
             };
+            let fps = project.settings.fps;
+            let (track, end) = in_frames(track, fps);
             subtitles
                 .scripts
-                .push(tandemcut_core::caption::to_ass(project, track, &name));
-            let end = track.captions().iter().map(|c| c.end).fold(0.0, f64::max);
-            subtitles.end = subtitles.end.max(end);
+                .push(tandemcut_core::caption::to_ass(project, &track, &name));
+            subtitles.end = subtitles.end.max(end as f64 / fps);
         }
         Ok(subtitles)
     }
@@ -81,6 +94,34 @@ impl Subtitles {
         }
         Ok(Some(library))
     }
+}
+
+/// The frame `seconds` shows from at `fps`: the first whose time is at or after it, never
+/// before frame 0. A time a hair past a frame's, as `1.1 * 30` comes out, counts as that frame.
+pub(crate) fn frame_at(seconds: f64, fps: f64) -> i64 {
+    ((seconds * fps - 1e-6).ceil() as i64).max(0)
+}
+
+/// `track` with every caption and word time turned to its frame (see [`frame_at`]), written as
+/// that many centiseconds; and the frame the last caption is gone on.
+fn in_frames(track: &Timeline, fps: f64) -> (Timeline, i64) {
+    let last = track
+        .captions()
+        .iter()
+        .map(|c| frame_at(c.end, fps))
+        .max()
+        .unwrap_or(0);
+    let mut track = track.clone();
+    let to_frames = |seconds: &mut f64| *seconds = frame_at(*seconds, fps) as f64 / 100.0;
+    for caption in track.captions.iter_mut().flatten() {
+        to_frames(&mut caption.start);
+        to_frames(&mut caption.end);
+        for word in caption.words.iter_mut().flatten() {
+            to_frames(&mut word.start);
+            to_frames(&mut word.end);
+        }
+    }
+    (track, last)
 }
 
 fn file_stem(path: &Path, id: &str) -> String {
@@ -128,13 +169,10 @@ impl<'l> Overlay<'l> {
         Ok(Overlay { layers, last: None })
     }
 
-    /// `frame` with the subtitles showing at `seconds` on the timeline.
-    pub fn frame(
-        &mut self,
-        frame: Arc<VideoFrame>,
-        seconds: f64,
-    ) -> Result<Arc<VideoFrame>, Error> {
-        let ms = (seconds * 1000.0).round() as i64;
+    /// `frame` with the subtitles showing on frame `index` of the timeline (frame 0 at 0 s).
+    pub fn frame(&mut self, frame: Arc<VideoFrame>, index: i64) -> Result<Arc<VideoFrame>, Error> {
+        // One centisecond per frame (see the module's notes).
+        let ms = index * 10;
         let mut changed = false;
         let mut images = Vec::new();
         for (renderer, track) in &mut self.layers {
@@ -240,7 +278,13 @@ mod tests {
         }
         // Read once, though two tracks use it.
         assert_eq!(subtitles.fonts, [dejavu()]);
-        assert_eq!(subtitles.end, 4.25);
+        // Frame 128 at 30 fps, the first at or after 4.25 s.
+        assert_eq!(subtitles.end, 128.0 / 30.0);
+        assert!(
+            subtitles.scripts[1].contains("Dialogue: 0,0:00:00.90,0:00:01.28,"),
+            "{}",
+            subtitles.scripts[1]
+        );
     }
 
     #[test]
@@ -271,7 +315,7 @@ mod tests {
         // The computer's own fonts draw it, where it has any; above all, nothing fails.
         let library = subtitles.library().unwrap().unwrap();
         let mut overlay = Overlay::new(&library, &subtitles, 320, 180).unwrap();
-        overlay.frame(background(), 1.0).unwrap();
+        overlay.frame(background(), 30).unwrap();
     }
 
     /// A 320 × 180 NV12 frame of one colour.
@@ -292,32 +336,32 @@ mod tests {
         let blank = background();
         let plain = brightest(&blank);
 
-        // Before the first caption: the frame itself.
-        let before = overlay.frame(Arc::clone(&blank), 0.4).unwrap();
+        // Frames at 30 fps. Before the first caption, at 0.5 s: the frame itself.
+        let before = overlay.frame(Arc::clone(&blank), 12).unwrap();
         assert!(Arc::ptr_eq(&before, &blank));
 
         // The caption: a new frame with white ink, the one that came in untouched.
-        let shown = overlay.frame(Arc::clone(&blank), 0.5).unwrap();
+        let shown = overlay.frame(Arc::clone(&blank), 15).unwrap();
         assert!(!Arc::ptr_eq(&shown, &blank));
         assert!(brightest(&shown) > 200, "{}", brightest(&shown));
         assert_eq!(brightest(&blank), plain);
 
         // The same frame and the same caption: the frame drawn before.
-        let again = overlay.frame(Arc::clone(&blank), 1.0).unwrap();
+        let again = overlay.frame(Arc::clone(&blank), 30).unwrap();
         assert!(Arc::ptr_eq(&again, &shown));
 
         // Another frame under the same caption is drawn on, not swapped for the old one.
         let other = background();
-        let drawn = overlay.frame(Arc::clone(&other), 1.1).unwrap();
+        let drawn = overlay.frame(Arc::clone(&other), 33).unwrap();
         assert!(!Arc::ptr_eq(&drawn, &shown) && !Arc::ptr_eq(&drawn, &other));
         assert_eq!(drawn.planes, shown.planes);
 
-        // A caption ends where the next frame's time is past its end.
-        let after = overlay.frame(Arc::clone(&other), 1.5).unwrap();
+        // A caption is gone on the frame at its end.
+        let after = overlay.frame(Arc::clone(&other), 45).unwrap();
         assert!(Arc::ptr_eq(&after, &other));
 
         // The second caption draws differently from the first.
-        let second = overlay.frame(Arc::clone(&other), 2.0).unwrap();
+        let second = overlay.frame(Arc::clone(&other), 60).unwrap();
         assert!(brightest(&second) > 200);
         assert_ne!(second.planes, shown.planes);
     }
@@ -335,7 +379,7 @@ mod tests {
         let subtitles = Subtitles::new(&p, Path::new("/")).unwrap();
         let library = subtitles.library().unwrap().unwrap();
         let mut overlay = Overlay::new(&library, &subtitles, 320, 180).unwrap();
-        let drawn = overlay.frame(background(), 0.5).unwrap();
+        let drawn = overlay.frame(background(), 15).unwrap();
         // The middle of the blocks: black from the second track, over the first's white.
         let luma = &drawn.planes[0];
         assert!(
@@ -352,13 +396,13 @@ mod tests {
         let mut small = Overlay::new(&library, &subtitles, 320, 180).unwrap();
         let mut large = Overlay::new(&library, &subtitles, 640, 360).unwrap();
         let ink = |frame: &VideoFrame| frame.planes[0].data.iter().filter(|&&y| y > 150).count();
-        let small = ink(&small.frame(background(), 1.0).unwrap());
+        let small = ink(&small.frame(background(), 30).unwrap());
         let blank = Arc::new(
             Framer::new(640, 360, Yuv::from_rgb(0x33, 0x44, 0x55))
                 .unwrap()
                 .blank(),
         );
-        let large = ink(&large.frame(blank, 1.0).unwrap());
+        let large = ink(&large.frame(blank, 30).unwrap());
         // Twice the size each way: about four times the ink.
         let ratio = large as f64 / small as f64;
         assert!((3.0..5.0).contains(&ratio), "{small} → {large}: {ratio}");

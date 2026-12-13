@@ -643,7 +643,7 @@ impl<'a> Composer<'a> {
         self.next += 1;
         let placed = self.place(picture)?;
         match &mut self.overlay {
-            Some(overlay) => overlay.frame(placed, self.plan.time(n)),
+            Some(overlay) => overlay.frame(placed, self.plan.first + n as i64),
             None => Ok(placed),
         }
     }
@@ -807,5 +807,45 @@ mod tests {
             .collect();
         // Frames at 1.5, 1.533 and 1.567 s: the caption ends at 1.6 s, the next frame's time.
         assert_eq!(drawn, [15, 16, 17]);
+    }
+
+    #[test]
+    fn a_caption_shows_from_the_first_frame_at_or_after_its_start_to_the_first_at_its_end() {
+        // Millisecond times that centiseconds put on the wrong frame, and rates where a frame is
+        // shorter than a centisecond or not a whole number of them.
+        for (start, end) in [(0.065, 1.101), (1.234, 1.5), (0.0, 0.05), (1.0, 1.1)] {
+            for fps in [30.0, 23.976, 60.0, 120.0] {
+                for range in [None, Some((1.0, 2.0))] {
+                    let mut p = captions_only(&[(start, end)]);
+                    p.settings.fps = fps;
+                    let options = RenderOptions {
+                        range,
+                        ..RenderOptions::new("out.mp4")
+                    };
+                    let plan = Plan::new(&p, Path::new("/"), &options).unwrap();
+                    let frames = compose(&plan);
+                    // Worked out from each frame's time, apart from how the overlay is timed.
+                    let shows: Vec<bool> = (0..plan.frames)
+                        .map(|n| {
+                            let time = plan.time(n);
+                            time >= start - 1e-9 && time < end - 1e-9
+                        })
+                        .collect();
+                    let blank = shows.iter().position(|s| !s).map(|n| &frames[n]);
+                    for (n, frame) in frames.iter().enumerate() {
+                        let drawn = match blank {
+                            Some(blank) => !Arc::ptr_eq(frame, blank),
+                            None => frame.planes[0].data.iter().any(|&y| y > 200),
+                        };
+                        assert_eq!(
+                            drawn,
+                            shows[n],
+                            "{start}–{end} s at {fps} fps, range {range:?}: frame {n} at {} s",
+                            plan.time(n as u64)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

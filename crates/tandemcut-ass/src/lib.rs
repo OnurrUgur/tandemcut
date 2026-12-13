@@ -158,7 +158,17 @@ impl Drop for Track<'_> {
     }
 }
 
-/// Draws tracks on frames of one size.
+/// Glyphs kept in each renderer's cache. libass keeps 10,000 by default.
+const GLYPH_CACHE_ITEMS: c_int = 1000;
+
+/// Megabytes of drawn glyphs each renderer keeps (half that again for combined images). With
+/// libass's far larger default, the ten-minute 1080p benchmark with 300 captions peaked about
+/// 50 MB higher than without captions; with 16 it stayed within a few MB, at the same speed,
+/// since a caption's glyphs are needed again only while it shows.
+const BITMAP_CACHE_MB: c_int = 16;
+
+/// Draws tracks on frames of one size. Its glyph caches are kept small, so memory stays level
+/// through a long render.
 pub struct Renderer<'l> {
     raw: NonNull<sys::ASS_Renderer>,
     library: NonNull<sys::ASS_Library>,
@@ -206,6 +216,7 @@ impl<'l> Renderer<'l> {
         unsafe {
             sys::ass_set_frame_size(raw.as_ptr(), w, h);
             sys::ass_set_storage_size(raw.as_ptr(), w, h);
+            sys::ass_set_cache_limits(raw.as_ptr(), GLYPH_CACHE_ITEMS, BITMAP_CACHE_MB);
             sys::ass_set_fonts(
                 raw.as_ptr(),
                 file.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
