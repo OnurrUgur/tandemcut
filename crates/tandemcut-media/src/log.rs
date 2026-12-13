@@ -1,7 +1,8 @@
 //! FFmpeg's log lines go to `tracing`, target `ffmpeg`, instead of stderr.
 //!
 //! FFmpeg logs through a C callback that receives a `printf` format and its `va_list`, so this
-//! module needs `unsafe`. It and `videotoolbox.rs` are the only places in the crate that do.
+//! module needs `unsafe`. It, `videotoolbox.rs` and `demux.rs` are the only places in the crate
+//! that do.
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};

@@ -175,7 +175,9 @@ impl Mixer {
                 source.close();
                 continue;
             }
-            source.add_to(&mut out[..frames * 2], from, self.rate)?;
+            source
+                .add_to(&mut out[..frames * 2], from, self.rate)
+                .map_err(|e| Error::Media(format!("the source {}: {e}", source.path.display())))?;
         }
         for x in out.iter_mut() {
             *x = soft_clip(*x);

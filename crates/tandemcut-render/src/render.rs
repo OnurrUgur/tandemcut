@@ -1,0 +1,667 @@
+//! The first streaming render (#12): a project's video track and its sound, to an MP4, on the
+//! CPU. It stays as the reference the GPU compositor is tested against (D3).
+//!
+//! Stages, each on its own thread at QoS "utility" and joined by queues of a few frames, so
+//! nothing holds the whole video (D10):
+//!
+//! 1. **Decode**: for output frame `n` at time `t`, the clip on the video track there, and its
+//!    frame showing at source time `in + (t − start)`. Each clip decodes straight through
+//!    ([`Hardware::Ranges`]: on VideoToolbox where it can); only a cut seeks.
+//! 2. **Compose**: the frame scaled onto the output size ([`Framing`]: `fill` crops the edges,
+//!    `fit` shows bars), or the background colour where no clip is.
+//! 3. **Mix**: the project's sound, from the [`Mixer`].
+//! 4. **Write**: H.264 on VideoToolbox and AAC, to MP4 with the index first ([`Mp4Writer`]).
+//!
+//! At most `min(4, cores / 2)` threads work, and at least two: with fewer than four, mix runs
+//! on the writer's thread, and with fewer than three, compose runs on the decoder's. The
+//! software decoder, which VideoToolbox leaves the seeks to, decodes on the decode thread
+//! itself: threads FFmpeg starts would run at default QoS, as macOS gives a new thread default
+//! QoS whatever its creator's.
+//!
+//! Clips start and end on the output's frame grid: a clip covers frames `round(start × fps)`
+//! to `round(end × fps)`. Where clips overlap, the later one shows from its start.
+
+use std::ffi::OsString;
+use std::fs::Metadata;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::time::{Duration, Instant};
+
+use tandemcut_core::{AssetKind, Project, TrackKind};
+use tandemcut_media::{
+    EncodeOptions, Error, Framer, Framing, Hardware, Mp4Writer, PixelFormat, VideoDecoder,
+    VideoFrame, VideoOptions, Yuv, default_threads,
+};
+
+use crate::audio::{BLOCK_FRAMES, DEFAULT_SAMPLE_RATE, Mixer};
+use crate::system::{self, Memory};
+
+/// Frames each queue between two stages holds.
+const QUEUE: usize = 4;
+
+/// Mixer blocks the sound queue holds: about a third of a second.
+const SOUND_QUEUE: usize = 16;
+
+/// How often the progress callback is called at most.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// Two times closer than this are the same: far less than any frame.
+const SAME_TIME: f64 = 1e-6;
+
+/// What to render.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderOptions {
+    /// The MP4 file to write; an existing one is replaced.
+    pub output: PathBuf,
+    /// Picture size, both even. The project's when `None`.
+    pub size: Option<(u32, u32)>,
+    /// The part of the timeline to render, `(from, to)` in seconds. All of it when `None`: from 0
+    /// to the end of the last clip on the video and audio tracks.
+    pub range: Option<(f64, f64)>,
+}
+
+impl RenderOptions {
+    /// The whole project at its own size, to `output`.
+    pub fn new(output: impl Into<PathBuf>) -> RenderOptions {
+        RenderOptions {
+            output: output.into(),
+            size: None,
+            range: None,
+        }
+    }
+}
+
+/// How far a render is, for the progress callback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    /// Frames written.
+    pub frame: u64,
+    /// Frames in all.
+    pub total: u64,
+    /// Frames written per second so far.
+    pub fps: f64,
+    /// Time left at that speed; `None` until a frame is written.
+    pub eta: Option<Duration>,
+    /// Memory of the process now; `None` where it cannot be read.
+    pub memory: Option<Memory>,
+}
+
+/// What a finished render did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rendered {
+    pub frames: u64,
+    /// Seconds of video written.
+    pub duration: f64,
+    pub elapsed: Duration,
+    /// The most memory the process held, by the end. `None` where it cannot be read.
+    pub peak_memory: Option<u64>,
+}
+
+/// Renders `project` (asset paths relative to `base`) to an MP4. `progress` is called on the
+/// calling thread, about ten times a second and once at the end.
+///
+/// The render writes to a hidden file next to the output and renames it onto the output only
+/// when it succeeds. So a render that fails leaves a file already at the output as it was, and
+/// one that is killed leaves only the hidden `.<name>.part-…` file. An output that is one of
+/// the project's own files is refused.
+pub fn render(
+    project: &Project,
+    base: &Path,
+    options: &RenderOptions,
+    mut progress: impl FnMut(&Progress),
+) -> Result<Rendered, Error> {
+    let plan = Plan::new(project, base, options)?;
+    let part = part_file(project, base, &options.output)?;
+    let started = Instant::now();
+    let output = &options.output;
+    let result = run(project, base, output, &part, &plan, started, &mut progress).and_then(|()| {
+        std::fs::rename(&part, output).map_err(|e| in_file("the output", output, e.into()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result?;
+    Ok(Rendered {
+        frames: plan.frames,
+        duration: plan.frames as f64 / plan.fps,
+        elapsed: started.elapsed(),
+        peak_memory: system::memory().map(|m| m.peak),
+    })
+}
+
+/// Where the render writes until it is done: `.<name>.part-<pid>-<n>` in the output's folder,
+/// so the rename at the end stays on one disk. Refuses an output that is not a file in a folder
+/// that exists, and one that is any of the project's files, under any path to it (hard links
+/// and `..` included): writing it would destroy the source while the render reads it.
+fn part_file(project: &Project, base: &Path, output: &Path) -> Result<PathBuf, Error> {
+    let refuse = |why: String| {
+        Err(Error::Media(format!(
+            "cannot write the output {}: {why}",
+            output.display()
+        )))
+    };
+    let Some(name) = output.file_name() else {
+        return refuse("it is not a file name".into());
+    };
+    let folder = match output.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    if !folder.is_dir() {
+        return refuse(format!("the folder {} does not exist", folder.display()));
+    }
+    if let Ok(existing) = std::fs::metadata(output) {
+        if existing.is_dir() {
+            return refuse("it is a folder".into());
+        }
+        for asset in &project.assets {
+            let source = base.join(&asset.path);
+            if std::fs::metadata(&source).is_ok_and(|s| same_file(&s, &existing, &source, output)) {
+                return refuse(format!(
+                    "it is the project's source {} (asset {})",
+                    source.display(),
+                    asset.id
+                ));
+            }
+        }
+    }
+    static RENDERS: AtomicU64 = AtomicU64::new(0);
+    let mut part = OsString::from(".");
+    part.push(name);
+    part.push(format!(
+        ".part-{}-{}",
+        std::process::id(),
+        RENDERS.fetch_add(1, Ordering::Relaxed)
+    ));
+    Ok(folder.join(part))
+}
+
+/// Whether two paths are one file: the same inode where there are inodes, else the same
+/// canonical path.
+fn same_file(a: &Metadata, b: &Metadata, a_path: &Path, b_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = (a_path, b_path);
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        matches!(
+            (a_path.canonicalize(), b_path.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
+}
+
+/// `error` with the file it is about: `the source /x.mp4: FFmpeg: No such file or directory`.
+fn in_file(what: &str, path: &Path, error: Error) -> Error {
+    Error::Media(format!("{what} {}: {error}", path.display()))
+}
+
+/// The pictures of the render, worked out from the project before anything is decoded.
+#[derive(Debug, Clone, PartialEq)]
+struct Plan {
+    fps: f64,
+    width: u32,
+    height: u32,
+    sample_rate: u32,
+    background: Yuv,
+    /// The first output frame on the timeline's frame grid.
+    first: i64,
+    /// Frames to write.
+    frames: u64,
+    /// Runs of output frames with one clip, or none, in order; they cover every frame.
+    segments: Vec<Segment>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Segment {
+    /// Output frames `[from, to)`, counted from the first one written.
+    from: u64,
+    to: u64,
+    /// The clip showing there; `None` for the background.
+    clip: Option<Shown>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Shown {
+    path: PathBuf,
+    /// Timeline time of the clip's start, and the source time shown then.
+    start: f64,
+    source_in: f64,
+    framing: Framing,
+}
+
+impl Plan {
+    fn new(project: &Project, base: &Path, options: &RenderOptions) -> Result<Plan, Error> {
+        let fps = project.settings.fps;
+        if !fps.is_finite() || fps <= 0.0 {
+            return Err(Error::Media(format!(
+                "the frame rate must be above 0, not {fps}"
+            )));
+        }
+        let (width, height) = options
+            .size
+            .unwrap_or((project.settings.width, project.settings.height));
+        if width == 0 || height == 0 || width % 2 == 1 || height % 2 == 1 {
+            return Err(Error::Media(format!(
+                "the picture size must be even for H.264, not {width}×{height}"
+            )));
+        }
+        let background = project
+            .settings
+            .background
+            .as_deref()
+            .map_or(Ok(Yuv::from_rgb(0, 0, 0)), parse_color)?;
+
+        // Picture clips of the video track: (start, end, what shows).
+        let mut tracks = project
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video)
+            .map(|t| picture_clips(project, base, t))
+            .filter(|clips| !clips.is_empty());
+        let clips = tracks.next().unwrap_or_default();
+        if tracks.next().is_some() {
+            return Err(Error::Media(
+                "this render takes one video track with clips; more come with the GPU compositor \
+                 (D3)"
+                    .into(),
+            ));
+        }
+
+        let (from, to) = match options.range {
+            Some(range) => range,
+            None => {
+                let video_end = clips.iter().map(|c| c.1).fold(0.0, f64::max);
+                (0.0, video_end.max(Mixer::new(project, base).duration()))
+            }
+        };
+        let grid = |t: f64| (t * fps).round() as i64;
+        let (first, last) = (grid(from), grid(to));
+        if last <= first {
+            return Err(Error::Media(format!(
+                "nothing to render from {from} s to {to} s"
+            )));
+        }
+        let frames = (last - first) as u64;
+
+        // The clip showing at each output frame: the last one, by start, covering it.
+        let mut showing: Vec<Option<usize>> = vec![None; frames as usize];
+        for (i, (start, end, _)) in clips.iter().enumerate() {
+            let (a, b) = (grid(*start).max(first), grid(*end).min(last));
+            for n in a..b {
+                showing[(n - first) as usize] = Some(i);
+            }
+        }
+        let mut segments: Vec<Segment> = Vec::new();
+        for (n, clip) in showing.iter().enumerate() {
+            let n = n as u64;
+            match segments.last_mut() {
+                Some(s) if s.clip.as_ref() == clip.map(|i| &clips[i].2) => s.to = n + 1,
+                _ => segments.push(Segment {
+                    from: n,
+                    to: n + 1,
+                    clip: clip.map(|i| clips[i].2.clone()),
+                }),
+            }
+        }
+        Ok(Plan {
+            fps,
+            width,
+            height,
+            sample_rate: sample_rate(project),
+            background,
+            first,
+            frames,
+            segments,
+        })
+    }
+
+    /// Timeline time of output frame `n`.
+    fn time(&self, n: u64) -> f64 {
+        (self.first + n as i64) as f64 / self.fps
+    }
+}
+
+/// The clips of `track` that show a picture (video and images), sorted by start, as
+/// `(start, end, what shows)`. Text clips are left out: text comes later.
+fn picture_clips(
+    project: &Project,
+    base: &Path,
+    track: &tandemcut_core::Track,
+) -> Vec<(f64, f64, Shown)> {
+    let mut clips: Vec<_> = track
+        .clips()
+        .iter()
+        .filter_map(|clip| {
+            let asset = project.asset(clip.asset.as_deref()?)?;
+            let default = match asset.kind {
+                AssetKind::Video => Framing::Fill,
+                AssetKind::Image => Framing::Fit,
+                _ => return None,
+            };
+            let framing = match clip.framing.as_deref() {
+                Some("fill") => Framing::Fill,
+                Some("fit") => Framing::Fit,
+                _ => default,
+            };
+            let end = clip.end()?;
+            Some((
+                clip.start,
+                end,
+                Shown {
+                    path: base.join(&asset.path),
+                    start: clip.start,
+                    source_in: clip.source_in.unwrap_or(0.0),
+                    framing,
+                },
+            ))
+        })
+        .filter(|c| c.1 > c.0)
+        .collect();
+    clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+    clips
+}
+
+/// `#RRGGBB` or `#RRGGBBAA` (alpha is left out: the video has none).
+fn parse_color(color: &str) -> Result<Yuv, Error> {
+    let hex = color.strip_prefix('#').unwrap_or("");
+    let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
+    match (hex.len(), byte(0), byte(2), byte(4)) {
+        (6 | 8, Some(r), Some(g), Some(b)) => Ok(Yuv::from_rgb(r, g, b)),
+        _ => Err(Error::Media(format!(
+            "{color:?} is not a colour; use #RRGGBB"
+        ))),
+    }
+}
+
+/// A picture on its way from decode to compose.
+enum Picture {
+    Background,
+    /// A decoded frame, shared while it shows for several output frames.
+    Frame(Arc<VideoFrame>, Framing),
+}
+
+/// Starts the stages and waits for them.
+/// Writes to `part`; errors name `output`.
+fn run(
+    project: &Project,
+    base: &Path,
+    output: &Path,
+    part: &Path,
+    plan: &Plan,
+    started: Instant,
+    progress: &mut dyn FnMut(&Progress),
+) -> Result<(), Error> {
+    let workers = default_threads();
+    let (from, to) = (plan.time(0), plan.time(plan.frames));
+    let (frames_in, frames_out) = sync_channel::<Arc<VideoFrame>>(QUEUE);
+    let (report, reports) = channel::<Progress>();
+    std::thread::scope(|scope| {
+        // Decode, and compose on the same thread or the next one.
+        let mut threads = Vec::new();
+        if workers >= 3 {
+            let (pictures_in, pictures_out) = sync_channel::<Picture>(QUEUE);
+            threads.push(scope.spawn(move || {
+                system::lower_priority();
+                decode(plan, &mut |p| pictures_in.send(p).is_ok())
+            }));
+            threads.push(scope.spawn(move || {
+                system::lower_priority();
+                let mut compose = Composer::new(plan)?;
+                for picture in pictures_out {
+                    if frames_in.send(compose.frame(picture)?).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            }));
+        } else {
+            threads.push(scope.spawn(move || {
+                system::lower_priority();
+                let mut compose = Composer::new(plan)?;
+                let mut failed = None;
+                let result = decode(plan, &mut |p| match compose.frame(p) {
+                    Ok(frame) => frames_in.send(frame).is_ok(),
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                });
+                failed.map_or(result, Err)
+            }));
+        }
+        // Mix, on its own thread or the writer's; then write.
+        let sound: Box<dyn FnMut() -> Result<Option<Vec<f32>>, Error> + Send> = if workers >= 4 {
+            let (sound_in, sound_out) = sync_channel::<Vec<f32>>(SOUND_QUEUE);
+            threads.push(scope.spawn(move || {
+                system::lower_priority();
+                let mut mixer = Mixer::new(project, base);
+                for block in mixer.mix(from, to) {
+                    if sound_in.send(block?.samples).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            }));
+            Box::new(move || Ok(sound_out.recv().ok()))
+        } else {
+            let mut mixer = Mixer::new(project, base);
+            let rate = f64::from(mixer.rate());
+            let mut left = (to * rate).round() as i64 - (from * rate).round() as i64;
+            mixer.seek(from);
+            Box::new(move || {
+                if left <= 0 {
+                    return Ok(None);
+                }
+                let frames = left.min(BLOCK_FRAMES as i64);
+                let mut block = vec![0.0; frames as usize * 2];
+                mixer.fill(&mut block)?;
+                left -= frames;
+                Ok(Some(block))
+            })
+        };
+        let writer = scope.spawn(move || {
+            system::lower_priority();
+            write(part, output, plan, frames_out, sound, started, report)
+        });
+
+        for p in reports {
+            progress(&p);
+        }
+        // The writer's error is the cause unless a stage before it failed first.
+        let written = join(writer);
+        let mut first_error = None;
+        for thread in threads {
+            if let Err(e) = join(thread) {
+                first_error.get_or_insert(e);
+            }
+        }
+        match (first_error, written) {
+            (Some(e), _) => Err(e),
+            (None, Ok(n)) if n == plan.frames => Ok(()),
+            (None, Ok(n)) => Err(Error::Media(format!(
+                "the render stopped after {n} of {} frames",
+                plan.frames
+            ))),
+            (None, Err(e)) => Err(e),
+        }
+    })
+}
+
+fn join<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The project's sample rate, as the [`Mixer`] takes it.
+fn sample_rate(project: &Project) -> u32 {
+    project
+        .settings
+        .sample_rate
+        .unwrap_or(DEFAULT_SAMPLE_RATE)
+        .max(1)
+}
+
+/// Decodes the frame showing at each output frame, in order, and hands it to `sink`, which says
+/// whether to go on.
+fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Error> {
+    let options = VideoOptions {
+        format: PixelFormat::Nv12,
+        // On this thread, at utility (see the module's notes).
+        threads: 1,
+        hardware: Hardware::Ranges,
+    };
+    // The decoder of the last clip's file: the next clip from the same file seeks in it.
+    let mut open: Option<(PathBuf, VideoDecoder)> = None;
+    for segment in &plan.segments {
+        let Some(shown) = &segment.clip else {
+            for _ in segment.from..segment.to {
+                if !sink(Picture::Background) {
+                    return Ok(());
+                }
+            }
+            continue;
+        };
+        if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
+            // The old file's decoder goes before the new one opens.
+            drop(open.take());
+            open = Some((
+                shown.path.clone(),
+                VideoDecoder::open(&shown.path, options)
+                    .map_err(|e| in_file("the source", &shown.path, e))?,
+            ));
+        }
+        let decoder = &mut open.as_mut().expect("opened above").1;
+        let source = |n: u64| (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
+        let end = source(segment.to - 1) + 1.0 / plan.fps;
+        let mut frames = decoder.frames(source(segment.from), end);
+        let mut showing: Option<Arc<VideoFrame>> = None;
+        let mut next = frames.next().transpose()?;
+        for n in segment.from..segment.to {
+            let at = source(n);
+            // The last frame that starts by `at`; the first one even if it starts later.
+            while let Some(frame) = next.take_if(|f| showing.is_none() || f.pts <= at + SAME_TIME) {
+                showing = Some(Arc::new(frame));
+                next = frames.next().transpose()?;
+            }
+            let picture = match &showing {
+                Some(frame) => Picture::Frame(Arc::clone(frame), shown.framing),
+                // A file with no frames there.
+                None => Picture::Background,
+            };
+            if !sink(picture) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The compose stage: places each picture on an output frame. Frames are shared, not copied:
+/// a decoded frame of the output's size goes on as it is, and a frame that shows again, or
+/// the background, is the same frame each time.
+struct Composer {
+    framer: Framer,
+    size: (u32, u32),
+    background: Arc<VideoFrame>,
+    /// The last decoded frame and what it became.
+    last: Option<(Arc<VideoFrame>, Framing, Arc<VideoFrame>)>,
+}
+
+impl Composer {
+    fn new(plan: &Plan) -> Result<Composer, Error> {
+        let framer = Framer::new(plan.width, plan.height, plan.background)?;
+        Ok(Composer {
+            background: Arc::new(framer.blank()),
+            size: (plan.width, plan.height),
+            framer,
+            last: None,
+        })
+    }
+
+    fn frame(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
+        match picture {
+            Picture::Background => Ok(Arc::clone(&self.background)),
+            // Already the output's size: fill and fit both show all of it.
+            Picture::Frame(frame, _) if (frame.width, frame.height) == self.size => Ok(frame),
+            Picture::Frame(frame, framing) => {
+                if let Some((last, f, done)) = &self.last
+                    && Arc::ptr_eq(last, &frame)
+                    && *f == framing
+                {
+                    return Ok(Arc::clone(done));
+                }
+                let done = Arc::new(self.framer.place(&frame, framing)?);
+                self.last = Some((frame, framing, Arc::clone(&done)));
+                Ok(done)
+            }
+        }
+    }
+}
+
+/// The write stage: encodes each frame, with the sound up to its end, and reports progress.
+/// Returns the frames written.
+fn write(
+    path: &Path,
+    output: &Path,
+    plan: &Plan,
+    frames: Receiver<Arc<VideoFrame>>,
+    mut sound: Box<dyn FnMut() -> Result<Option<Vec<f32>>, Error> + Send + '_>,
+    started: Instant,
+    report: Sender<Progress>,
+) -> Result<u64, Error> {
+    let named = |e| in_file("the output", output, e);
+    let encode = EncodeOptions::new(plan.width, plan.height, plan.fps, plan.sample_rate);
+    let mut writer = Mp4Writer::create(path, &encode).map_err(named)?;
+    let mut sound_left = true;
+    let mut reported = started;
+    let mut written = 0;
+    for frame in frames {
+        // Sound to the end of this frame first, so the file interleaves the two.
+        let until = (written + 1) as f64 / plan.fps;
+        while sound_left && writer.audio_time() < until - SAME_TIME {
+            match sound()? {
+                Some(block) => writer.write_audio(&block).map_err(named)?,
+                None => sound_left = false,
+            }
+        }
+        writer.write_video(&frame).map_err(named)?;
+        written += 1;
+        if reported.elapsed() >= PROGRESS_EVERY || written == plan.frames {
+            reported = Instant::now();
+            let _ = report.send(progress(written, plan.frames, started));
+        }
+    }
+    if written < plan.frames {
+        // A stage before this one stopped; its error says why.
+        return Ok(written);
+    }
+    while let Some(block) = sound()? {
+        writer.write_audio(&block).map_err(named)?;
+    }
+    writer.finish().map_err(named)?;
+    Ok(written)
+}
+
+fn progress(frame: u64, total: u64, started: Instant) -> Progress {
+    let seconds = started.elapsed().as_secs_f64();
+    let fps = if seconds > 0.0 {
+        frame as f64 / seconds
+    } else {
+        0.0
+    };
+    Progress {
+        frame,
+        total,
+        fps,
+        eta: (fps > 0.0).then(|| Duration::from_secs_f64((total - frame) as f64 / fps)),
+        memory: system::memory(),
+    }
+}

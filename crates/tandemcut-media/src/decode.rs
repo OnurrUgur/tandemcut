@@ -186,7 +186,7 @@ impl VideoDecoder {
     /// Opens the first video stream of `path` (cover pictures are skipped).
     pub fn open(path: &Path, opts: VideoOptions) -> Result<VideoDecoder, Error> {
         crate::init()?;
-        let input = ffmpeg::format::input(path)?;
+        let mut input = ffmpeg::format::input(path)?;
         let stream = input
             .streams()
             .find(|s| {
@@ -209,6 +209,7 @@ impl VideoDecoder {
             Hardware::Off => None,
             Hardware::Ranges | Hardware::Always => open_hardware(stream.parameters()),
         };
+        crate::demux::only(&mut input, index);
         let origin = origin(&input) / time_base;
         Ok(VideoDecoder {
             input,
@@ -637,7 +638,13 @@ impl VideoDecoder {
                 pw as usize * bpp,
                 ph as usize,
             );
-            let (data, rw, _) = rotate(&packed, pw as usize, ph as usize, bpp, self.rotation);
+            let (data, rw) = match self.rotation {
+                0 => (packed, pw as usize),
+                degrees => {
+                    let (data, rw, _) = rotate(&packed, pw as usize, ph as usize, bpp, degrees);
+                    (data, rw)
+                }
+            };
             if index == 0 {
                 size = if self.rotation % 180 == 90 {
                     (h, w)
@@ -834,7 +841,7 @@ impl AudioDecoder {
     /// Opens the first audio stream of `path`; blocks come at `sample_rate` Hz.
     pub fn open(path: &Path, sample_rate: u32) -> Result<AudioDecoder, Error> {
         crate::init()?;
-        let input = ffmpeg::format::input(path)?;
+        let mut input = ffmpeg::format::input(path)?;
         let stream = input
             .streams()
             .find(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
@@ -844,6 +851,7 @@ impl AudioDecoder {
         let decoder = ffmpeg::codec::Context::from_parameters(stream.parameters())?
             .decoder()
             .audio()?;
+        crate::demux::only(&mut input, index);
         let origin = origin(&input);
         Ok(AudioDecoder {
             input,
