@@ -27,6 +27,10 @@ mod sys {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+mod font;
+
+pub use font::font_name;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("libass could not start")]
@@ -109,6 +113,8 @@ pub struct Fonts<'a> {
 /// One `.ass` script.
 pub struct Track<'l> {
     raw: NonNull<sys::ASS_Track>,
+    /// The library it was read with, which a renderer must share (see [`Renderer::render`]).
+    library: NonNull<sys::ASS_Library>,
     _library: PhantomData<&'l Library>,
 }
 
@@ -132,6 +138,7 @@ impl<'l> Track<'l> {
         };
         Ok(Track {
             raw: NonNull::new(raw).ok_or(Error::Read)?,
+            library: library.raw,
             _library: PhantomData,
         })
     }
@@ -151,9 +158,20 @@ impl Drop for Track<'_> {
     }
 }
 
-/// Draws tracks on frames of one size.
+/// Glyphs kept in each renderer's cache. libass keeps 10,000 by default.
+const GLYPH_CACHE_ITEMS: c_int = 1000;
+
+/// Megabytes of drawn glyphs each renderer keeps (half that again for combined images). With
+/// libass's far larger default, the ten-minute 1080p benchmark with 300 captions peaked about
+/// 50 MB higher than without captions; with 16 it stayed within a few MB, at the same speed,
+/// since a caption's glyphs are needed again only while it shows.
+const BITMAP_CACHE_MB: c_int = 16;
+
+/// Draws tracks on frames of one size. Its glyph caches are kept small, so memory stays level
+/// through a long render.
 pub struct Renderer<'l> {
     raw: NonNull<sys::ASS_Renderer>,
+    library: NonNull<sys::ASS_Library>,
     _library: PhantomData<&'l Library>,
 }
 
@@ -190,6 +208,7 @@ impl<'l> Renderer<'l> {
             .ok_or(Error::Renderer)?;
         let renderer = Renderer {
             raw,
+            library: library.raw,
             _library: PhantomData,
         };
         // SAFETY: `raw` is a live renderer; the strings outlive the call, and libass copies
@@ -197,6 +216,7 @@ impl<'l> Renderer<'l> {
         unsafe {
             sys::ass_set_frame_size(raw.as_ptr(), w, h);
             sys::ass_set_storage_size(raw.as_ptr(), w, h);
+            sys::ass_set_cache_limits(raw.as_ptr(), GLYPH_CACHE_ITEMS, BITMAP_CACHE_MB);
             sys::ass_set_fonts(
                 raw.as_ptr(),
                 file.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -211,10 +231,20 @@ impl<'l> Renderer<'l> {
 
     /// The images that show `track` at `ms` milliseconds, bottom first. They stay valid until
     /// the next call, which the borrows enforce.
+    ///
+    /// # Panics
+    ///
+    /// When `track` was read with another [`Library`] than this renderer's. The borrows only
+    /// make both outlive their libraries, so this is checked here.
     pub fn render<'r>(&'r mut self, track: &'r mut Track<'l>, ms: i64) -> Images<'r> {
+        assert_eq!(
+            self.library, track.library,
+            "the track was read with another libass library than the renderer's"
+        );
         let mut change: c_int = 0;
-        // SAFETY: renderer and track are live and come from the same library (both borrow
-        // one); libass owns the returned list until the next call on this renderer.
+        // SAFETY: renderer and track are live (each borrows its library) and come from the
+        // same library (checked above); libass owns the returned list until the next call on
+        // this renderer.
         let first = unsafe {
             sys::ass_render_frame(self.raw.as_ptr(), track.raw.as_ptr(), ms, &raw mut change)
         };
@@ -414,9 +444,160 @@ fn mix(under: u8, ink: u8, alpha: u32) -> u8 {
     ((u32::from(under) * (255 - alpha) + u32::from(ink) * alpha + 127) / 255) as u8
 }
 
+/// What the borrows forbid, checked by the compiler: each block below must fail to compile, and
+/// the first one shows the same calls used rightly.
+///
+/// ```
+/// use tandemcut_ass::{Fonts, Library, Renderer, Track};
+/// # fn main() -> Result<(), tandemcut_ass::Error> {
+/// let mut library = Library::new()?;
+/// library.add_font("font", &[])?;
+/// let mut track = Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n")?;
+/// let mut renderer = Renderer::new(&library, 64, 64, &Fonts::default())?;
+/// let images: Vec<_> = renderer.render(&mut track, 0).collect();
+/// drop(images);
+/// let again = renderer.render(&mut track, 1).count();
+/// # let _ = again;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Images of one moment are gone once the renderer draws the next:
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Fonts, Library, Renderer, Track};
+/// # fn main() -> Result<(), tandemcut_ass::Error> {
+/// # let library = Library::new()?;
+/// # let mut track = Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n")?;
+/// # let mut renderer = Renderer::new(&library, 64, 64, &Fonts::default())?;
+/// let first = renderer.render(&mut track, 0);
+/// let second = renderer.render(&mut track, 1);
+/// drop(first);
+/// # drop(second);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Images do not outlive their renderer:
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Fonts, Library, Renderer, Track};
+/// # fn main() -> Result<(), tandemcut_ass::Error> {
+/// # let library = Library::new()?;
+/// # let mut track = Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n")?;
+/// let images: Vec<_> = {
+///     let mut renderer = Renderer::new(&library, 64, 64, &Fonts::default())?;
+///     renderer.render(&mut track, 0).collect()
+/// };
+/// # drop(images);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Nor their track:
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Fonts, Library, Renderer, Track};
+/// # fn main() -> Result<(), tandemcut_ass::Error> {
+/// # let library = Library::new()?;
+/// # let mut renderer = Renderer::new(&library, 64, 64, &Fonts::default())?;
+/// let mut track = Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n")?;
+/// let images = renderer.render(&mut track, 0);
+/// drop(track);
+/// # drop(images);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A library outlives its tracks:
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Library, Track};
+/// # fn main() -> Result<(), tandemcut_ass::Error> {
+/// let library = Library::new()?;
+/// let track = Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n")?;
+/// drop(library);
+/// # drop(track);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// And its renderers:
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Fonts, Library, Renderer};
+/// # fn main() -> Result<(), tandemcut_ass::Error> {
+/// let library = Library::new()?;
+/// let renderer = Renderer::new(&library, 64, 64, &Fonts::default())?;
+/// drop(library);
+/// # drop(renderer);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Fonts are added before tracks or renderers are made, not while they live:
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Library, Track};
+/// # fn main() -> Result<(), tandemcut_ass::Error> {
+/// let mut library = Library::new()?;
+/// let track = Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n")?;
+/// library.add_font("late", &[])?;
+/// # drop(track);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// No libass object goes to another thread:
+///
+/// ```compile_fail
+/// fn send<T: Send>(_: T) {}
+/// send(tandemcut_ass::Library::new());
+/// ```
+///
+/// ```compile_fail
+/// fn share<T: Sync>(_: &T) {}
+/// let library = tandemcut_ass::Library::new().unwrap();
+/// share(&library);
+/// ```
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Library, Track};
+/// fn send<T: Send>(_: T) {}
+/// let library = Library::new().unwrap();
+/// send(Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n").unwrap());
+/// ```
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Fonts, Library, Renderer};
+/// fn send<T: Send>(_: T) {}
+/// let library = Library::new().unwrap();
+/// send(Renderer::new(&library, 64, 64, &Fonts::default()).unwrap());
+/// ```
+///
+/// ```compile_fail
+/// # use tandemcut_ass::{Fonts, Library, Renderer, Track};
+/// fn send<T: Send>(_: T) {}
+/// let library = Library::new().unwrap();
+/// let mut track = Track::from_ass(&library, "[Script Info]\nScriptType: v4.00+\n").unwrap();
+/// let mut renderer = Renderer::new(&library, 64, 64, &Fonts::default()).unwrap();
+/// send(renderer.render(&mut track, 0));
+/// ```
+#[allow(dead_code)]
+mod misuse {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "another libass library")]
+    fn a_track_from_another_library_is_refused() {
+        let (a, b) = (Library::new().unwrap(), Library::new().unwrap());
+        let mut track = Track::from_ass(&b, "[Script Info]\nScriptType: v4.00+\n").unwrap();
+        let mut renderer = Renderer::new(&a, 64, 64, &Fonts::default()).unwrap();
+        let _ = renderer.render(&mut track, 0).count();
+    }
 
     #[test]
     fn libass_colors_turn_transparency_into_opacity() {

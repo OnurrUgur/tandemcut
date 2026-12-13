@@ -8,7 +8,8 @@
 //!    frame showing at source time `in + (t − start)`. Each clip decodes straight through
 //!    ([`Hardware::Ranges`]: on VideoToolbox where it can); only a cut seeks.
 //! 2. **Compose**: the frame scaled onto the output size ([`Framing`]: `fill` crops the edges,
-//!    `fit` shows bars), or the background colour where no clip is.
+//!    `fit` shows bars), or the background colour where no clip is; then the captions of the
+//!    subtitle tracks drawn on it with libass ([`Overlay`], #16).
 //! 3. **Mix**: the project's sound, from the [`Mixer`].
 //! 4. **Write**: H.264 on VideoToolbox and AAC, to MP4 with the index first ([`Mp4Writer`]).
 //!
@@ -18,8 +19,9 @@
 //! itself: threads FFmpeg starts would run at default QoS, as macOS gives a new thread default
 //! QoS whatever its creator's.
 //!
-//! Clips start and end on the output's frame grid: a clip covers frames `round(start × fps)`
-//! to `round(end × fps)`. Where clips overlap, the later one shows from its start.
+//! Clips and captions start and end on the output's frame grid ([`frame_of`]): each covers
+//! frames `round(start × fps)` up to, not including, `round(end × fps)`. Where clips overlap, the
+//! later one shows from its start.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
@@ -36,6 +38,7 @@ use tandemcut_media::{
 };
 
 use crate::audio::{BLOCK_FRAMES, DEFAULT_SAMPLE_RATE, Mixer};
+use crate::captions::{Overlay, Subtitles};
 use crate::system::{self, Memory};
 
 /// Frames each queue between two stages holds.
@@ -58,7 +61,7 @@ pub struct RenderOptions {
     /// Picture size, both even. The project's when `None`.
     pub size: Option<(u32, u32)>,
     /// The part of the timeline to render, `(from, to)` in seconds. All of it when `None`: from 0
-    /// to the end of the last clip on the video and audio tracks.
+    /// to the end of the last clip on the video and audio tracks, or of the last caption.
     pub range: Option<(f64, f64)>,
 }
 
@@ -244,6 +247,8 @@ struct Plan {
     frames: u64,
     /// Runs of output frames with one clip, or none, in order; they cover every frame.
     segments: Vec<Segment>,
+    /// What the compose stage draws over every frame.
+    subtitles: Subtitles,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -302,14 +307,15 @@ impl Plan {
             ));
         }
 
+        let subtitles = Subtitles::new(project, base)?;
         let (from, to) = match options.range {
             Some(range) => range,
             None => {
-                let video_end = clips.iter().map(|c| c.1).fold(0.0, f64::max);
+                let video_end = clips.iter().map(|c| c.1).fold(subtitles.end, f64::max);
                 (0.0, video_end.max(Mixer::new(project, base).duration()))
             }
         };
-        let grid = |t: f64| (t * fps).round() as i64;
+        let grid = |t: f64| frame_of(t, fps);
         let (first, last) = (grid(from), grid(to));
         if last <= first {
             return Err(Error::Media(format!(
@@ -347,6 +353,7 @@ impl Plan {
             first,
             frames,
             segments,
+            subtitles,
         })
     }
 
@@ -354,6 +361,12 @@ impl Plan {
     fn time(&self, n: u64) -> f64 {
         (self.first + n as i64) as f64 / self.fps
     }
+}
+
+/// The frame of the timeline that `seconds` falls on at `fps`: the nearest one. Clips and
+/// captions both start and end on it, so a cut and a caption at the same time share a frame.
+pub(crate) fn frame_of(seconds: f64, fps: f64) -> i64 {
+    (seconds * fps).round() as i64
 }
 
 /// The clips of `track` that show a picture (video and images), sorted by start, as
@@ -441,7 +454,8 @@ fn run(
             }));
             threads.push(scope.spawn(move || {
                 system::lower_priority();
-                let mut compose = Composer::new(plan)?;
+                let library = plan.subtitles.library()?;
+                let mut compose = Composer::new(plan, library.as_ref())?;
                 for picture in pictures_out {
                     if frames_in.send(compose.frame(picture)?).is_err() {
                         break;
@@ -452,7 +466,8 @@ fn run(
         } else {
             threads.push(scope.spawn(move || {
                 system::lower_priority();
-                let mut compose = Composer::new(plan)?;
+                let library = plan.subtitles.library()?;
+                let mut compose = Composer::new(plan, library.as_ref())?;
                 let mut failed = None;
                 let result = decode(plan, &mut |p| match compose.frame(p) {
                     Ok(frame) => frames_in.send(frame).is_ok(),
@@ -592,29 +607,55 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
     Ok(())
 }
 
-/// The compose stage: places each picture on an output frame. Frames are shared, not copied:
-/// a decoded frame of the output's size goes on as it is, and a frame that shows again, or
-/// the background, is the same frame each time.
-struct Composer {
+/// The compose stage: places each picture on an output frame, then draws the subtitles on it.
+/// Frames are shared, not copied: a decoded frame of the output's size goes on as it is, and a
+/// frame that shows again, or the background, is the same frame each time, as long as the
+/// subtitles over it do not change.
+struct Composer<'a> {
+    plan: &'a Plan,
     framer: Framer,
     size: (u32, u32),
     background: Arc<VideoFrame>,
     /// The last decoded frame and what it became.
     last: Option<(Arc<VideoFrame>, Framing, Arc<VideoFrame>)>,
+    /// `None` without subtitles.
+    overlay: Option<Overlay<'a>>,
+    /// The output frame the next picture is for.
+    next: u64,
 }
 
-impl Composer {
-    fn new(plan: &Plan) -> Result<Composer, Error> {
+impl<'a> Composer<'a> {
+    /// `library` is the plan's subtitles' ([`Subtitles::library`]), made on this thread.
+    fn new(
+        plan: &'a Plan,
+        library: Option<&'a tandemcut_ass::Library>,
+    ) -> Result<Composer<'a>, Error> {
         let framer = Framer::new(plan.width, plan.height, plan.background)?;
+        let overlay = library
+            .map(|library| Overlay::new(library, &plan.subtitles, plan.width, plan.height))
+            .transpose()?;
         Ok(Composer {
+            plan,
             background: Arc::new(framer.blank()),
             size: (plan.width, plan.height),
             framer,
             last: None,
+            overlay,
+            next: 0,
         })
     }
 
     fn frame(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
+        let n = self.next;
+        self.next += 1;
+        let placed = self.place(picture)?;
+        match &mut self.overlay {
+            Some(overlay) => overlay.frame(placed, self.plan.first + n as i64),
+            None => Ok(placed),
+        }
+    }
+
+    fn place(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
         match picture {
             Picture::Background => Ok(Arc::clone(&self.background)),
             // Already the output's size: fill and fit both show all of it.
@@ -691,5 +732,160 @@ fn progress(frame: u64, total: u64, started: Instant) -> Progress {
         fps,
         eta: (fps > 0.0).then(|| Duration::from_secs_f64((total - frame) as f64 / fps)),
         memory: system::memory(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A 320 × 180 project at 30 fps with no video and one subtitle track: captions as
+    /// `(start, end)`, in the DejaVu font the libass bindings test with.
+    fn captions_only(captions: &[(f64, f64)]) -> Project {
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf");
+        let captions: Vec<_> = captions
+            .iter()
+            .enumerate()
+            .map(|(i, (start, end))| {
+                json!({"id": format!("s_{i}"), "start": start, "end": end, "text": "Altyazı"})
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "tandemcut": "0.1",
+            "rev": 0,
+            "head": "0000000000000000",
+            "settings": {"width": 320, "height": 180, "fps": 30.0, "background": "#334455"},
+            "assets": [{"id": "a_font", "kind": "font", "path": font.to_str().unwrap()}],
+            "tracks": [{"id": "t_s", "kind": "subtitle",
+                        "style": {"font": "a_font", "size": 30, "color": "#FFFFFF"},
+                        "captions": captions}]
+        }))
+        .unwrap()
+    }
+
+    /// Composes every frame of `plan` from the background, as the compose stage does.
+    fn compose(plan: &Plan) -> Vec<Arc<VideoFrame>> {
+        let library = plan.subtitles.library().unwrap();
+        let mut composer = Composer::new(plan, library.as_ref()).unwrap();
+        (0..plan.frames)
+            .map(|_| composer.frame(Picture::Background).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_whole_project_runs_to_the_end_of_the_last_caption() {
+        let p = captions_only(&[(0.5, 1.0), (2.0, 3.5)]);
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        assert_eq!(plan.frames, 105);
+        assert_eq!(plan.subtitles.scripts.len(), 1);
+    }
+
+    #[test]
+    fn each_frame_shows_the_captions_of_its_own_time() {
+        let p = captions_only(&[(0.5, 1.0)]);
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let frames = compose(&plan);
+        let blank = &frames[0];
+        // Frames 15 to 29 (0.5 s up to 1 s) carry the caption, one frame shared by all.
+        for (n, frame) in frames.iter().enumerate() {
+            let shown = (15..30).contains(&n);
+            assert_eq!(!Arc::ptr_eq(frame, blank), shown, "frame {n}");
+            assert!(
+                Arc::ptr_eq(frame, if shown { &frames[15] } else { blank }),
+                "frame {n}"
+            );
+        }
+        assert_ne!(frames[15].planes, blank.planes);
+    }
+
+    #[test]
+    fn a_range_shows_the_captions_of_its_part_of_the_timeline() {
+        let p = captions_only(&[(1.5, 1.6)]);
+        let options = RenderOptions {
+            range: Some((1.0, 2.0)),
+            ..RenderOptions::new("out.mp4")
+        };
+        let plan = Plan::new(&p, Path::new("/"), &options).unwrap();
+        let frames = compose(&plan);
+        let drawn: Vec<usize> = (0..frames.len())
+            .filter(|&n| !Arc::ptr_eq(&frames[n], &frames[0]))
+            .collect();
+        // Frames at 1.5, 1.533 and 1.567 s: the caption ends at 1.6 s, the next frame's time.
+        assert_eq!(drawn, [15, 16, 17]);
+    }
+
+    #[test]
+    fn a_caption_shows_on_the_frames_a_clip_with_its_times_would_cover() {
+        // Millisecond times that centiseconds put on the wrong frame, and rates where a frame is
+        // shorter than a centisecond or not a whole number of them.
+        for (start, end) in [(0.065, 1.101), (1.234, 1.5), (0.0, 0.05), (1.0, 1.1)] {
+            for fps in [30.0, 23.976, 60.0, 120.0] {
+                for range in [None, Some((1.0, 2.0))] {
+                    let mut p = captions_only(&[(start, end)]);
+                    p.settings.fps = fps;
+                    let options = RenderOptions {
+                        range,
+                        ..RenderOptions::new("out.mp4")
+                    };
+                    let plan = Plan::new(&p, Path::new("/"), &options).unwrap();
+                    let frames = compose(&plan);
+                    // The documented rule for frame `k` of the timeline, worked out here apart
+                    // from how the overlay is timed.
+                    let (from, to) = ((start * fps).round(), (end * fps).round());
+                    let shows: Vec<bool> = (0..plan.frames)
+                        .map(|n| {
+                            let k = (plan.first + n as i64) as f64;
+                            from <= k && k < to
+                        })
+                        .collect();
+                    let blank = shows.iter().position(|s| !s).map(|n| &frames[n]);
+                    for (n, frame) in frames.iter().enumerate() {
+                        let drawn = match blank {
+                            Some(blank) => !Arc::ptr_eq(frame, blank),
+                            None => frame.planes[0].data.iter().any(|&y| y > 200),
+                        };
+                        assert_eq!(
+                            drawn,
+                            shows[n],
+                            "{start}–{end} s at {fps} fps, range {range:?}: frame {n} at {} s",
+                            plan.time(n as u64)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_caption_and_a_clip_starting_at_the_same_time_start_on_the_same_frame() {
+        // 1.234 s at 30 fps is frame 37.02: both start on frame 37.
+        let mut p = captions_only(&[(1.234, 2.0)]);
+        p.assets.push(
+            serde_json::from_value(json!({"id": "a_img", "kind": "image", "path": "still.png"}))
+                .unwrap(),
+        );
+        p.tracks.insert(
+            0,
+            serde_json::from_value(json!({"id": "t_v", "kind": "video", "clips": [
+                {"id": "c_1", "asset": "a_img", "start": 1.234, "duration": 1.0}
+            ]}))
+            .unwrap(),
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let cut = plan
+            .segments
+            .iter()
+            .find(|s| s.clip.is_some())
+            .map(|s| s.from)
+            .unwrap();
+        assert_eq!(cut, 37);
+        // Composed from the background alone: only the caption tells the frames apart.
+        let frames = compose(&plan);
+        let caption = (0..frames.len())
+            .find(|&n| !Arc::ptr_eq(&frames[n], &frames[0]))
+            .unwrap();
+        assert_eq!(caption as u64, cut);
     }
 }
