@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use crate::model::{Caption, CaptionBox, Extra, Project, Settings, Style, Track};
+use crate::model::{Caption, CaptionBox, Extra, Project, Settings, Style, Track, Word};
 
 /// Caption size by default, as a share of the output height: 64 px at 1920.
 const SIZE: f64 = 1.0 / 30.0;
@@ -142,9 +142,37 @@ pub struct Span {
     pub word: Option<usize>,
 }
 
+/// A caption's words split into paragraphs at the line breaks of its text: each text line takes
+/// as many words as it has, in order. When the words do not spell the lines (an edited text, say),
+/// they stay one paragraph.
+fn word_paragraphs<'a>(text: &str, words: &'a [Word]) -> Vec<&'a [Word]> {
+    let lines: Vec<Vec<&str>> = text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let spelled = lines
+        .iter()
+        .flatten()
+        .copied()
+        .eq(words.iter().map(|w| w.text.trim()));
+    if lines.len() < 2 || !spelled {
+        return vec![words];
+    }
+    let mut rest = words;
+    lines
+        .iter()
+        .map(|line| {
+            let (paragraph, after) = rest.split_at(line.len());
+            rest = after;
+            paragraph
+        })
+        .collect()
+}
+
 /// Breaks a caption into lines and spans with the look's rules. With per-word times the words
-/// are those of `words`; otherwise they are the caption's text split at spaces, and a line break
-/// in the text is kept.
+/// are those of `words`; otherwise they are the caption's text split at spaces. Either way a line
+/// break in the text is kept (with words, when they match the text's lines in order).
 pub fn layout(caption: &Caption, look: &Look) -> Layout {
     let shown = |w: &str| {
         if look.uppercase {
@@ -163,7 +191,10 @@ pub fn layout(caption: &Caption, look: &Look) -> Layout {
             .filter(|l| !l.is_empty())
             .collect()
     } else {
-        vec![words.iter().map(|w| shown(w.text.trim())).collect()]
+        word_paragraphs(&caption.text, words)
+            .into_iter()
+            .map(|p| p.iter().map(|w| shown(w.text.trim())).collect())
+            .collect()
     };
     let mut lines = Vec::new();
     for paragraph in paragraphs {
@@ -210,7 +241,7 @@ pub fn layout(caption: &Caption, look: &Look) -> Layout {
 
 /// Greedy line breaking at spaces: as many words as fit in `max` characters; a longer word gets a
 /// line of its own.
-fn wrap(words: Vec<String>, max: usize) -> Vec<Vec<String>> {
+pub(crate) fn wrap(words: Vec<String>, max: usize) -> Vec<Vec<String>> {
     let mut lines: Vec<Vec<String>> = Vec::new();
     let mut length = 0;
     for word in words {
@@ -460,6 +491,42 @@ mod tests {
                 end: 3.0,
                 word: None
             }]
+        );
+    }
+
+    #[test]
+    fn a_generated_two_line_caption_keeps_its_line_break_without_max_chars() {
+        let c = caption(
+            "Here we\ngo again",
+            Some(vec![
+                ("Here", 1.0, 1.2),
+                ("we", 1.2, 1.4),
+                ("go", 1.4, 1.6),
+                ("again", 1.6, 2.0),
+            ]),
+        );
+        let l = layout(&c, &look(None, true));
+        assert_eq!(l.lines, [vec!["Here", "we"], vec!["go", "again"]]);
+        // The spans still count words over all lines.
+        assert_eq!(l.spans.iter().filter_map(|s| s.word).max(), Some(3));
+    }
+
+    #[test]
+    fn words_that_do_not_spell_the_text_lines_stay_one_paragraph() {
+        let words = Some(vec![
+            ("Hi", 1.2, 1.5),
+            ("there", 1.6, 2.0),
+            ("you", 2.1, 2.4),
+        ]);
+        let one_line = caption("Hi there you", words.clone());
+        assert_eq!(
+            layout(&one_line, &look(None, true)).lines,
+            [vec!["Hi", "there", "you"]]
+        );
+        let edited = caption("Hello\nthere you", words);
+        assert_eq!(
+            layout(&edited, &look(None, true)).lines,
+            [vec!["Hi", "there", "you"]]
         );
     }
 
