@@ -286,7 +286,7 @@ pub fn asset_id(file: &Path) -> String {
 }
 
 /// `base`, or `base_2`, `base_3`, ... whichever is free.
-fn free_id(base: &str, taken: &HashSet<String>) -> String {
+pub(crate) fn free_id(base: &str, taken: &HashSet<String>) -> String {
     if !taken.contains(base) {
         return base.to_owned();
     }

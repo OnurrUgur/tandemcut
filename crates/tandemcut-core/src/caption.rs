@@ -439,6 +439,7 @@ mod tests {
                     })
                     .collect()
             }),
+            clip: None,
             extra: Extra::new(),
         }
     }

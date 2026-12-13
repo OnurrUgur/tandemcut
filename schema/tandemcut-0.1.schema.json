@@ -616,6 +616,13 @@
           "items": {
             "$ref": "#/$defs/Word"
           }
+        },
+        "clip": {
+          "description": "The clip whose speech this caption was transcribed from, written by `tandemcut\ntranscribe`. Transcribing another clip does not replace it without being told where to\nwrite (#15). The clip may have been removed since.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

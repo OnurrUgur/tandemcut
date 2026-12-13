@@ -347,6 +347,11 @@ pub struct Caption {
     /// Per-word times, used for highlight-the-current-word styles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<Vec<Word>>,
+    /// The clip whose speech this caption was transcribed from, written by `tandemcut
+    /// transcribe`. Transcribing another clip does not replace it without being told where to
+    /// write (#15). The clip may have been removed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }

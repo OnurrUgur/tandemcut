@@ -415,8 +415,14 @@ fn transcribe(
     opts: &EditOpts,
 ) -> Result<ExitCode, Failure> {
     let read = tandemcut_core::read_file(path).map_err(|e| Failure::input(anyhow!("{e}")))?;
-    let plan = crate::transcribe::plan(cmd, &read, path).map_err(Failure::input)?;
+    let transcription =
+        crate::transcribe::plan(cmd, &read, path).map_err(|e| match e.downcast() {
+            Ok(model) => Failure::Model(model),
+            Err(e) => Failure::input(e),
+        })?;
     let session = open_session(path)?;
+    let taken = session.taken_ids().map_err(Failure::apply)?;
+    let plan = transcription.into_plan(&taken);
     let project = session.project().clone();
     let base = opts.base.unwrap_or(read.rev);
     finish(session, &project, plan, base, opts)
@@ -1048,6 +1054,7 @@ fn plan_subs_import(
         captions: Value::Array(captions),
         from: None,
         to: None,
+        clip: None,
     });
     Ok(Plan {
         ops,
@@ -1247,6 +1254,8 @@ fn pretty(value: &Value) -> String {
 /// Why an edit command failed, with the exit code that says so.
 pub(crate) enum Failure {
     Input(anyhow::Error),
+    /// A speech model that could not be downloaded, or that changed on disk (#15).
+    Model(crate::transcribe::ModelFailure),
     Apply(ApplyError),
     /// An undo or redo found that a later change touched the same things.
     UndoConflict(tandemcut_core::Conflict),
@@ -1282,6 +1291,11 @@ impl Failure {
                 EXIT_INVALID_INPUT,
                 json!({"code": "BAD_INPUT", "message": format!("{e:#}")}),
                 vec![format!("{e:#}")],
+            ),
+            Failure::Model(e) => (
+                e.exit,
+                json!({"code": e.code, "message": e.message}),
+                vec![e.message],
             ),
             Failure::Apply(ApplyError::Conflict(c)) if c.op == EXTERNAL_EDIT => {
                 return Failure::StaleSave {
@@ -1536,11 +1550,20 @@ impl Failure {
     }
 }
 
+/// A value for a human line. A long one (all the captions of a track, say) is shortened: the
+/// JSON output keeps it whole.
 fn shown(v: &Value) -> String {
+    const LONGEST: usize = 120;
     if v.is_null() {
-        "nothing".to_owned()
-    } else {
-        v.to_string()
+        return "nothing".to_owned();
+    }
+    let text = v.to_string();
+    if text.chars().count() <= LONGEST {
+        return text;
+    }
+    match v {
+        Value::Array(items) => format!("{} items", items.len()),
+        _ => text.chars().take(LONGEST - 1).chain(['…']).collect(),
     }
 }
 
@@ -1552,5 +1575,5 @@ fn describe_record(r: &Record) -> String {
             r.rev
         );
     }
-    format!("{} at rev {}: {} {}", r.by, r.rev, r.op, r.args)
+    format!("{} at rev {}: {} {}", r.by, r.rev, r.op, shown(&r.args))
 }

@@ -57,7 +57,8 @@ impl Rules {
 
 /// The `replace_captions` operation that puts `words`, recognized in `clip`'s source, on
 /// `track` as captions. It covers the clip's time range on the timeline, so captions elsewhere
-/// on the track, and edits to them, stay as they are; no words clears the range.
+/// on the track, and edits to them, stay as they are; no words clears the range. Each caption
+/// names the clip, and the operation depends on the clip's place, so a trim meanwhile conflicts.
 ///
 /// The earlier clip owns an overlap: where `clip` starts before an earlier clip on its own
 /// track (`clip_track`) ends (a transition), the range starts at that clip's end, so its
@@ -103,7 +104,8 @@ pub fn captions_op(
     let captions = group(&words, &Rules::for_track(track, settings), end);
     let captions = captions
         .into_iter()
-        .map(|caption| {
+        .map(|mut caption| {
+            caption.clip = Some(clip.id.clone());
             let mut value = serde_json::to_value(caption).expect("a caption always serializes");
             // No `id`: the operation gives each caption the next free one.
             if let Some(map) = value.as_object_mut() {
@@ -117,6 +119,7 @@ pub fn captions_op(
         captions: Value::Array(captions),
         from: Some(from),
         to: Some(end),
+        clip: Some(clip.id.clone()),
     }))
 }
 
@@ -269,6 +272,7 @@ fn caption(words: Vec<Word>, rules: &Rules) -> Caption {
         end: words.iter().map(|w| w.end).fold(words[0].end, f64::max),
         text,
         words: Some(words),
+        clip: None,
         extra: Extra::new(),
     }
 }

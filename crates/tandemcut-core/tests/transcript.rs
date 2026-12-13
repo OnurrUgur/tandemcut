@@ -343,6 +343,7 @@ fn the_operation_replaces_only_the_clips_range_and_validates() {
         from,
         to,
         ref captions,
+        ref clip,
         ..
     } = op
     else {
@@ -350,6 +351,8 @@ fn the_operation_replaces_only_the_clips_range_and_validates() {
     };
     // c_2 starts at 7.5, but c_1 runs to 7.8 and owns the overlap.
     assert_eq!((from, to), (Some(7.8), Some(c_2.end().unwrap())));
+    // The operation depends on c_2's place, and each caption names it.
+    assert_eq!(clip.as_deref(), Some("c_2"));
     assert!(
         captions
             .as_array()
@@ -378,6 +381,12 @@ fn the_operation_replaces_only_the_clips_range_and_validates() {
     assert_eq!(got.len(), 3, "{got:?}");
     assert_eq!(got[0].0, "s_1"); // outside the clip: untouched
     assert_eq!((got[1].1, got[2].1), ("Here we go.", "Next part"));
+    assert_eq!(captions[0].clip, None);
+    assert!(
+        captions[1..]
+            .iter()
+            .all(|c| c.clip.as_deref() == Some("c_2"))
+    );
     assert!(close(got[1].2, 8.0) && close(got[2].2, 10.0), "{got:?}");
 
     ops::apply(&mut value, &inverse, Checks::default()).unwrap();

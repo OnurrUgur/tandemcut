@@ -143,6 +143,10 @@ pub enum Op {
     /// new ones must start there too, so re-transcribing one clip leaves the rest of the track,
     /// and edits to it, alone (#15). `null` then removes only those captions, and the list once
     /// empty. Times are never negative, so `from` must be 0 or more.
+    ///
+    /// `clip` names the clip the captions were transcribed from: the change then also depends on
+    /// that clip's `start`, `in` and `out`, so trimming or moving it while it was being
+    /// transcribed is a conflict, not captions at the old times.
     ReplaceCaptions {
         track: String,
         captions: Value,
@@ -150,6 +154,8 @@ pub enum Op {
         from: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<String>,
     },
     SetSettings(SettingsArgs),
     AddMarker {
@@ -536,9 +542,15 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
             captions,
             from,
             to,
+            clip,
         } => {
             if !(captions.is_array() || captions.is_null()) {
                 return Err(OpError::new("BAD_ARGS", "captions must be a list or null"));
+            }
+            if let Some(clip) = clip
+                && find_clip(doc, clip).is_none()
+            {
+                return Err(not_found("clip", clip));
             }
             let range = caption_range(*from, *to)?;
             if let Some(range) = range {
@@ -571,6 +583,7 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
                     captions: old.unwrap_or(Value::Null),
                     from: None,
                     to: None,
+                    clip: None,
                 });
             };
             // The inverse restores an absent list with `null`, and a present one, even empty,
@@ -605,6 +618,7 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
                 },
                 from: *from,
                 to: *to,
+                clip: None,
             })
         }
         Op::SetSettings(args) => {
@@ -743,11 +757,21 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
         Op::RemoveCaption { id, .. } => put(format!("captions.{id}")),
         Op::ReplaceCaptions {
             track,
-            from: Some(from),
-            to: Some(to),
+            from,
+            to,
+            clip,
             ..
-        } => put(format!("tracks.{track}.captions@{from}..{to}")),
-        Op::ReplaceCaptions { track, .. } => put(format!("tracks.{track}.captions")),
+        } => {
+            match (from, to) {
+                (Some(from), Some(to)) => put(format!("tracks.{track}.captions@{from}..{to}")),
+                _ => put(format!("tracks.{track}.captions")),
+            }
+            if let Some(clip) = clip {
+                for field in ["start", "in", "out"] {
+                    put(format!("clips.{clip}.{field}"));
+                }
+            }
+        }
         Op::SetSettings(a) => a.fields.keys().for_each(|k| put(format!("settings.{k}"))),
         Op::AddMarker { marker, .. } => put(format!("markers.{}", str_id(marker))),
         Op::RemoveMarker { id, .. } => put(format!("markers.{id}")),
