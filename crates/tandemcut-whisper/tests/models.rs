@@ -54,7 +54,7 @@ fn model() -> Model {
         repo: "example/models",
         file: "ggml-tiny-test.bin",
         sha256: Box::leak(digest.into_boxed_str()),
-        megabytes: 1,
+        bytes: BODY.len() as u64,
     }
 }
 
@@ -177,4 +177,61 @@ fn the_pinned_table_is_well_formed_and_unknown_names_are_refused() {
         text.contains("\"huge\"") && text.contains("small"),
         "{text}"
     );
+}
+
+#[test]
+fn curl_is_https_only_and_gives_up_on_a_stalled_connection() {
+    let args = models::curl_args("https://huggingface.co/x");
+    let joined = args.join(" ");
+    for flag in [
+        "--fail",
+        "--proto =https",
+        "--proto-redir =https",
+        "--connect-timeout 20",
+        "--speed-limit 1024 --speed-time 60",
+    ] {
+        assert!(joined.contains(flag), "{flag} missing: {joined}");
+    }
+    assert_eq!(
+        args.last().map(String::as_str),
+        Some("https://huggingface.co/x")
+    );
+}
+
+#[test]
+fn part_files_of_killed_downloads_are_removed_and_running_ones_kept() {
+    let dir = scratch("stale");
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = model();
+    let own = std::process::id();
+    for name in [
+        "ggml-tiny-test.bin.part-999991".to_owned(),
+        "ggml-tiny-test.bin.part-4242".to_owned(),
+        format!("ggml-tiny-test.bin.part-{own}"),
+        "ggml-other.bin.part-999991".to_owned(),
+        "ggml-tiny-test.bin".to_owned(),
+    ] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    models::remove_stale_parts(&dir, &m, &|pid| pid == 4242).unwrap();
+    let mut kept = vec![
+        "ggml-other.bin.part-999991".to_owned(),
+        "ggml-tiny-test.bin".to_owned(),
+        "ggml-tiny-test.bin.part-4242".to_owned(),
+        format!("ggml-tiny-test.bin.part-{own}"),
+    ];
+    kept.sort();
+    assert_eq!(files(&dir), kept);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_download_cleans_up_after_one_that_was_killed() {
+    let dir = scratch("killed");
+    std::fs::create_dir_all(&dir).unwrap();
+    // No process has this id (it is above the usual limits), so the file is a killed one's.
+    std::fs::write(dir.join("ggml-tiny-test.bin.part-4000000000"), b"half").unwrap();
+    models::download(&dir, &model(), &Fake::new(BODY), &mut |_| {}).unwrap();
+    assert_eq!(files(&dir), ["ggml-tiny-test.bin"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

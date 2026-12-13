@@ -122,3 +122,59 @@ fn download_keeps_a_file_already_there() {
         stdout(&out)
     );
 }
+
+/// A fake `curl` in `bin` that writes its arguments to `bin/args` and fails like a 404.
+#[cfg(unix)]
+fn failing_curl(bin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" > '{}'\necho 'curl: (22) The requested URL returned error: 404' >&2\nexit 22\n",
+        bin.join("args").display()
+    );
+    std::fs::write(bin.join("curl"), script).unwrap();
+    std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `tandemcut models <args>` with `bin` first on `PATH`.
+#[cfg(unix)]
+fn models_with_path(cache: &Path, bin: &Path, args: &[&str]) -> Output {
+    let path = std::env::var("PATH").unwrap_or_default();
+    Command::new(env!("CARGO_BIN_EXE_tandemcut"))
+        .arg("models")
+        .args(args)
+        .env("TANDEMCUT_CACHE_DIR", cache)
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn force_downloads_again_and_a_failed_download_exits_5_keeping_the_file() {
+    let cache = Scratch::new("force");
+    let dir = cache.0.join("models");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ggml-small-q5_1.bin"), b"placeholder").unwrap();
+    let bin = cache.0.join("bin");
+    failing_curl(&bin);
+
+    // Without --force the file is kept and curl never runs.
+    let out = models_with_path(&cache.0, &bin, &["download", "small"]);
+    assert!(out.status.success());
+    assert!(!bin.join("args").exists(), "curl ran without --force");
+
+    let out = models_with_path(&cache.0, &bin, &["download", "small", "--force"]);
+    assert_eq!(out.status.code(), Some(5));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("404"), "{err}");
+    let args = std::fs::read_to_string(bin.join("args")).unwrap();
+    assert!(args.contains("--connect-timeout 20"), "{args}");
+    assert!(args.contains("ggml-small-q5_1.bin"), "{args}");
+    assert_eq!(
+        std::fs::read(dir.join("ggml-small-q5_1.bin")).unwrap(),
+        b"placeholder"
+    );
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert_eq!(left.len(), 1, "a part file was left behind");
+}

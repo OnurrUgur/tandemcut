@@ -8,6 +8,10 @@ use clap::Subcommand;
 use serde_json::json;
 use tandemcut_whisper::models::{self, Curl, Model, Purpose};
 
+/// `models download` exit code when the download or its hash check failed (1 is a wrong name,
+/// 2 a downloaded file that `list --check` found changed).
+pub const EXIT_DOWNLOAD_FAILED: u8 = 5;
+
 #[derive(Debug, Subcommand)]
 pub enum ModelsCmd {
     /// List the models, their size and whether they are downloaded.
@@ -52,7 +56,7 @@ pub fn run(cmd: ModelsCmd) -> Result<ExitCode> {
                             "name": m.name,
                             "purpose": purpose(m),
                             "file": m.file,
-                            "megabytes": m.megabytes,
+                            "bytes": m.bytes,
                             "sha256": m.sha256,
                             "url": m.url(),
                             "downloaded": path.is_some(),
@@ -74,7 +78,8 @@ pub fn run(cmd: ModelsCmd) -> Result<ExitCode> {
                     let state = match (path, checked) {
                         (None, _) => "not downloaded",
                         (Some(_), Some(false)) => "downloaded, HASH DOES NOT MATCH",
-                        (Some(_), _) => "downloaded",
+                        (Some(_), Some(true)) => "downloaded, hash checked",
+                        (Some(_), None) => "downloaded",
                     };
                     let default = if m.name == models::DEFAULT {
                         ", default"
@@ -84,7 +89,7 @@ pub fn run(cmd: ModelsCmd) -> Result<ExitCode> {
                     println!(
                         "  {:<14} {:>4} MB  {:<6} {state}{default}",
                         m.name,
-                        m.megabytes,
+                        megabytes(m),
                         purpose(m)
                     );
                 }
@@ -103,21 +108,36 @@ pub fn run(cmd: ModelsCmd) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             eprintln!(
-                "Downloading {} (about {} MB) from {}",
+                "Downloading {} ({} MB) from {}",
                 model.name,
-                model.megabytes,
+                megabytes(model),
                 model.url()
             );
             let mut shown = 0;
-            let path = models::download(&dir, model, &Curl, &mut |bytes| {
+            let downloaded = models::download(&dir, model, &Curl::default(), &mut |bytes| {
                 shown = report(model, bytes, shown);
-            })
-            .map_err(|e| anyhow!(e))?;
+            });
+            let path = match downloaded {
+                Ok(path) => path,
+                // The network or the bytes failed, not the request: its own exit code, so a
+                // script can tell "try again later" from "wrong name".
+                Err(e @ (models::Error::Download { .. } | models::Error::HashMismatch { .. })) => {
+                    eprintln!();
+                    eprintln!("error: {e}");
+                    return Ok(ExitCode::from(EXIT_DOWNLOAD_FAILED));
+                }
+                Err(e) => return Err(anyhow!(e)),
+            };
             eprintln!();
             println!("{} downloaded and checked: {}", model.name, path.display());
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Size in megabytes (10^6 bytes), rounded, for people.
+fn megabytes(m: &Model) -> u64 {
+    (m.bytes + 500_000) / 1_000_000
 }
 
 fn purpose(m: &Model) -> &'static str {
@@ -129,7 +149,7 @@ fn purpose(m: &Model) -> &'static str {
 
 /// Prints the percentage on one stderr line when it moves by a whole percent, and returns it.
 fn report(model: &Model, bytes: u64, shown: u64) -> u64 {
-    let total = u64::from(model.megabytes.max(1)) * 1_000_000;
+    let total = model.bytes.max(1);
     let percent = (bytes * 100 / total).min(99);
     if percent > shown {
         eprint!("\r  {percent:>2}%  {:.1} MB", bytes as f64 / 1e6);

@@ -29,9 +29,9 @@ pub struct Model {
     pub file: &'static str,
     /// SHA-256 of the file, lower-case hex.
     pub sha256: &'static str,
-    /// Rounded size in megabytes, for listing and progress only (the spike measured the speech
-    /// models; the VAD model's size is a guess).
-    pub megabytes: u32,
+    /// Exact size in bytes, as Hugging Face serves it; for listing and progress only (the hash
+    /// is what is checked).
+    pub bytes: u64,
 }
 
 impl Model {
@@ -56,7 +56,7 @@ pub const MODELS: &[Model] = &[
         repo: "ggerganov/whisper.cpp",
         file: "ggml-base-q5_1.bin",
         sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
-        megabytes: 57,
+        bytes: 59_707_625,
     },
     Model {
         name: "small",
@@ -64,7 +64,7 @@ pub const MODELS: &[Model] = &[
         repo: "ggerganov/whisper.cpp",
         file: "ggml-small-q5_1.bin",
         sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
-        megabytes: 181,
+        bytes: 190_085_487,
     },
     Model {
         name: "medium",
@@ -72,7 +72,7 @@ pub const MODELS: &[Model] = &[
         repo: "ggerganov/whisper.cpp",
         file: "ggml-medium-q5_0.bin",
         sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
-        megabytes: 514,
+        bytes: 539_212_467,
     },
     Model {
         name: "silero-v5.1.2",
@@ -80,7 +80,7 @@ pub const MODELS: &[Model] = &[
         repo: "ggml-org/whisper-vad",
         file: "ggml-silero-v5.1.2.bin",
         sha256: "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
-        megabytes: 1,
+        bytes: 885_098,
     },
 ];
 
@@ -144,7 +144,52 @@ pub trait Source {
 
 /// Downloads with the `curl` command, which ships with macOS, so no HTTP library is linked.
 /// HTTPS only, redirects followed (Hugging Face sends files from its CDN).
-pub struct Curl;
+pub struct Curl {
+    program: PathBuf,
+}
+
+impl Default for Curl {
+    /// The `curl` found on `PATH`.
+    fn default() -> Curl {
+        Curl::at("curl")
+    }
+}
+
+impl Curl {
+    /// Runs the `curl` at `program` (tests pass a fake one).
+    pub fn at(program: impl Into<PathBuf>) -> Curl {
+        Curl {
+            program: program.into(),
+        }
+    }
+}
+
+/// The arguments `Curl` runs `curl` with: fail on HTTP errors, HTTPS only (redirects too), and
+/// give up on a connection that takes 20 s to open or moves under 1 KB/s for a minute, so a
+/// stalled download ends instead of hanging.
+pub fn curl_args(url: &str) -> Vec<String> {
+    [
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "20",
+        "--speed-limit",
+        "1024",
+        "--speed-time",
+        "60",
+        url,
+    ]
+    .map(String::from)
+    .to_vec()
+}
 
 impl Source for Curl {
     fn fetch(&self, url: &str, out: &mut dyn Write) -> Result<(), Error> {
@@ -152,22 +197,20 @@ impl Source for Curl {
             url: url.into(),
             message,
         };
-        let mut child = Command::new("curl")
-            .args(["--fail", "--silent", "--show-error", "--location"])
-            .args([
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--retry",
-                "2",
-            ])
-            .arg(url)
+        let mut child = Command::new(&self.program)
+            .args(curl_args(url))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| failed(format!("cannot run curl: {e}")))?;
-        let copied = io::copy(child.stdout.as_mut().expect("piped"), out);
+        let mut stdout = child.stdout.take().expect("piped");
+        let copied = io::copy(&mut stdout, out);
+        // If writing failed (a full disk), curl is still writing to the pipe: close it and stop
+        // curl, or both sides wait for each other forever.
+        drop(stdout);
+        if copied.is_err() {
+            let _ = child.kill();
+        }
         let mut stderr = String::new();
         if let Some(mut pipe) = child.stderr.take() {
             let _ = pipe.read_to_string(&mut stderr);
@@ -204,6 +247,7 @@ pub fn download(
     progress: &mut dyn FnMut(u64),
 ) -> Result<PathBuf, Error> {
     std::fs::create_dir_all(dir)?;
+    remove_stale_parts(dir, model, &process_alive)?;
     let target = dir.join(model.file);
     let part = dir.join(format!("{}.part-{}", model.file, std::process::id()));
     let result = (|| {
@@ -232,6 +276,43 @@ pub fn download(
         let _ = std::fs::remove_file(&part);
     }
     result
+}
+
+/// Removes `model`'s part files (`<file>.part-<pid>`) left by downloads that were killed, which
+/// can be hundreds of megabytes. A part file whose process is still `alive` is another download
+/// running now, so it is kept.
+pub fn remove_stale_parts(
+    dir: &Path,
+    model: &Model,
+    alive: &dyn Fn(u32) -> bool,
+) -> io::Result<()> {
+    let prefix = format!("{}.part-", model.file);
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !alive(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a process with this id is running, asked with `kill -0` so no system library is
+/// linked. When that can't be asked, the process counts as running and its file is kept.
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_or(true, |status| status.success())
 }
 
 /// Writes to the file and the hash at once, and reports how far it got.
