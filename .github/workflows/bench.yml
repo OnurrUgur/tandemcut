@@ -1,0 +1,72 @@
+name: Memory benchmark
+
+# Peak memory while rendering 1080p30 (#13, decision D10): bench/memory.sh.
+# - Every push to main, and pull requests that change the benchmark: 1 and 10 minutes.
+# - Weekly, and by hand from the Actions tab: 1, 10 and 60 minutes (the 60-minute render takes
+#   most of an hour on the runner).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "bench/**"
+      - ".github/workflows/bench.yml"
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Project lengths to render, in minutes"
+        default: "1 10 60"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  memory:
+    name: Peak memory while rendering
+    runs-on: macos-latest
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 180 || 45 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - id: ffmpeg
+        run: |
+          brew install ffmpeg pkg-config
+          echo "version=$(pkg-config --modversion libavcodec)" >> "$GITHUB_OUTPUT"
+      # A release build of its own; the generated source video stays out of the cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/bench-media
+          key: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-
+      # The runner is a virtual Mac: H.264 decodes in software there (#86) and VideoToolbox
+      # encodes in software, so its numbers are higher than on a real Mac. D10's 500 MB limit
+      # applies here; the 300 MB of #12 is for a real Mac (see bench/README.md).
+      - name: Render and measure
+        env:
+          MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || (github.event_name == 'schedule' && '1 10 60' || '1 10') }}
+        run: bench/memory.sh $MINUTES
+      - name: Table
+        if: always()
+        run: cat bench/results/*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: memory-benchmark
+          path: bench/results/
+          if-no-files-found: warn

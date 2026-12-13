@@ -1,0 +1,129 @@
+#!/bin/sh
+# Peak memory while rendering 1080p30 projects of several lengths (#13, decision D10). macOS only:
+# it reads `/usr/bin/time -l`.
+#
+#   bench/memory.sh [MINUTES ...]        default: 1 10 60
+#
+# 1. Makes a 5-minute 1080p30 source with the ffmpeg command, once: testsrc2 and a 440 Hz sine,
+#    H.264 at 12 Mbit/s with a keyframe every 2 s, AAC. Kept in target/bench-media.
+# 2. For each length, builds a project of 30-second clips cut from it (two cuts a minute) and
+#    renders it with the render_memory example under `/usr/bin/time -l`.
+# 3. Writes bench/results/<date>-<commit>.json and .md and prints the table.
+#
+# Fails when a run's peak memory (maximum resident set size) is
+#   - over MAX_PEAK_MB, default 500: D10's limit for a 10-minute render, or
+#   - more than MAX_GROWTH_MB, default 50, above the shortest run's: memory must stay flat.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+MINUTES=${*:-1 10 60}
+MAX_PEAK_MB=${MAX_PEAK_MB:-500}
+MAX_GROWTH_MB=${MAX_GROWTH_MB:-50}
+
+for m in $MINUTES; do
+    case $m in
+    '' | *[!0-9.]* | .*)
+        echo "not a number of minutes: $m" >&2
+        exit 2
+        ;;
+    esac
+done
+if [ "$(uname)" != Darwin ]; then
+    echo "bench/memory.sh runs on macOS only (it reads /usr/bin/time -l)" >&2
+    exit 2
+fi
+command -v ffmpeg >/dev/null || {
+    echo "the ffmpeg command is missing (brew install ffmpeg)" >&2
+    exit 2
+}
+
+cd "$ROOT"
+cargo build --release --locked -p tandemcut-render --example render_memory
+BIN="$ROOT/target/release/examples/render_memory"
+
+MEDIA="$ROOT/target/bench-media"
+SOURCE="$MEDIA/source-1080p30-5min.mp4"
+if [ ! -f "$SOURCE" ]; then
+    mkdir -p "$MEDIA"
+    echo "making the source: 5 minutes of 1080p30"
+    ffmpeg -nostdin -hide_banner -loglevel error -y \
+        -f lavfi -i "testsrc2=size=1920x1080:rate=30:duration=300" \
+        -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=300" \
+        -map 0:v -map 1:a -ac 2 \
+        -c:v libx264 -preset ultrafast -g 60 -b:v 12M -maxrate 16M -bufsize 24M -pix_fmt yuv420p \
+        -c:a aac -b:a 192k "$SOURCE.part.mp4"
+    mv "$SOURCE.part.mp4" "$SOURCE"
+fi
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+DATE=$(date -u +%Y-%m-%d)
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+CPU=$(sysctl -n machdep.cpu.brand_string)
+CORES=$(sysctl -n hw.ncpu)
+OS=$(sw_vers -productVersion)
+if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 0)" = 1 ]; then
+    MACHINE="$CPU, $CORES cores, macOS $OS, virtual machine"
+else
+    MACHINE="$CPU, $CORES cores, macOS $OS"
+fi
+
+RUNS=""
+TABLE="| Minutes | Cuts | Frames | Time | Speed | Peak memory |
+|---|---|---|---|---|---|"
+FIRST_PEAK=""
+FAILED=""
+for m in $MINUTES; do
+    echo "rendering a $m-minute project"
+    /usr/bin/time -l "$BIN" "$SOURCE" "$m" "$WORK/out.mp4" >"$WORK/run.json" 2>"$WORK/time.txt" || {
+        cat "$WORK/time.txt" >&2
+        exit 1
+    }
+    rm -f "$WORK/out.mp4"
+    RUN=$(cat "$WORK/run.json")
+    PEAK_BYTES=$(awk '/maximum resident set size/ {print $1}' "$WORK/time.txt")
+    PEAK_MB=$(awk -v b="$PEAK_BYTES" 'BEGIN {printf "%.0f", b / 1048576}')
+    field() { echo "$RUN" | sed -n "s/.*\"$1\":\([0-9.]*\).*/\1/p"; }
+    SECONDS_=$(field seconds)
+    SPEED=$(awk -v m="$m" -v s="$SECONDS_" 'BEGIN {printf "%.1f", m * 60 / s}')
+    TABLE="$TABLE
+| $m | $(field cuts) | $(field frames) | ${SECONDS_} s | $(field fps) fps, ${SPEED}× real time | $PEAK_MB MB |"
+    RUNS="$RUNS${RUNS:+,}
+    {\"minutes\": $m, \"cuts\": $(field cuts), \"frames\": $(field frames), \"seconds\": $SECONDS_, \"fps\": $(field fps), \"peak_mb\": $PEAK_MB}"
+
+    if [ "$PEAK_MB" -gt "$MAX_PEAK_MB" ]; then
+        FAILED="$FAILED
+$m minutes: peak memory $PEAK_MB MB is over $MAX_PEAK_MB MB"
+    fi
+    if [ -z "$FIRST_PEAK" ]; then
+        FIRST_PEAK=$PEAK_MB
+        FIRST_MINUTES=$m
+    elif [ "$PEAK_MB" -gt $((FIRST_PEAK + MAX_GROWTH_MB)) ]; then
+        FAILED="$FAILED
+$m minutes: peak memory $PEAK_MB MB is more than $MAX_GROWTH_MB MB above the $FIRST_MINUTES-minute run's $FIRST_PEAK MB"
+    fi
+done
+
+mkdir -p bench/results
+OUT="bench/results/$DATE-$COMMIT"
+cat >"$OUT.json" <<EOF
+{
+  "date": "$DATE",
+  "commit": "$COMMIT",
+  "machine": "$MACHINE",
+  "limits": {"max_peak_mb": $MAX_PEAK_MB, "max_growth_mb": $MAX_GROWTH_MB},
+  "runs": [$RUNS
+  ]
+}
+EOF
+printf '%s\n\n%s\n' "Peak memory while rendering 1080p30, $MACHINE, commit $COMMIT ($DATE):" "$TABLE" >"$OUT.md"
+echo
+cat "$OUT.md"
+echo
+echo "written: $OUT.json and $OUT.md"
+
+if [ -n "$FAILED" ]; then
+    echo "FAILED:$FAILED" >&2
+    exit 1
+fi

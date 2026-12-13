@@ -1,6 +1,9 @@
 # Rust
 target/
 
+# Memory benchmark output (bench/memory.sh); CI keeps it as an artifact
+bench/results/
+
 # FFmpeg release build (scripts/build-ffmpeg-lgpl.sh)
 vendor/
 **/*.rs.bk
