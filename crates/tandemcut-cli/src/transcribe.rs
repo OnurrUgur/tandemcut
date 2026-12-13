@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Args};
 use serde_json::json;
-use tandemcut_core::transcript::{SpokenWord, captions_op, on_timeline};
+use tandemcut_core::time::format_time;
+use tandemcut_core::transcript::{SpokenWord, captions_op, left_over_into, on_timeline, owner};
 use tandemcut_core::{AssetKind, Caption, Clip, Op, Project, Track, TrackKind};
 use tandemcut_media::AudioDecoder;
 use tandemcut_whisper::engine::{self, Engine, SAMPLE_RATE};
@@ -227,24 +228,50 @@ pub(crate) fn check<'a>(
     let folder = project_path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let targets = targets(cmd, project, &folder)?;
-    for target in &targets {
-        let range = captions_op(
-            &subtitles,
-            target.track,
-            target.clip,
-            &[],
-            &project.settings,
-        )
-        .map_err(|e| anyhow!("{}: {e}", target.clip.id))?;
+    let mut targets = targets(cmd, project, &folder)?;
+    let mut covered = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        let clip = target.clip;
+        let range = captions_op(&subtitles, target.track, clip, &[], project)
+            .map_err(|e| anyhow!("{}: {e}", clip.id))?;
         if let Some(Op::ReplaceCaptions {
             from: Some(from),
             to: Some(to),
             ..
         }) = range
         {
-            refuse_others_captions(project, &subtitles, target.track, target.clip, from, to)?;
+            refuse_others_captions(project, &subtitles, target.track, clip, Some((from, to)))?;
+            continue;
         }
+        // Captions already cover the whole clip, so nothing would be written (#88). Under
+        // another clip's captions, that clip may be playing on another track: b-roll.
+        refuse_others_captions(project, &subtitles, target.track, clip, None)?;
+        let end = clip.end().unwrap_or(clip.start);
+        let why = format!(
+            "captions on {} already cover its time ({}–{})",
+            subtitles.id,
+            format_time(clip.start),
+            format_time(end)
+        );
+        if cmd.clip.is_some() {
+            bail!(
+                "nothing to transcribe in {}: {why}. Remove or shorten them, or write to a \
+                 subtitle track of its own with --into",
+                clip.id
+            );
+        }
+        eprintln!("Skipping {}: {why}", clip.id);
+        covered.push(i);
+    }
+    for i in covered.into_iter().rev() {
+        targets.remove(i);
+    }
+    if targets.is_empty() {
+        bail!(
+            "{} has no clips left to transcribe: captions on {} already cover them",
+            cmd.track.as_deref().unwrap_or_default(),
+            subtitles.id
+        );
     }
     Ok(Checked {
         targets,
@@ -408,6 +435,8 @@ pub(crate) fn run(
     }
     let language = checked.language.as_deref();
     let (mut written, mut left_out) = (0, 0);
+    // Captions an earlier operation here already removed or replaced, so none is removed twice.
+    let mut gone: HashSet<&str> = HashSet::new();
     for Target { track, clip, file } in &checked.targets {
         let id = &clip.id;
         let (from, to) = source_range(clip)?;
@@ -416,7 +445,7 @@ pub(crate) fn run(
         })
         .with_context(|| format!("transcribing {id} ({})", file.display()))?;
         let heard = on_timeline(&words, clip).len();
-        let Some(op) = captions_op(&checked.subtitles, track, clip, &words, &project.settings)
+        let Some(op) = captions_op(&checked.subtitles, track, clip, &words, project)
             .map_err(|e| anyhow!("{id}: {e}"))?
         else {
             left_out += heard;
@@ -425,6 +454,29 @@ pub(crate) fn run(
         let kept = words_in(&op);
         written += kept;
         left_out += heard.saturating_sub(kept);
+        if let Op::ReplaceCaptions {
+            from: Some(from),
+            to: Some(to),
+            ..
+        } = op
+        {
+            for caption in left_over_into(&checked.subtitles, project, from) {
+                if gone.insert(&caption.id) {
+                    ops.push(Op::RemoveCaption {
+                        id: caption.id.clone(),
+                        prune: false,
+                    });
+                }
+            }
+            gone.extend(
+                checked
+                    .subtitles
+                    .captions()
+                    .iter()
+                    .filter(|c| c.start >= from && c.start < to)
+                    .map(|c| c.id.as_str()),
+            );
+        }
         ops.push(op);
     }
     Ok(Transcription {
@@ -499,13 +551,16 @@ fn source_range(clip: &Clip) -> Result<(f64, f64)> {
 /// like one made by hand. Captions of this clip are replaced, so transcribing again is fine.
 /// Another clip with sound that the track has no captions for (a music bed) is no reason to
 /// refuse.
+///
+/// `range` is what the operation would replace. `None` means captions already cover the whole
+/// clip, so nothing is replaced; the b-roll check then looks at the clip's own time, since a
+/// b-roll wholly under one caption of the interview leaves the range empty (#88).
 fn refuse_others_captions(
     project: &Project,
     subtitles: &Track,
     clip_track: &Track,
     clip: &Clip,
-    from: f64,
-    to: f64,
+    range: Option<(f64, f64)>,
 ) -> Result<()> {
     let fix = "Give it a subtitle track of its own: tandemcut track add --kind subtitle, \
                then --into <that track>";
@@ -514,17 +569,15 @@ fn refuse_others_captions(
         .captions()
         .iter()
         .filter_map(|caption| {
-            let id = caption.clip.as_deref().filter(|id| *id != clip.id)?;
-            let (_, owner) = find_clip(project, id).ok()?;
-            let plays = owner
-                .end()
-                .is_some_and(|end| owner.start <= caption.start && caption.start < end);
-            plays.then_some((caption, id))
+            let owner = owner(project, caption).filter(|o| o.id != clip.id)?;
+            Some((caption, owner.id.as_str()))
         })
         .collect();
-    let replaced = others
-        .iter()
-        .find(|(caption, _)| caption.start >= from && caption.start < to);
+    let replaced = range.and_then(|(from, to)| {
+        others
+            .iter()
+            .find(|(caption, _)| caption.start >= from && caption.start < to)
+    });
     if let Some((_, other)) = replaced {
         bail!(
             "transcribing {} would replace the captions of {other} on {}. {fix}",
@@ -532,6 +585,7 @@ fn refuse_others_captions(
             subtitles.id
         );
     }
+    let (from, to) = range.unwrap_or((clip.start, clip.end().unwrap_or(clip.start)));
     let served: HashSet<&str> = others.iter().map(|(_, id)| *id).collect();
     let playing = project
         .tracks
@@ -1088,6 +1142,157 @@ mod tests {
             matches!(&left[..], [Op::ReplaceCaptions { .. }]),
             "{left:?}"
         );
+    }
+
+    #[test]
+    fn a_clip_wholly_under_earlier_captions_is_refused_before_recognizing() {
+        // One caption of c_1, from 1.5 to 5.5 s, covers the whole b-roll c_2 (2 to 5 s), so no
+        // caption starts in c_2's time and nothing would be written.
+        let Some((_dir, project, path)) = interview(
+            "covered",
+            json!([{"id": "s_1", "start": 1.5, "end": 5.5, "text": "Interview", "clip": "c_1"}]),
+        ) else {
+            return;
+        };
+        let error = check(&cmd(Some("c_2"), None, Some("t_subs")), &project, &path)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("plays at the same time as c_1"),
+            "{error}"
+        );
+        // A caption typed by hand over the same time is not c_1's: nothing is written, and the
+        // user hears it before a model is fetched.
+        let mut value = serde_json::to_value(&project).unwrap();
+        value["tracks"][3]["captions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("clip");
+        let typed: Project = serde_json::from_value(value).unwrap();
+        let error = check(&cmd(Some("c_2"), None, Some("t_subs")), &typed, &path)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("nothing to transcribe in c_2: captions on t_subs already cover its time (0:02.000–0:05.000)"),
+            "{error}"
+        );
+        // Of a whole track, a covered clip is skipped and the others are transcribed.
+        let ops = ops(&typed, &path, &cmd(None, Some("t_broll"), Some("t_subs")));
+        assert!(
+            ops.unwrap_err().to_string().contains("no clips left"),
+            "a track whose only clip is covered"
+        );
+    }
+
+    #[test]
+    fn a_covered_clip_is_skipped_when_a_whole_track_is_transcribed() {
+        let Some((_dir, project, path)) = folder(
+            "covered-all",
+            json!([
+                {"id": "t_1", "kind": "audio", "clips": [
+                    {"id": "c_1", "asset": "a_tone", "start": 1, "in": 0, "out": 3},
+                    {"id": "c_2", "asset": "a_tone", "start": 10, "in": 0, "out": 5}
+                ]},
+                {"id": "t_subs", "kind": "subtitle", "captions": [
+                    {"id": "s_1", "start": 0.5, "end": 4.5, "text": "Typed by hand"}
+                ]}
+            ]),
+        ) else {
+            return;
+        };
+        let ops = ops(&project, &path, &cmd(None, Some("t_1"), None)).unwrap();
+        let [Op::ReplaceCaptions { clip, .. }] = ops.as_slice() else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(clip.as_deref(), Some("c_2"));
+    }
+
+    #[test]
+    fn a_left_over_caption_that_runs_into_the_clip_is_removed() {
+        // c_old was transcribed at 0 to 6 s and then moved to 20 s; c_new now starts at 5 s,
+        // and c_old's caption at 4.6 to 5.8 s ("çok güzel") would show over c_new's own.
+        let Some((_dir, project, path)) = folder(
+            "moved",
+            json!([
+                {"id": "t_1", "kind": "audio", "clips": [
+                    {"id": "c_new", "asset": "a_tone", "start": 5, "in": 0, "out": 5},
+                    {"id": "c_old", "asset": "a_tone", "start": 20, "in": 10, "out": 16}
+                ]},
+                {"id": "t_subs", "kind": "subtitle", "captions": [
+                    {"id": "s_1", "start": 1.0, "end": 2.0, "text": "Typed by hand"},
+                    {"id": "s_2", "start": 4.6, "end": 5.8, "text": "çok güzel", "clip": "c_old"}
+                ]}
+            ]),
+        ) else {
+            return;
+        };
+        let ops = ops(&project, &path, &cmd(Some("c_new"), None, None)).unwrap();
+        let [
+            Op::RemoveCaption { id, prune: false },
+            Op::ReplaceCaptions { from, to, .. },
+        ] = ops.as_slice()
+        else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(id, "s_2");
+        // The range starts at c_new's start, not past the left-over caption.
+        assert_eq!((*from, *to), (Some(5.0), Some(10.0)));
+
+        // Applied, the phrase is gone and c_new's captions start with it.
+        std::fs::write(&path, serde_json::to_string(&project).unwrap()).unwrap();
+        let opts = crate::edit::EditOpts {
+            project: Some(path.clone()),
+            base: None,
+            json: false,
+            dry_run: false,
+        };
+        let applied = crate::edit::transcribe_with(&path, &opts, |read| {
+            transcribe(read, &path, &cmd(Some("c_new"), None, None), HELLO)
+        });
+        assert!(applied.is_ok(), "the change applies");
+        let read = tandemcut_core::read_file(&path).unwrap();
+        let captions: Vec<(&str, f64)> = read.tracks[1]
+            .captions()
+            .iter()
+            .map(|c| (c.text.as_str(), c.start))
+            .collect();
+        assert_eq!(captions, [("Typed by hand", 1.0), ("Hello there.", 6.0)]);
+    }
+
+    #[test]
+    fn a_left_over_caption_replaced_by_an_earlier_clip_is_not_removed_again() {
+        // The left-over caption starts in c_1's range, which replaces it, and runs into c_2's.
+        let Some((_dir, project, path)) = folder(
+            "moved-all",
+            json!([
+                {"id": "t_1", "kind": "audio", "clips": [
+                    {"id": "c_1", "asset": "a_tone", "start": 0, "in": 0, "out": 5},
+                    {"id": "c_2", "asset": "a_tone", "start": 5, "in": 5, "out": 10},
+                    {"id": "c_old", "asset": "a_tone", "start": 20, "in": 0, "out": 5}
+                ]},
+                {"id": "t_subs", "kind": "subtitle", "captions": [
+                    {"id": "s_1", "start": 4.5, "end": 5.5, "text": "Moved away", "clip": "c_old"}
+                ]}
+            ]),
+        ) else {
+            return;
+        };
+        let ops = ops(&project, &path, &cmd(None, Some("t_1"), None)).unwrap();
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::RemoveCaption { .. })),
+            "{ops:?}"
+        );
+        let ranges: Vec<(Option<f64>, Option<f64>)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::ReplaceCaptions { from, to, .. } => Some((*from, *to)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ranges.len(), 3, "{ops:?}");
+        assert_eq!(ranges[1], (Some(5.0), Some(10.0)));
     }
 
     #[test]
