@@ -110,7 +110,14 @@ fn load_whisper(model: &str) -> Result<Whisper> {
         let checked = models::ensure(&dir, m, &Curl::default(), &mut |bytes| {
             shown = crate::models::report(m, bytes, shown);
         })
-        .map_err(|e| anyhow!(e))?;
+        .map_err(|e| match e {
+            models::Error::HashMismatch { .. } if !downloading => anyhow!(
+                "{e}: the downloaded file changed; fetch it again with \
+                 `tandemcut models download {} --force`",
+                m.name
+            ),
+            e => anyhow!(e),
+        })?;
         if downloading {
             eprintln!();
         }

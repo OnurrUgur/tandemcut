@@ -414,9 +414,12 @@ fn install_logging() {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Weak;
+
     use super::{
-        Options, SamplingStrategy, block_shift, context_params, fraction, language_param, strategy,
-        vad_seconds,
+        Options, Run, SamplingStrategy, block_shift, context_params, fraction, language_param,
+        params, strategy, vad_seconds,
     };
     use whisper_rs::{DtwMode, DtwModelPreset};
 
@@ -428,6 +431,17 @@ mod tests {
             strategy(&options),
             SamplingStrategy::BeamSearch { beam_size: 5, .. }
         ));
+        // whisper-rs has no getters for FullParams; its Debug output shows whisper.cpp's struct.
+        let threads = |options: &Options| {
+            let run = Weak::<RefCell<Run<fn(f64)>>>::new();
+            let shown = format!("{:?}", params(options, "en", run));
+            shown.contains(&format!("n_threads: {},", options.threads))
+        };
+        assert!(threads(&options));
+        assert!(threads(&Options {
+            threads: 2,
+            ..Options::default()
+        }));
         let params = context_params(DtwModelPreset::Small);
         assert!(!params.flash_attn, "DTW needs flash attention off");
         assert!(params.use_gpu);

@@ -120,9 +120,7 @@ fn each_speech_model_has_the_spikes_lag_and_vad_has_none() {
 }
 
 /// A checked stand-in for a model: a few bytes on disk under a made-up model with their hash.
-fn fake(name: &'static str, purpose: Purpose) -> CheckedModel {
-    let dir = std::env::temp_dir().join(format!("tandemcut-engine-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn fake(dir: &Path, name: &'static str, purpose: Purpose) -> CheckedModel {
     let path = dir.join(name);
     std::fs::write(&path, name).unwrap();
     let sha256: String = Sha256::digest(name.as_bytes())
@@ -144,12 +142,15 @@ fn fake(name: &'static str, purpose: Purpose) -> CheckedModel {
 fn load_refuses_models_in_the_wrong_place_before_reading_them() {
     // The fake files aren't models: each case must fail before whisper.cpp opens one, or the
     // process would abort.
-    let speech = fake("small", Purpose::Speech);
-    let vad = fake("fake-vad", Purpose::Vad);
-    let no_preset = fake("tiny-test", Purpose::Speech);
+    let dir = std::env::temp_dir().join(format!("tandemcut-engine-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let speech = fake(&dir, "small", Purpose::Speech);
+    let vad = fake(&dir, "fake-vad", Purpose::Vad);
+    let no_preset = fake(&dir, "tiny-test", Purpose::Speech);
     assert!(matches!(Engine::load(&vad, &vad), Err(Error::NotSpeech(n)) if n == "fake-vad"));
     assert!(matches!(Engine::load(&speech, &speech), Err(Error::NotVad(n)) if n == "small"));
     assert!(matches!(Engine::load(&no_preset, &vad), Err(Error::NoPreset(n)) if n == "tiny-test"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A 16 kHz mono 16-bit PCM WAV file's samples.

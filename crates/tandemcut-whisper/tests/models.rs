@@ -144,6 +144,23 @@ fn ensure_downloads_only_once() {
 }
 
 #[test]
+fn ensure_refuses_a_cached_file_damaged_after_its_download() {
+    let dir = scratch("ensure-damaged");
+    let m = model();
+    let source = Fake::new(BODY);
+    let path = models::ensure(&dir, &m, &source, &mut |_| {}).unwrap();
+    std::fs::write(path.path(), &BODY[..10]).unwrap();
+    let err = models::ensure(&dir, &m, &source, &mut |_| {}).unwrap_err();
+    assert!(matches!(err, Error::HashMismatch { .. }), "{err}");
+    assert_eq!(
+        source.calls.get(),
+        1,
+        "a damaged file is reported, not fetched again"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn verify_catches_a_file_changed_on_disk() {
     let dir = scratch("verify");
     let m = model();

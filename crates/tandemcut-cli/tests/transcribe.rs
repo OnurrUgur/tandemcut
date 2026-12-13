@@ -78,3 +78,23 @@ fn a_wrong_clip_or_target_track_is_refused_before_any_download() {
     assert!(!dir.join("cache").exists(), "nothing may be downloaded");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_cached_model_damaged_after_its_download_is_refused_with_the_fix() {
+    let dir = project_folder("damaged");
+    let models = dir.join("cache").join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("ggml-small-q5_1.bin"), b"cut short").unwrap();
+    let out = transcribe_in(&dir, &["--clip", "c_1"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("tandemcut models download small --force"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("Downloading"),
+        "a damaged file is reported, not fetched: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
