@@ -633,6 +633,9 @@ fn write(
             }
         }
         writer.write_video(&frame).map_err(named)?;
+        // DELIBERATE LEAK to test the memory benchmark (#13). Never merge. `black_box` keeps
+        // the compiler from removing an allocation nothing reads.
+        std::hint::black_box(vec![7u8; 16 * 1024]).leak();
         written += 1;
         if reported.elapsed() >= PROGRESS_EVERY || written == plan.frames {
             reported = Instant::now();
