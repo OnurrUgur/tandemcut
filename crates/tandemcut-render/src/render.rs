@@ -14,7 +14,9 @@
 //!
 //! At most `min(4, cores / 2)` threads work, and at least two: with fewer than four, mix runs
 //! on the writer's thread, and with fewer than three, compose runs on the decoder's. The
-//! software decoder, which VideoToolbox leaves the seeks to, gets as many threads.
+//! software decoder, which VideoToolbox leaves the seeks to, decodes on the decode thread
+//! itself: threads FFmpeg starts would run at default QoS, as macOS gives a new thread default
+//! QoS whatever its creator's.
 //!
 //! Clips start and end on the output's frame grid: a clip covers frames `round(start × fps)`
 //! to `round(end × fps)`. Where clips overlap, the later one shows from its start.
@@ -313,7 +315,7 @@ fn run(
     let workers = default_threads();
     let encode = EncodeOptions::new(plan.width, plan.height, plan.fps, sample_rate(project));
     let (from, to) = (plan.time(0), plan.time(plan.frames));
-    let (frames_in, frames_out) = sync_channel::<VideoFrame>(QUEUE);
+    let (frames_in, frames_out) = sync_channel::<Arc<VideoFrame>>(QUEUE);
     let (report, reports) = channel::<Progress>();
     std::thread::scope(|scope| {
         // Decode, and compose on the same thread or the next one.
@@ -322,7 +324,7 @@ fn run(
             let (pictures_in, pictures_out) = sync_channel::<Picture>(QUEUE);
             threads.push(scope.spawn(move || {
                 system::lower_priority();
-                decode(plan, workers, &mut |p| pictures_in.send(p).is_ok())
+                decode(plan, &mut |p| pictures_in.send(p).is_ok())
             }));
             threads.push(scope.spawn(move || {
                 system::lower_priority();
@@ -339,7 +341,7 @@ fn run(
                 system::lower_priority();
                 let mut compose = Composer::new(plan)?;
                 let mut failed = None;
-                let result = decode(plan, workers, &mut |p| match compose.frame(p) {
+                let result = decode(plan, &mut |p| match compose.frame(p) {
                     Ok(frame) => frames_in.send(frame).is_ok(),
                     Err(e) => {
                         failed = Some(e);
@@ -432,10 +434,11 @@ fn sample_rate(project: &Project) -> u32 {
 
 /// Decodes the frame showing at each output frame, in order, and hands it to `sink`, which says
 /// whether to go on.
-fn decode(plan: &Plan, threads: usize, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Error> {
+fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
-        threads,
+        // On this thread, at utility (see the module's notes).
+        threads: 1,
         hardware: Hardware::Ranges,
     };
     // The decoder of the last clip's file: the next clip from the same file seeks in it.
@@ -483,36 +486,42 @@ fn decode(plan: &Plan, threads: usize, sink: &mut dyn FnMut(Picture) -> bool) ->
     Ok(())
 }
 
-/// The compose stage: places each picture on an output frame.
+/// The compose stage: places each picture on an output frame. Frames are shared, not copied:
+/// a decoded frame of the output's size goes on as it is, and a frame that shows again, or
+/// the background, is the same frame each time.
 struct Composer {
     framer: Framer,
-    background: VideoFrame,
-    /// The last decoded frame and what it became, for a frame that shows again.
-    last: Option<(Arc<VideoFrame>, Framing, VideoFrame)>,
+    size: (u32, u32),
+    background: Arc<VideoFrame>,
+    /// The last decoded frame and what it became.
+    last: Option<(Arc<VideoFrame>, Framing, Arc<VideoFrame>)>,
 }
 
 impl Composer {
     fn new(plan: &Plan) -> Result<Composer, Error> {
         let framer = Framer::new(plan.width, plan.height, plan.background)?;
         Ok(Composer {
-            background: framer.blank(),
+            background: Arc::new(framer.blank()),
+            size: (plan.width, plan.height),
             framer,
             last: None,
         })
     }
 
-    fn frame(&mut self, picture: Picture) -> Result<VideoFrame, Error> {
+    fn frame(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
         match picture {
-            Picture::Background => Ok(self.background.clone()),
+            Picture::Background => Ok(Arc::clone(&self.background)),
+            // Already the output's size: fill and fit both show all of it.
+            Picture::Frame(frame, _) if (frame.width, frame.height) == self.size => Ok(frame),
             Picture::Frame(frame, framing) => {
                 if let Some((last, f, done)) = &self.last
                     && Arc::ptr_eq(last, &frame)
                     && *f == framing
                 {
-                    return Ok(done.clone());
+                    return Ok(Arc::clone(done));
                 }
-                let done = self.framer.place(&frame, framing)?;
-                self.last = Some((frame, framing, done.clone()));
+                let done = Arc::new(self.framer.place(&frame, framing)?);
+                self.last = Some((frame, framing, Arc::clone(&done)));
                 Ok(done)
             }
         }
@@ -525,7 +534,7 @@ fn write(
     path: &Path,
     encode: &EncodeOptions,
     plan: &Plan,
-    frames: Receiver<VideoFrame>,
+    frames: Receiver<Arc<VideoFrame>>,
     mut sound: Box<dyn FnMut() -> Result<Option<Vec<f32>>, Error> + Send + '_>,
     started: Instant,
     report: Sender<Progress>,

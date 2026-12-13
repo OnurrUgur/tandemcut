@@ -100,12 +100,17 @@ fn clip(id: usize, start: f64, at: f64, length: f64) -> Value {
 /// source time `in + (t − start)`. `None` where no clip is.
 fn expected(clips: &[(f64, f64, f64)], n: usize) -> Option<u64> {
     let t = n as f64 / FPS;
+    covering(clips, n).map(|(start, _, at)| ((at + t - start).max(*at) * FPS + 1e-6).floor() as u64)
+}
+
+/// The clip showing at output frame `n`: the last one, by start, that covers it on the frame
+/// grid.
+fn covering(clips: &[(f64, f64, f64)], n: usize) -> Option<&(f64, f64, f64)> {
     let grid = |t: f64| (t * FPS).round() as usize;
     clips
         .iter()
         .rev()
         .find(|(start, length, _)| grid(*start) <= n && n < grid(start + length))
-        .map(|(start, _, at)| ((at + t - start).max(*at) * FPS + 1e-6).floor() as u64)
 }
 
 /// The number a frame carries: its band's cells, read at their middles.
@@ -129,9 +134,14 @@ struct Check {
     /// Seconds of sound.
     sound: f64,
     beeps: usize,
-    /// The largest distance between a beep and the frame that starts its second, in frames.
+    /// The largest distance between a beep and the start of the frame that shows its second
+    /// first (the flash), in frames. Below 1: with an in-point between two source frames, the
+    /// flash starts up to a frame after the beep.
+    worst_flash: f64,
+    /// The largest distance between a beep and the timeline time of its second
+    /// (`start + k − in`), in frames: how far the sound is off.
     worst_sync: f64,
-    /// Where that beep was, in output frames.
+    /// Output frame of the worst flash.
     worst_at: usize,
 }
 
@@ -178,7 +188,8 @@ fn check(output: &Path, clips: &[(f64, f64, f64)], background: [u8; 3]) -> Check
             && k % 30 == 0
             && (1..=3).all(|d| n >= d && expected(clips, n - d) == Some(k - d as u64))
         {
-            seconds.push(n);
+            let (start, _, at) = covering(clips, n).unwrap();
+            seconds.push((n, start + k as f64 / FPS - at));
         }
         found.frames += 1;
     }
@@ -195,19 +206,21 @@ fn check(output: &Path, clips: &[(f64, f64, f64)], background: [u8; 3]) -> Check
         "the sound starts at {start:?}"
     );
     found.sound = left.len() as f64 / RATE;
-    for n in seconds {
+    for (n, exact) in seconds {
         let at = n as f64 / FPS;
         let window = (((at - 2.0 / FPS) * RATE) as usize)..(((at + 2.0 / FPS) * RATE) as usize);
         let onset = window
             .clone()
             .find(|&i| left.get(i).is_some_and(|x| x.abs() > 0.2))
             .unwrap_or(window.end);
-        let off = (onset as f64 / RATE - at).abs() * FPS;
+        let onset = onset as f64 / RATE;
+        let flash = (onset - at).abs() * FPS;
         found.beeps += 1;
-        if off > found.worst_sync {
-            found.worst_sync = off;
+        if flash > found.worst_flash {
+            found.worst_flash = flash;
             found.worst_at = n;
         }
+        found.worst_sync = found.worst_sync.max((onset - exact).abs() * FPS);
     }
     found
 }
@@ -290,10 +303,15 @@ fn render_and_check(
     );
     assert!(found.beeps > 0);
     assert!(
-        found.worst_sync <= 1.0,
+        found.worst_flash <= 1.0,
         "a beep {:.2} frames from its flash at output frame {}",
-        found.worst_sync,
+        found.worst_flash,
         found.worst_at
+    );
+    assert!(
+        found.worst_sync <= 0.25,
+        "a beep {:.2} frames from its time on the timeline",
+        found.worst_sync
     );
     (found, rendered, reports)
 }
@@ -339,6 +357,42 @@ fn cpu_seconds() -> f64 {
         })
 }
 
+/// This process's threads as `priority × count, CPU seconds`, from `ps -M`.
+fn priorities() -> String {
+    let out = Command::new("ps")
+        .args(["-M", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let mut by: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
+    for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+        // The columns from the right: user time, system time, priority.
+        let mut right = line.split_whitespace().rev();
+        let fields: Vec<&str> = if line.starts_with(' ') {
+            right.by_ref().take(3).collect()
+        } else {
+            right
+                .by_ref()
+                .skip_while(|f| !f.contains(':'))
+                .take(3)
+                .collect()
+        };
+        let [user, system, priority] = fields[..] else {
+            continue;
+        };
+        let seconds = |t: &str| {
+            t.split(':')
+                .fold(0.0, |a, p| a * 60.0 + p.parse::<f64>().unwrap_or(0.0))
+        };
+        let entry = by.entry(priority.to_owned()).or_default();
+        entry.0 += 1;
+        entry.1 += seconds(user) + seconds(system);
+    }
+    by.iter()
+        .map(|(p, (n, cpu))| format!("{p} × {n} ({cpu:.1} s CPU)"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// D10's benchmark with #12's measures: 10 minutes of 1080p30 with 20 cuts, from a 12-minute
 /// source. Run it with:
 ///
@@ -372,11 +426,15 @@ fn ten_minutes_of_1080p_with_20_cuts() {
     }
     let cpu = cpu_seconds();
     let mut render_cpu = 0.0;
+    let mut threads = String::new();
     let mut said = std::time::Instant::now();
     let (found, rendered, _) =
         render_and_check("ten-minutes", &source, (1920, 1080), &clips, |p| {
             if p.frame == p.total {
                 render_cpu = cpu_seconds() - cpu;
+            }
+            if p.frame > 3000 && threads.is_empty() {
+                threads = priorities();
             }
             if said.elapsed().as_secs() >= 10 || p.frame == p.total {
                 said = std::time::Instant::now();
@@ -396,14 +454,16 @@ fn ten_minutes_of_1080p_with_20_cuts() {
         "render CPU time {render_cpu:.0} s: {:.2} cores on average",
         render_cpu / seconds
     );
+    eprintln!("threads mid-render, by priority (20 is QoS utility, 31 default): {threads}");
     let peak = rendered.peak_memory.unwrap() as f64 / 1e6;
     eprintln!(
         "{} frames in {seconds:.1} s: {:.0} fps, {:.1}× real time; peak memory {peak:.0} MB; \
-         {} beeps, worst {:.2} frames off",
+         {} beeps: worst {:.2} frames from the flash, {:.3} frames from its time",
         rendered.frames,
         rendered.frames as f64 / seconds,
         600.0 / seconds,
         found.beeps,
+        found.worst_flash,
         found.worst_sync
     );
     assert!(peak < 300.0, "peak memory {peak:.0} MB");
