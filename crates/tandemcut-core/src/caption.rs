@@ -210,7 +210,7 @@ pub fn layout(caption: &Caption, look: &Look) -> Layout {
 
 /// Greedy line breaking at spaces: as many words as fit in `max` characters; a longer word gets a
 /// line of its own.
-fn wrap(words: Vec<String>, max: usize) -> Vec<Vec<String>> {
+pub(crate) fn wrap(words: Vec<String>, max: usize) -> Vec<Vec<String>> {
     let mut lines: Vec<Vec<String>> = Vec::new();
     let mut length = 0;
     for word in words {
