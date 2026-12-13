@@ -8,7 +8,7 @@ file. Read the README first, then the docs linked at the end of this file.
 macOS first. FFmpeg 9.1 comes from Homebrew for development:
 
 ```sh
-brew install ffmpeg pkg-config cmake               # once; Homebrew's FFmpeg is GPL: fine to develop with, never shipped; cmake builds whisper.cpp
+brew install ffmpeg pkg-config cmake libass        # once; Homebrew's FFmpeg is GPL: fine to develop with, never shipped; cmake builds whisper.cpp; libass draws subtitles
 cargo build                                        # all crates; the toolchain is pinned in rust-toolchain.toml
 cargo test                                         # all tests
 cargo fmt --all --check
