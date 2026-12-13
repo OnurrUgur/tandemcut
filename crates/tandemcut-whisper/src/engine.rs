@@ -242,12 +242,19 @@ fn context_params(model_preset: DtwModelPreset) -> WhisperContextParameters<'sta
     params
 }
 
+/// Whether whisper.cpp knows `code` (`en`, `tr`, ...), so a caller can refuse an unknown one
+/// before loading a model. Needs no model. Looked up in whisper.cpp's list rather than with
+/// its lookup, which prints a line for an unknown code.
+pub fn known_language(code: &str) -> bool {
+    (0..=whisper_rs::get_lang_max_id()).any(|id| whisper_rs::get_lang_str(id) == Some(code))
+}
+
 /// The language to give whisper.cpp: the code asked for, or `auto`. An unknown code is refused,
 /// since whisper.cpp would quietly detect one instead.
 fn language_param(options: &Options) -> Result<&str, Error> {
     match options.language.as_deref() {
         None | Some("auto" | "") => Ok("auto"),
-        Some(code) if whisper_rs::get_lang_id(code).is_some() => Ok(code),
+        Some(code) if known_language(code) => Ok(code),
         Some(code) => Err(Error::Language(code.to_owned())),
     }
 }
@@ -414,9 +421,12 @@ fn install_logging() {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Weak;
+
     use super::{
-        Options, SamplingStrategy, block_shift, context_params, fraction, language_param, strategy,
-        vad_seconds,
+        Options, Run, SamplingStrategy, block_shift, context_params, fraction, language_param,
+        params, strategy, vad_seconds,
     };
     use whisper_rs::{DtwMode, DtwModelPreset};
 
@@ -428,6 +438,17 @@ mod tests {
             strategy(&options),
             SamplingStrategy::BeamSearch { beam_size: 5, .. }
         ));
+        // whisper-rs has no getters for FullParams; its Debug output shows whisper.cpp's struct.
+        let threads = |options: &Options| {
+            let run = Weak::<RefCell<Run<fn(f64)>>>::new();
+            let shown = format!("{:?}", params(options, "en", run));
+            shown.contains(&format!("n_threads: {},", options.threads))
+        };
+        assert!(threads(&options));
+        assert!(threads(&Options {
+            threads: 2,
+            ..Options::default()
+        }));
         let params = context_params(DtwModelPreset::Small);
         assert!(!params.flash_attn, "DTW needs flash attention off");
         assert!(params.use_gpu);

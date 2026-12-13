@@ -91,9 +91,7 @@ pub enum Error {
     Unknown { name: String },
     #[error("there is no cache folder: no home folder was found (set TANDEMCUT_CACHE_DIR)")]
     NoCacheFolder,
-    #[error(
-        "{file} did not match its pinned SHA-256 (expected {expected}, got {found}); it was not kept"
-    )]
+    #[error("{file} did not match its pinned SHA-256 (expected {expected}, got {found})")]
     HashMismatch {
         file: &'static str,
         expected: &'static str,
@@ -265,10 +263,11 @@ impl Source for Curl {
     }
 }
 
-/// Makes sure `model` is in `dir` and returns it. A file already there is kept as it is (only a
-/// checked file gets that name); otherwise it is fetched into a temporary file beside it, hashed
-/// on the way, and renamed only when the hash matches. `progress` gets the bytes written so
-/// far, rising.
+/// Makes sure `model` is in `dir` and returns it. A file already there is hashed again (a file
+/// damaged after its download would make whisper.cpp abort the process) and refused with
+/// `HashMismatch` if it changed; `download` replaces it. Otherwise the model is fetched into a
+/// temporary file beside it, hashed on the way, and renamed only when the hash matches.
+/// `progress` gets the bytes written so far, rising.
 pub fn ensure(
     dir: &Path,
     model: &Model,
@@ -276,10 +275,7 @@ pub fn ensure(
     progress: &mut dyn FnMut(u64),
 ) -> Result<CheckedModel, Error> {
     if let Some(path) = path_in(dir, model) {
-        return Ok(CheckedModel {
-            model: *model,
-            path,
-        });
+        return CheckedModel::verify(model, &path);
     }
     download(dir, model, source, progress)
 }

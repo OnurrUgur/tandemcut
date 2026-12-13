@@ -1065,6 +1065,58 @@ fn theirs_lists_changes_to_the_track_that_holds_the_thing() {
     assert_eq!(c.theirs[0].op, "remove_clip");
 }
 
+/// A `replace_captions` that names the clip it was transcribed from also depends on that clip's
+/// place (#15): a trim or move of the clip while it was being transcribed conflicts, so captions
+/// are never written for times the clip no longer covers; an edit to another clip goes through.
+#[test]
+fn a_transcription_conflicts_with_a_trim_of_its_clip() {
+    let replace = json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 0,
+        "to": 7.8, "clip": "c_1",
+        "captions": [{"start": 1, "end": 2, "text": "Hello", "clip": "c_1"}]}});
+    for (name, theirs, conflicts) in [
+        (
+            "transcribe-trim",
+            json!({"op": "trim_clip", "args": {"id": "c_1", "in": 3.4, "out": 11.2}}),
+            true,
+        ),
+        (
+            "transcribe-start",
+            json!({"op": "trim_clip", "args": {"id": "c_1", "start": 0.1, "in": 3.3}}),
+            true,
+        ),
+        (
+            "transcribe-other",
+            json!({"op": "set_clip", "args": {"id": "c_5", "volume": 0.5}}),
+            false,
+        ),
+    ] {
+        let dir = Scratch::new(name);
+        let path = dir.example();
+        let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+        let base = agent.project().rev;
+        let mut app = Session::open(&path, Actor::App).unwrap();
+        app.apply(vec![op(theirs)], base).unwrap();
+        match agent.apply(vec![op(replace.clone())], base) {
+            Err(ApplyError::Conflict(c)) if conflicts => {
+                assert!(
+                    c.mismatches[0].path.starts_with("clips.c_1."),
+                    "{name}: {c:?}"
+                );
+            }
+            Ok(_) if !conflicts => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // A clip that is not in the project is refused.
+    let dir = Scratch::new("transcribe-no-clip");
+    let path = dir.example();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    let base = agent.project().rev;
+    let mut missing = replace.clone();
+    missing["args"]["clip"] = json!("c_99");
+    assert!(agent.apply(vec![op(missing)], base).is_err());
+}
+
 /// A `replace_captions` with a range depends only on the captions that start in that range
 /// (#15): a stale one conflicts with an edit or an added caption inside the range, and goes
 /// through over an edit outside it.

@@ -136,7 +136,7 @@ pub fn run(cmd: ModelsCmd) -> Result<ExitCode> {
 }
 
 /// Size in megabytes (10^6 bytes), rounded, for people.
-fn megabytes(m: &Model) -> u64 {
+pub(crate) fn megabytes(m: &Model) -> u64 {
     (m.bytes + 500_000) / 1_000_000
 }
 
@@ -148,7 +148,7 @@ fn purpose(m: &Model) -> &'static str {
 }
 
 /// Prints the percentage on one stderr line when it moves by a whole percent, and returns it.
-fn report(model: &Model, bytes: u64, shown: u64) -> u64 {
+pub(crate) fn report(model: &Model, bytes: u64, shown: u64) -> u64 {
     let total = model.bytes.max(1);
     let percent = (bytes * 100 / total).min(99);
     if percent > shown {

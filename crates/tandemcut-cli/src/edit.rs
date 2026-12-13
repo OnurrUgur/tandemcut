@@ -353,6 +353,8 @@ pub enum Edit {
     Settings(SettingsCmd),
     /// Media files to add as assets, and as clips with `--to-track` (#9).
     Add(crate::add::AddCmd),
+    /// Captions from a clip's speech (#15).
+    Transcribe(crate::transcribe::TranscribeCmd),
 }
 
 /// Builds the human line from the IDs a change created.
@@ -386,9 +388,12 @@ fn try_run(
         Edit::Subs(SubsCmd::Export { file, track }) => {
             return export_subs(&path, &file, track.as_deref(), opts.json).map_err(Failure::input);
         }
+        Edit::Transcribe(cmd) => {
+            return transcribe(cmd, &path, opts);
+        }
         edit => edit,
     };
-    let mut session = open_session(&path)?;
+    let session = open_session(&path)?;
     let project = session.project().clone();
     let plan = match edit {
         Edit::Add(cmd) => {
@@ -398,10 +403,55 @@ fn try_run(
         edit => plan(edit, &project).map_err(Failure::input)?,
     };
     let base = opts.base.unwrap_or(project.rev);
+    finish(session, &project, plan, base, opts)
+}
 
+/// `tandemcut transcribe`: the speech engine runs on the project as read, before the session
+/// that writes opens, since it takes minutes; the change is then made against the revision read,
+/// so only a change to the same captions in between conflicts.
+fn transcribe(
+    cmd: crate::transcribe::TranscribeCmd,
+    path: &Path,
+    opts: &EditOpts,
+) -> Result<ExitCode, Failure> {
+    transcribe_with(path, opts, |project| {
+        crate::transcribe::plan(cmd, project, path)
+    })
+}
+
+/// Transcribes with `plan`, which recognizes the speech of `project`. The project is read by
+/// opening a session, so a hand edit made before the command started is taken in first, as
+/// every other command does: it is a revision of its own, and the base of this change, not a
+/// change made meanwhile (#84).
+pub(crate) fn transcribe_with(
+    path: &Path,
+    opts: &EditOpts,
+    plan: impl FnOnce(&Project) -> Result<crate::transcribe::Transcription>,
+) -> Result<ExitCode, Failure> {
+    let read = open_session(path)?.project().clone();
+    let transcription = plan(&read).map_err(|e| match e.downcast() {
+        Ok(model) => Failure::Model(model),
+        Err(e) => Failure::input(e),
+    })?;
+    let session = open_session(path)?;
+    let taken = session.taken_ids().map_err(Failure::apply)?;
+    let plan = transcription.into_plan(&taken);
+    let project = session.project().clone();
+    let base = opts.base.unwrap_or(read.rev);
+    finish(session, &project, plan, base, opts)
+}
+
+/// Applies `plan` (or previews it with --dry-run) and prints the result.
+fn finish(
+    mut session: Session,
+    project: &Project,
+    plan: Plan,
+    base: u64,
+    opts: &EditOpts,
+) -> Result<ExitCode, Failure> {
     if opts.dry_run {
         let (applied, next) = session.preview(plan.ops, base).map_err(Failure::apply)?;
-        let patch = tandemcut_core::json_patch(&project, &next);
+        let patch = tandemcut_core::json_patch(project, &next);
         if opts.json {
             print_json(&json!({
                 "ok": true,
@@ -516,6 +566,7 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
         Edit::Add(_) => unreachable!("planned with the session's taken IDs"),
+        Edit::Transcribe(_) => unreachable!("planned before the session opens"),
     })
 }
 
@@ -1016,6 +1067,7 @@ fn plan_subs_import(
         captions: Value::Array(captions),
         from: None,
         to: None,
+        clip: None,
     });
     Ok(Plan {
         ops,
@@ -1215,6 +1267,8 @@ fn pretty(value: &Value) -> String {
 /// Why an edit command failed, with the exit code that says so.
 pub(crate) enum Failure {
     Input(anyhow::Error),
+    /// A speech model that could not be downloaded, or that changed on disk (#15).
+    Model(crate::transcribe::ModelFailure),
     Apply(ApplyError),
     /// An undo or redo found that a later change touched the same things.
     UndoConflict(tandemcut_core::Conflict),
@@ -1250,6 +1304,11 @@ impl Failure {
                 EXIT_INVALID_INPUT,
                 json!({"code": "BAD_INPUT", "message": format!("{e:#}")}),
                 vec![format!("{e:#}")],
+            ),
+            Failure::Model(e) => (
+                e.exit,
+                json!({"code": e.code, "message": e.message}),
+                vec![e.message],
             ),
             Failure::Apply(ApplyError::Conflict(c)) if c.op == EXTERNAL_EDIT => {
                 return Failure::StaleSave {
@@ -1504,11 +1563,20 @@ impl Failure {
     }
 }
 
+/// A value for a human line. A long one (all the captions of a track, say) is shortened: the
+/// JSON output keeps it whole.
 fn shown(v: &Value) -> String {
+    const LONGEST: usize = 120;
     if v.is_null() {
-        "nothing".to_owned()
-    } else {
-        v.to_string()
+        return "nothing".to_owned();
+    }
+    let text = v.to_string();
+    if text.chars().count() <= LONGEST {
+        return text;
+    }
+    match v {
+        Value::Array(items) => format!("{} items", items.len()),
+        _ => text.chars().take(LONGEST - 1).chain(['…']).collect(),
     }
 }
 
@@ -1520,5 +1588,5 @@ fn describe_record(r: &Record) -> String {
             r.rev
         );
     }
-    format!("{} at rev {}: {} {}", r.by, r.rev, r.op, r.args)
+    format!("{} at rev {}: {} {}", r.by, r.rev, r.op, shown(&r.args))
 }
