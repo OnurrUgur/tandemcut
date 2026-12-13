@@ -181,7 +181,7 @@ fn completions_cover_commands_and_options() {
 #[test]
 fn help_has_examples() {
     let dir = Scratch::new("help");
-    for cmd in ["new", "validate", "schema", "completions"] {
+    for cmd in ["new", "validate", "schema", "completions", "models"] {
         let out = tandemcut(&dir.0, &[cmd, "--help"]);
         assert!(stdout(&out).contains("Example"), "{cmd}: {}", stdout(&out));
     }

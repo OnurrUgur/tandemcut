@@ -1,0 +1,180 @@
+//! Model download (#15) with a fake source: no network.
+
+use std::cell::Cell;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use tandemcut_whisper::models::{self, Error, Model, Purpose, Source};
+
+/// Serves fixed bytes four at a time, optionally failing before chunk `fail_at`.
+struct Fake {
+    body: Vec<u8>,
+    fail_at: Option<usize>,
+    calls: Cell<usize>,
+}
+
+impl Fake {
+    fn new(body: &[u8]) -> Fake {
+        Fake {
+            body: body.to_vec(),
+            fail_at: None,
+            calls: Cell::new(0),
+        }
+    }
+}
+
+impl Source for Fake {
+    fn fetch(&self, url: &str, out: &mut dyn Write) -> Result<(), Error> {
+        self.calls.set(self.calls.get() + 1);
+        for (i, chunk) in self.body.chunks(4).enumerate() {
+            if self.fail_at == Some(i) {
+                return Err(Error::Download {
+                    url: url.into(),
+                    message: "connection reset".into(),
+                });
+            }
+            out.write_all(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+const BODY: &[u8] = b"a small model file, a few dozen bytes long";
+
+/// A model whose pinned hash is that of `BODY`.
+fn model() -> Model {
+    let digest: String = Sha256::digest(BODY)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Model {
+        name: "tiny-test",
+        purpose: Purpose::Speech,
+        repo: "example/models",
+        file: "ggml-tiny-test.bin",
+        sha256: Box::leak(digest.into_boxed_str()),
+        megabytes: 1,
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tandemcut-models-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_download_with_the_right_hash_is_kept_and_reports_rising_progress() {
+    let dir = scratch("ok");
+    let m = model();
+    let mut seen = Vec::new();
+    let path = models::download(&dir, &m, &Fake::new(BODY), &mut |b| seen.push(b)).unwrap();
+    assert_eq!(path, dir.join(m.file));
+    assert_eq!(std::fs::read(&path).unwrap(), BODY);
+    assert_eq!(files(&dir), [m.file]);
+    assert!(seen.len() > 1, "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    assert_eq!(*seen.last().unwrap(), BODY.len() as u64);
+    assert!(models::verify(&path, &m).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wrong_hash_is_refused_and_nothing_is_left() {
+    let dir = scratch("bad-hash");
+    let m = model();
+    let err = models::download(&dir, &m, &Fake::new(b"something else"), &mut |_| {}).unwrap_err();
+    match err {
+        Error::HashMismatch {
+            expected, found, ..
+        } => {
+            assert_eq!(expected, m.sha256);
+            assert_ne!(found, m.sha256);
+        }
+        other => panic!("expected a hash mismatch, got {other:?}"),
+    }
+    assert!(files(&dir).is_empty(), "{:?}", files(&dir));
+    assert!(models::path_in(&dir, &m).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_broken_download_leaves_no_file_and_keeps_a_good_one() {
+    let dir = scratch("partial");
+    let m = model();
+    let mut broken = Fake::new(BODY);
+    broken.fail_at = Some(3);
+    let err = models::download(&dir, &m, &broken, &mut |_| {}).unwrap_err();
+    assert!(matches!(err, Error::Download { .. }), "{err:?}");
+    assert!(files(&dir).is_empty(), "{:?}", files(&dir));
+
+    // With a good copy in place, a failed re-download leaves it untouched.
+    models::download(&dir, &m, &Fake::new(BODY), &mut |_| {}).unwrap();
+    models::download(&dir, &m, &broken, &mut |_| {}).unwrap_err();
+    assert_eq!(files(&dir), [m.file]);
+    assert_eq!(std::fs::read(dir.join(m.file)).unwrap(), BODY);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ensure_downloads_only_once() {
+    let dir = scratch("ensure");
+    let m = model();
+    let source = Fake::new(BODY);
+    let first = models::ensure(&dir, &m, &source, &mut |_| {}).unwrap();
+    let second = models::ensure(&dir, &m, &source, &mut |_| {}).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(source.calls.get(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_catches_a_file_changed_on_disk() {
+    let dir = scratch("verify");
+    let m = model();
+    let path = models::download(&dir, &m, &Fake::new(BODY), &mut |_| {}).unwrap();
+    std::fs::write(&path, b"changed on disk").unwrap();
+    assert!(!models::verify(&path, &m).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_pinned_table_is_well_formed_and_unknown_names_are_refused() {
+    assert!(models::find(models::DEFAULT).is_ok());
+    for m in models::MODELS {
+        assert_eq!(models::find(m.name).unwrap(), m);
+        assert_eq!(m.sha256.len(), 64, "{}", m.name);
+        assert!(
+            m.sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert!(
+            m.url().starts_with("https://huggingface.co/"),
+            "{}",
+            m.url()
+        );
+        assert!(m.url().ends_with(m.file));
+    }
+    assert!(models::MODELS.iter().any(|m| m.purpose == Purpose::Vad));
+    let err = models::find("huge").unwrap_err();
+    assert!(matches!(err, Error::Unknown { .. }));
+    let text = err.to_string();
+    assert!(
+        text.contains("\"huge\"") && text.contains("small"),
+        "{text}"
+    );
+}

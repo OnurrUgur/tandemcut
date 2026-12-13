@@ -954,6 +954,7 @@ dependencies = [
  "tandemcut-core",
  "tandemcut-mcp",
  "tandemcut-media",
+ "tandemcut-whisper",
 ]
 
 [[package]]
@@ -1008,6 +1009,11 @@ dependencies = [
 [[package]]
 name = "tandemcut-whisper"
 version = "0.1.0"
+dependencies = [
+ "directories",
+ "sha2",
+ "thiserror",
+]
 
 [[package]]
 name = "thiserror"
