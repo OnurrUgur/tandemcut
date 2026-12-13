@@ -66,6 +66,8 @@ pub(crate) trait Recognize {
 struct Whisper {
     engine: Engine,
     label: String,
+    /// The languages whisper.cpp used, in the order first heard.
+    heard: Vec<String>,
 }
 
 impl Recognize for Whisper {
@@ -87,6 +89,11 @@ impl Recognize for Whisper {
             })
             .map_err(|e| anyhow!(e))?;
         eprintln!();
+        if let Some(language) = transcript.language
+            && !self.heard.contains(&language)
+        {
+            self.heard.push(language);
+        }
         Ok(transcript.words)
     }
 }
@@ -159,6 +166,7 @@ fn load_whisper(speech: &models::Model) -> Result<Whisper> {
     Ok(Whisper {
         engine,
         label: String::new(),
+        heard: Vec::new(),
     })
 }
 
@@ -171,10 +179,14 @@ pub(crate) fn plan(
 ) -> Result<Transcription> {
     let checked = check(&cmd, project, project_path)?;
     let mut whisper = load_whisper(checked.model)?;
-    run(&checked, project, CHUNK, &mut |clip, samples, language| {
+    let mut transcription = run(&checked, project, CHUNK, &mut |clip, samples, language| {
         whisper.label = clip.to_owned();
         whisper.recognize(samples, language)
-    })
+    })?;
+    if checked.language.is_none() {
+        transcription.detected = whisper.heard;
+    }
+    Ok(transcription)
 }
 
 /// One clip to transcribe.
@@ -369,6 +381,9 @@ pub(crate) struct Transcription {
     /// Words heard in a clip but left out, since an earlier clip's captions already cover that
     /// time (a transition).
     left_out: usize,
+    /// With `--language auto`, the languages the speech model detected, shown in the summary
+    /// line so a wrong guess is seen at once.
+    detected: Vec<String>,
 }
 
 impl Transcription {
@@ -395,6 +410,7 @@ impl Transcription {
             clips,
             written,
             left_out,
+            detected,
             ..
         } = self;
         let clips = clips.join(", ");
@@ -409,6 +425,9 @@ impl Transcription {
                     line.push_str(&format!(
                         "; {left_out} {words} left out where an earlier clip's captions already cover the time"
                     ));
+                }
+                if !detected.is_empty() {
+                    line.push_str(&format!(" (language detected: {})", detected.join(", ")));
                 }
                 line
             }),
@@ -486,6 +505,7 @@ pub(crate) fn run(
         clips: checked.targets.iter().map(|t| t.clip.id.clone()).collect(),
         written,
         left_out,
+        detected: Vec::new(),
     })
 }
 
@@ -1362,6 +1382,29 @@ mod tests {
         let line = (plan.describe)(&[]);
         assert!(line.contains(": 2 words into captions"), "{line}");
         assert!(line.contains("; 1 word left out"), "{line}");
+    }
+
+    #[test]
+    fn a_detected_language_is_shown_in_the_summary_line() {
+        let Some((_dir, project, path)) = folder(
+            "detected",
+            json!([
+                {"id": "t_1", "kind": "audio", "clips": [
+                    {"id": "c_1", "asset": "a_tone", "start": 0, "in": 0, "out": 5}
+                ]}
+            ]),
+        ) else {
+            return;
+        };
+        let line = |detected: &[&str]| {
+            let mut transcription =
+                transcribe(&project, &path, &cmd(Some("c_1"), None, None), HELLO).unwrap();
+            transcription.detected = detected.iter().map(|l| (*l).to_owned()).collect();
+            (transcription.into_plan(&HashSet::new()).describe)(&[])
+        };
+        assert!(line(&["tr"]).ends_with(" (language detected: tr)"));
+        assert!(line(&["tr", "en"]).ends_with(" (language detected: tr, en)"));
+        assert!(!line(&[]).contains("language"));
     }
 
     #[test]
