@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Args};
 use serde_json::json;
 use tandemcut_core::transcript::{SpokenWord, captions_op, on_timeline};
-use tandemcut_core::{AssetKind, Clip, Op, Project, Track, TrackKind};
+use tandemcut_core::{AssetKind, Caption, Clip, Op, Project, Track, TrackKind};
 use tandemcut_media::AudioDecoder;
 use tandemcut_whisper::engine::{self, Engine, SAMPLE_RATE};
 use tandemcut_whisper::models::{self, CheckedModel, Curl, Purpose};
@@ -374,11 +374,13 @@ impl Transcription {
         Plan {
             ops,
             describe: Box::new(move |_| {
+                let words = if written == 1 { "word" } else { "words" };
                 let mut line =
-                    format!("Transcribed {clips}: {written} words into captions on {track}");
+                    format!("Transcribed {clips}: {written} {words} into captions on {track}");
                 if left_out > 0 {
+                    let words = if left_out == 1 { "word" } else { "words" };
                     line.push_str(&format!(
-                        "; {left_out} words left out where an earlier clip's captions already cover the time"
+                        "; {left_out} {words} left out where an earlier clip's captions already cover the time"
                     ));
                 }
                 line
@@ -490,11 +492,13 @@ fn source_range(clip: &Clip) -> Result<(f64, f64)> {
 }
 
 /// Refuses to replace captions that belong to another clip: ones in the range `[from, to)`
-/// transcribed from another clip still in the project, or any while a clip the track has
-/// captions for plays at the same time on another track (b-roll over an interview). Captions
-/// of this clip are replaced, so transcribing again is fine, and so are captions made by hand
-/// or imported, and ones of a clip that was removed. Another clip with sound that the track has
-/// no captions for (a music bed) is no reason to refuse.
+/// of another clip, or any while a clip the track has captions for plays at the same time on
+/// another track (b-roll over an interview). A caption belongs to the clip it names only while
+/// that clip plays at the caption's start: once the clip is removed, split (the caption is then
+/// under the other half), moved or trimmed away from it, the caption is left over and replaced
+/// like one made by hand. Captions of this clip are replaced, so transcribing again is fine.
+/// Another clip with sound that the track has no captions for (a music bed) is no reason to
+/// refuse.
 fn refuse_others_captions(
     project: &Project,
     subtitles: &Track,
@@ -505,27 +509,30 @@ fn refuse_others_captions(
 ) -> Result<()> {
     let fix = "Give it a subtitle track of its own: tandemcut track add --kind subtitle, \
                then --into <that track>";
-    let others = || {
-        subtitles
-            .captions()
-            .iter()
-            .filter_map(|c| c.clip.as_deref())
-            .filter(|id| *id != clip.id && find_clip(project, id).is_ok())
-    };
-    let replaced = subtitles
+    // Captions of other clips, each with the clip it names, while that clip plays under it.
+    let others: Vec<(&Caption, &str)> = subtitles
         .captions()
         .iter()
-        .filter(|c| c.start >= from && c.start < to)
-        .filter_map(|c| c.clip.as_deref())
-        .find(|id| *id != clip.id && find_clip(project, id).is_ok());
-    if let Some(other) = replaced {
+        .filter_map(|caption| {
+            let id = caption.clip.as_deref().filter(|id| *id != clip.id)?;
+            let (_, owner) = find_clip(project, id).ok()?;
+            let plays = owner
+                .end()
+                .is_some_and(|end| owner.start <= caption.start && caption.start < end);
+            plays.then_some((caption, id))
+        })
+        .collect();
+    let replaced = others
+        .iter()
+        .find(|(caption, _)| caption.start >= from && caption.start < to);
+    if let Some((_, other)) = replaced {
         bail!(
             "transcribing {} would replace the captions of {other} on {}. {fix}",
             clip.id,
             subtitles.id
         );
     }
-    let served: HashSet<&str> = others().collect();
+    let served: HashSet<&str> = others.iter().map(|(_, id)| *id).collect();
     let playing = project
         .tracks
         .iter()
@@ -1037,6 +1044,99 @@ mod tests {
     }
 
     #[test]
+    fn captions_left_over_from_a_split_or_a_move_are_replaced() {
+        // c_1 was transcribed whole (0 to 20 s) and then split at 10 s: c_3 is its right half,
+        // and the caption at 12 s still names c_1. The b-roll c_2 (2 to 5 s) was moved there
+        // after it was transcribed: its caption at 8 s is left over too.
+        let Some((_dir, project, path)) = folder(
+            "split",
+            json!([
+                {"id": "t_main", "kind": "audio", "clips": [
+                    {"id": "c_1", "asset": "a_tone", "start": 0, "in": 0, "out": 10},
+                    {"id": "c_3", "asset": "a_tone", "start": 10, "in": 10, "out": 20}
+                ]},
+                {"id": "t_broll", "kind": "video", "clips": [
+                    {"id": "c_2", "asset": "a_tone", "start": 2, "in": 0, "out": 3}
+                ]},
+                {"id": "t_subs", "kind": "subtitle", "captions": [
+                    {"id": "s_1", "start": 1.0, "end": 2.0, "text": "Left half", "clip": "c_1"},
+                    {"id": "s_2", "start": 8.0, "end": 9.0, "text": "Moved away", "clip": "c_2"},
+                    {"id": "s_3", "start": 12.0, "end": 13.0, "text": "Right half", "clip": "c_1"}
+                ]}
+            ]),
+        ) else {
+            return;
+        };
+        let right = ops(&project, &path, &cmd(Some("c_3"), None, None)).unwrap();
+        assert!(
+            matches!(&right[..], [Op::ReplaceCaptions { .. }]),
+            "{right:?}"
+        );
+        // c_1 still plays at 1 s, under c_2: that caption is c_1's, so c_2 is refused...
+        let error = ops(&project, &path, &cmd(Some("c_2"), None, None)).unwrap_err();
+        assert!(error.to_string().contains("as c_1"), "{error}");
+        // ...and c_2's left-over caption at 8 s does not make c_2 a clip to protect, so c_1,
+        // which c_2 plays over, goes through once its own caption is the only other one.
+        let mut value = serde_json::to_value(&project).unwrap();
+        value["tracks"][2]["captions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["id"] != "s_1");
+        let later: Project = serde_json::from_value(value).unwrap();
+        let left = ops(&later, &path, &cmd(Some("c_1"), None, None)).unwrap();
+        assert!(
+            matches!(&left[..], [Op::ReplaceCaptions { .. }]),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn a_hand_edit_made_before_transcribing_is_the_base_not_a_conflict() {
+        let Some((_dir, project, path)) = folder(
+            "hand-edit",
+            json!([
+                {"id": "t_1", "kind": "audio", "clips": [
+                    {"id": "c_1", "asset": "a_tone", "start": 0, "in": 0, "out": 5}
+                ]},
+                {"id": "t_subs", "kind": "subtitle", "captions": [
+                    {"id": "s_1", "start": 1.0, "end": 2.0, "text": "Helo"}
+                ]}
+            ]),
+        ) else {
+            return;
+        };
+        let opts = crate::edit::EditOpts {
+            project: Some(path.clone()),
+            base: None,
+            json: false,
+            dry_run: false,
+        };
+        let run = || {
+            crate::edit::transcribe_with(&path, &opts, |read| {
+                transcribe(read, &path, &cmd(Some("c_1"), None, None), HELLO)
+            })
+            .is_ok()
+        };
+        let captions = || -> Vec<String> {
+            let read = tandemcut_core::read_file(&path).unwrap();
+            read.tracks[1]
+                .captions()
+                .iter()
+                .map(|c| c.text.clone())
+                .collect()
+        };
+        // Written by hand, with no log yet.
+        std::fs::write(&path, serde_json::to_string(&project).unwrap()).unwrap();
+        assert!(run(), "a project written by hand");
+        assert_eq!(captions(), ["Hello there."]);
+        // A typo put in by hand in the file, in the range transcribe writes.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("Hello there.", "Helo there.")).unwrap();
+        assert!(run(), "a caption fixed by hand");
+        assert_eq!(captions(), ["Hello there."]);
+    }
+
+    #[test]
     fn words_in_a_transition_are_counted_as_left_out() {
         let Some((_dir, project, path)) = folder(
             "left-out",
@@ -1056,7 +1156,7 @@ mod tests {
             .into_plan(&HashSet::new());
         let line = (plan.describe)(&[]);
         assert!(line.contains(": 2 words into captions"), "{line}");
-        assert!(line.contains("1 words left out"), "{line}");
+        assert!(line.contains("; 1 word left out"), "{line}");
     }
 
     #[test]

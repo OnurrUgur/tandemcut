@@ -407,19 +407,32 @@ fn try_run(
 }
 
 /// `tandemcut transcribe`: the speech engine runs on the project as read, before the session
-/// opens, since it takes minutes; the change is then made against the revision read, so only a
-/// change to the same captions in between conflicts.
+/// that writes opens, since it takes minutes; the change is then made against the revision read,
+/// so only a change to the same captions in between conflicts.
 fn transcribe(
     cmd: crate::transcribe::TranscribeCmd,
     path: &Path,
     opts: &EditOpts,
 ) -> Result<ExitCode, Failure> {
-    let read = tandemcut_core::read_file(path).map_err(|e| Failure::input(anyhow!("{e}")))?;
-    let transcription =
-        crate::transcribe::plan(cmd, &read, path).map_err(|e| match e.downcast() {
-            Ok(model) => Failure::Model(model),
-            Err(e) => Failure::input(e),
-        })?;
+    transcribe_with(path, opts, |project| {
+        crate::transcribe::plan(cmd, project, path)
+    })
+}
+
+/// Transcribes with `plan`, which recognizes the speech of `project`. The project is read by
+/// opening a session, so a hand edit made before the command started is taken in first, as
+/// every other command does: it is a revision of its own, and the base of this change, not a
+/// change made meanwhile (#84).
+pub(crate) fn transcribe_with(
+    path: &Path,
+    opts: &EditOpts,
+    plan: impl FnOnce(&Project) -> Result<crate::transcribe::Transcription>,
+) -> Result<ExitCode, Failure> {
+    let read = open_session(path)?.project().clone();
+    let transcription = plan(&read).map_err(|e| match e.downcast() {
+        Ok(model) => Failure::Model(model),
+        Err(e) => Failure::input(e),
+    })?;
     let session = open_session(path)?;
     let taken = session.taken_ids().map_err(Failure::apply)?;
     let plan = transcription.into_plan(&taken);

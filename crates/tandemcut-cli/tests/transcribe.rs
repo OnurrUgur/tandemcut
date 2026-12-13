@@ -160,12 +160,20 @@ fn a_real_clip_gets_captions_inside_its_range() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(20.0);
+    /// Removes the folder when the test ends, failed or not.
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let dir = std::env::temp_dir().join(format!(
         "tandemcut-cli-transcribe-real-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _remove = Remove(dir.clone());
     // The clip starts at 3 s on the timeline and uses the source from 1 s on.
     let project = serde_json::json!({
         "tandemcut": "0.1",
@@ -200,5 +208,4 @@ fn a_real_clip_gets_captions_inside_its_range() {
         assert_eq!(c["clip"], "c_1");
         assert!(!c["text"].as_str().unwrap().trim().is_empty(), "{c}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
