@@ -521,9 +521,10 @@ fn ops() -> Vec<Tool> {
         ),
         tool(
             "replace_captions",
-            "Replace every caption of a subtitle track at once; null removes them all. \
-             Example: {\"track\": \"t_subs\", \"captions\": [{\"start\": 0, \"end\": 2, \"text\": \
-             \"Hi\"}]}",
+            "Replace every caption of a subtitle track at once; null removes them all. With \
+             from and to, only the captions that start in that range are replaced, and the new \
+             ones must start there too (re-transcribing one clip). Example: {\"track\": \
+             \"t_subs\", \"captions\": [{\"start\": 0, \"end\": 2, \"text\": \"Hi\"}]}",
             {
                 let mut s = Schema::new().track("subtitle");
                 let caption = type_schema::<Caption>(&mut s.defs);
@@ -535,6 +536,18 @@ fn ops() -> Vec<Tool> {
                     "captions",
                     json!({"type": ["array", "null"], "items": Value::Object(caption)}),
                     true,
+                )
+                .prop(
+                    "from",
+                    json!({"type": "number", "description": "Start of the range, in seconds; \
+                        captions that start here are replaced. Give it with to."}),
+                    false,
+                )
+                .prop(
+                    "to",
+                    json!({"type": "number", "description": "End of the range, in seconds; \
+                        captions that start here or later stay."}),
+                    false,
                 )
                 .base()
             },

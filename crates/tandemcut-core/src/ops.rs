@@ -137,10 +137,18 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "is_false")]
         prune: bool,
     },
-    /// Replaces every caption of a subtitle track (used by transcribe). `null` removes the list.
+    /// Replaces the captions of a subtitle track (used by transcribe). `null` removes the list.
+    ///
+    /// With `from` and `to`, only the captions that start in `[from, to)` are replaced and the
+    /// new ones must start there too, so re-transcribing one clip leaves the rest of the track,
+    /// and edits to it, alone (#15). `null` then removes those captions, and the list once empty.
     ReplaceCaptions {
         track: String,
         captions: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<f64>,
     },
     SetSettings(SettingsArgs),
     AddMarker {
@@ -522,21 +530,80 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
                 index: Some(i),
             })
         }
-        Op::ReplaceCaptions { track, captions } => {
+        Op::ReplaceCaptions {
+            track,
+            captions,
+            from,
+            to,
+        } => {
             if !(captions.is_array() || captions.is_null()) {
                 return Err(OpError::new("BAD_ARGS", "captions must be a list or null"));
+            }
+            let range = caption_range(*from, *to)?;
+            if let Some(range) = range {
+                for caption in captions.as_array().into_iter().flatten() {
+                    let start = caption.get("start").and_then(Value::as_f64);
+                    if !start.is_some_and(|s| range.holds(s)) {
+                        return Err(OpError::new(
+                            "BAD_ARGS",
+                            format!(
+                                "every caption must start in the range {}–{}; {} does not",
+                                range.from,
+                                range.to,
+                                caption.get("id").and_then(Value::as_str).unwrap_or("one")
+                            ),
+                        ));
+                    }
+                }
             }
             let t = find_track(doc, track).ok_or_else(|| not_found("track", track))?;
             check_lock(doc, t, checks)?;
             let track_obj = object(&mut list(doc, "tracks")[t]);
-            let old = if captions.is_null() {
-                track_obj.shift_remove("captions")
-            } else {
-                track_obj.insert("captions".into(), captions.clone())
+            let Some(range) = range else {
+                let old = if captions.is_null() {
+                    track_obj.shift_remove("captions")
+                } else {
+                    track_obj.insert("captions".into(), captions.clone())
+                };
+                return Ok(Op::ReplaceCaptions {
+                    track: track.clone(),
+                    captions: old.unwrap_or(Value::Null),
+                    from: None,
+                    to: None,
+                });
             };
+            // The inverse restores an absent list with `null`, and a present one, even empty,
+            // with the captions that were in the range, so undo is exact.
+            let had_list = track_obj.contains_key("captions");
+            let mut kept = Vec::new();
+            let mut old = Vec::new();
+            if let Some(Value::Array(items)) = track_obj.shift_remove("captions") {
+                for caption in items {
+                    match caption.get("start").and_then(Value::as_f64) {
+                        Some(start) if range.holds(start) => old.push(caption),
+                        _ => kept.push(caption),
+                    }
+                }
+            }
+            // Captions are sorted by start, so the new ones go where the old ones were.
+            let at = kept
+                .iter()
+                .take_while(|c| c["start"].as_f64().is_some_and(|s| s < range.from))
+                .count();
+            let new = captions.as_array().cloned().unwrap_or_default();
+            kept.splice(at..at, new);
+            if !(kept.is_empty() && captions.is_null()) {
+                track_obj.insert("captions".into(), Value::Array(kept));
+            }
             Ok(Op::ReplaceCaptions {
                 track: track.clone(),
-                captions: old.unwrap_or(Value::Null),
+                captions: if had_list {
+                    Value::Array(old)
+                } else {
+                    Value::Null
+                },
+                from: *from,
+                to: *to,
             })
         }
         Op::SetSettings(args) => {
@@ -673,6 +740,12 @@ pub fn pre(root: &Value, op: &Op) -> Map<String, Value> {
             .keys()
             .for_each(|k| put(format!("captions.{}.{k}", a.id))),
         Op::RemoveCaption { id, .. } => put(format!("captions.{id}")),
+        Op::ReplaceCaptions {
+            track,
+            from: Some(from),
+            to: Some(to),
+            ..
+        } => put(format!("tracks.{track}.captions@{from}..{to}")),
         Op::ReplaceCaptions { track, .. } => put(format!("tracks.{track}.captions")),
         Op::SetSettings(a) => a.fields.keys().for_each(|k| put(format!("settings.{k}"))),
         Op::AddMarker { marker, .. } => put(format!("markers.{}", str_id(marker))),
@@ -817,7 +890,28 @@ pub fn read_path(root: &Value, path: &str) -> Value {
         }
         ("assets", Some(id)) => by_id(doc.get("assets"), id).map(|v| (v, None)),
         ("markers", Some(id)) => by_id(doc.get("markers"), id).map(|v| (v, None)),
-        ("tracks", Some(id)) => by_id(doc.get("tracks"), id).map(|v| (v, None)),
+        ("tracks", Some(id)) => {
+            // `tracks.t_subs.captions@2..5`: the captions that start in that range, in order.
+            if let Some(range) = field.and_then(|f| f.strip_prefix("captions@")) {
+                let Some(range) = CaptionRange::parse(range) else {
+                    return Value::Null;
+                };
+                return match by_id(doc.get("tracks"), id) {
+                    Some(track) => Value::Array(
+                        track
+                            .get("captions")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|c| c["start"].as_f64().is_some_and(|s| range.holds(s)))
+                            .cloned()
+                            .collect(),
+                    ),
+                    None => Value::Null,
+                };
+            }
+            by_id(doc.get("tracks"), id).map(|v| (v, None))
+        }
         ("clips", Some(id)) => {
             tracks().find_map(|t| by_id(t.get("clips"), id).map(|c| (c, Some(t))))
         }
@@ -892,11 +986,11 @@ pub fn pointer_to_path(root: &Value, pointer: &str) -> Option<String> {
     }
 }
 
-/// Whether two `pre` paths overlap: the same path, or one is the whole thing the other is part of.
+/// Whether two `pre` paths overlap: the same path, or one is the whole thing the other is part of
+/// (`tracks.t_subs.captions` holds `tracks.t_subs.captions@2..5`).
 pub fn paths_overlap(a: &str, b: &str) -> bool {
-    a == b
-        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
-        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
+    let part = |rest: &str| rest.starts_with('.') || rest.starts_with('@');
+    a == b || a.strip_prefix(b).is_some_and(part) || b.strip_prefix(a).is_some_and(part)
 }
 
 /// Visits every new thing an operation creates, as `(prefix, slot)` where `slot` is its ID field,
@@ -940,6 +1034,46 @@ pub fn new_id_slots(op: &mut Op, visit: &mut dyn FnMut(&'static str, &mut Option
 }
 
 // ---- helpers ---------------------------------------------------------------------------------
+
+/// The part of a subtitle track a ranged `replace_captions` works on: captions whose start is in
+/// `[from, to)`. By start alone, so each caption is in exactly one of two adjacent ranges.
+#[derive(Clone, Copy)]
+struct CaptionRange {
+    from: f64,
+    to: f64,
+}
+
+impl CaptionRange {
+    fn holds(self, start: f64) -> bool {
+        start >= self.from && start < self.to
+    }
+
+    /// `2..5`, as a `pre` path writes it.
+    fn parse(text: &str) -> Option<CaptionRange> {
+        let (from, to) = text.split_once("..")?;
+        Some(CaptionRange {
+            from: from.parse().ok()?,
+            to: to.parse().ok()?,
+        })
+    }
+}
+
+fn caption_range(from: Option<f64>, to: Option<f64>) -> R<Option<CaptionRange>> {
+    match (from, to) {
+        (None, None) => Ok(None),
+        (Some(from), Some(to)) if from.is_finite() && to.is_finite() && from < to => {
+            Ok(Some(CaptionRange { from, to }))
+        }
+        (Some(_), Some(_)) => Err(OpError::new(
+            "BAD_ARGS",
+            "from must be less than to, and both finite",
+        )),
+        _ => Err(OpError::new(
+            "BAD_ARGS",
+            "give both from and to, or neither",
+        )),
+    }
+}
 
 fn split(original: &Value, at: f64, new_id: &str) -> R<(Value, Value)> {
     let start = original["start"].as_f64().unwrap_or(0.0);

@@ -1065,6 +1065,104 @@ fn theirs_lists_changes_to_the_track_that_holds_the_thing() {
     assert_eq!(c.theirs[0].op, "remove_clip");
 }
 
+/// A `replace_captions` with a range depends only on the captions that start in that range
+/// (#15): a stale one conflicts with an edit or an added caption inside the range, and goes
+/// through over an edit outside it.
+#[test]
+fn a_ranged_caption_replace_conflicts_only_inside_its_range() {
+    let three = json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": [
+        {"id": "s_a", "start": 0, "end": 1, "text": "one"},
+        {"id": "s_b", "start": 2, "end": 3, "text": "two"},
+        {"id": "s_c", "start": 4, "end": 5, "text": "three"}]}});
+    let ranged = json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 1.5, "to": 4,
+        "captions": [{"id": "s_x", "start": 2, "end": 3, "text": "two again"}]}});
+    // Theirs lands first, at the base the agent read; then the agent's ranged replace.
+    let run = |name: &str, theirs: Value| -> (PathBuf, Scratch, Result<(), ApplyError>) {
+        let dir = Scratch::new(name);
+        let path = dir.example();
+        let mut app = Session::open(&path, Actor::App).unwrap();
+        let base = app.project().rev;
+        app.apply(vec![op(three.clone())], base).unwrap();
+        let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+        let base = agent.project().rev;
+        app.apply(vec![op(theirs)], base).unwrap();
+        let result = agent.apply(vec![op(ranged.clone())], base).map(|_| ());
+        (path, dir, result)
+    };
+    let ids = |path: &Path| -> Vec<String> {
+        let project = serde_json::to_value(read_file(path).unwrap()).unwrap();
+        ops::read_path(&project, "tracks.t_subs")["captions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Inside the range: their edit to s_b, and a caption they added at 3.2.
+    for (name, theirs, their_op) in [
+        (
+            "ranged-edit-inside",
+            json!({"op": "set_caption", "args": {"id": "s_b", "text": "fixed"}}),
+            "set_caption",
+        ),
+        (
+            "ranged-add-inside",
+            json!({"op": "add_caption", "args": {"track": "t_subs", "index": 2, "caption":
+                {"id": "s_n", "start": 3.2, "end": 3.8, "text": "theirs"}}}),
+            "add_caption",
+        ),
+    ] {
+        let (_, _dir, result) = run(name, theirs);
+        match result {
+            Err(ApplyError::Conflict(c)) => {
+                assert_eq!(c.mismatches[0].path, "tracks.t_subs.captions@1.5..4");
+                assert_eq!(c.theirs.len(), 1, "{name}: {:?}", c.theirs);
+                assert_eq!(c.theirs[0].op, their_op, "{name}");
+            }
+            other => panic!("{name}: expected a conflict, got {other:?}"),
+        }
+    }
+
+    // Outside the range: their edits to s_a and s_c stay, and the agent's replace goes through.
+    let (path, _dir, result) = run(
+        "ranged-edit-outside",
+        json!({"op": "set_caption", "args": {"id": "s_c", "text": "fixed"}}),
+    );
+    result.unwrap();
+    assert_eq!(ids(&path), ["s_a", "s_x", "s_c"]);
+    let project = serde_json::to_value(read_file(&path).unwrap()).unwrap();
+    assert_eq!(
+        ops::read_path(&project, "captions.s_c.text"),
+        json!("fixed")
+    );
+
+    // Undo and redo of the ranged replace are exact, and leave their edit alone.
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .undo(Selector::Last(Some(ActorFilter::Agent)))
+        .unwrap();
+    assert_eq!(ids(&path), ["s_a", "s_b", "s_c"]);
+    agent.redo().unwrap();
+    assert_eq!(ids(&path), ["s_a", "s_x", "s_c"]);
+    let summaries: Vec<String> = tandemcut_core::history::read(&path)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.summary)
+        .collect();
+    assert!(
+        summaries
+            .iter()
+            .any(|s| s == "replaced the captions on t_subs from 1.5 to 4"),
+        "{summaries:?}"
+    );
+    let project = serde_json::to_value(read_file(&path).unwrap()).unwrap();
+    assert_eq!(
+        ops::read_path(&project, "captions.s_c.text"),
+        json!("fixed")
+    );
+}
+
 /// A person opens the file in a text editor, the agent changes it, then the person saves their
 /// older buffer (#58).
 fn stale_buffer_save(name: &str, edit: impl FnOnce(String) -> String) -> (Scratch, PathBuf) {

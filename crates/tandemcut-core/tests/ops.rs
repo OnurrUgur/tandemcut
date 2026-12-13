@@ -179,6 +179,10 @@ fn every_operation_round_trips() {
             vec!["tracks.t_subs.captions"],
         ),
         (
+            json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 0, "to": 3, "captions": [{"id": "s_9", "start": 0, "end": 1, "text": "New"}]}}),
+            vec!["tracks.t_subs.captions@0..3"],
+        ),
+        (
             json!({"op": "set_settings", "args": {"fps": 25, "background": null}}),
             vec!["settings.fps", "settings.background"],
         ),
@@ -404,6 +408,14 @@ fn path_rules() {
     assert!(ops::paths_overlap("clips.c_1.out", "clips.c_1.out"));
     assert!(!ops::paths_overlap("clips.c_1", "clips.c_10"));
     assert!(!ops::paths_overlap("clips.c_1.in", "clips.c_1.out"));
+    assert!(ops::paths_overlap(
+        "tracks.t_subs.captions",
+        "tracks.t_subs.captions@2..5"
+    ));
+    assert!(!ops::paths_overlap(
+        "tracks.t_subs.caption",
+        "tracks.t_subs.captions@2..5"
+    ));
     assert!(ops::same_value(&json!(1), &json!(1.0)));
     assert!(ops::same_value(
         &json!({"a": [1, 2.5]}),
@@ -462,5 +474,157 @@ fn image_clips_trim_and_split_by_duration() {
         validate(&project(&bad))
             .iter()
             .any(|i| i.code == "WRONG_FIELD")
+    );
+}
+
+/// Three captions at 0–1, 2–3 and 4–5 on `t_subs`.
+fn three_captions() -> Value {
+    let mut v = base();
+    let set = op(
+        json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": [
+            {"id": "s_a", "start": 0, "end": 1, "text": "one"},
+            {"id": "s_b", "start": 2, "end": 3, "text": "two"},
+            {"id": "s_c", "start": 4, "end": 5, "text": "three"}
+        ]}}),
+    );
+    ops::apply(&mut v, &set, Checks::default()).unwrap();
+    v
+}
+
+fn caption_ids(v: &Value) -> Vec<String> {
+    ops::read_path(v, "tracks.t_subs")["captions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// With `from` and `to`, `replace_captions` changes only the captions that start in the range,
+/// so re-transcribing one clip leaves the rest of the track alone (#15).
+#[test]
+fn a_ranged_replace_keeps_the_captions_outside_the_range() {
+    let v = three_captions();
+    let after = round_trip(
+        &v,
+        &op(
+            json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 1.5, "to": 4,
+            "captions": [
+                {"id": "s_x", "start": 1.5, "end": 2.5, "text": "two a"},
+                {"id": "s_y", "start": 2.5, "end": 3.5, "text": "two b"}
+            ]}}),
+        ),
+        &["tracks.t_subs.captions@1.5..4"],
+    );
+    assert_eq!(caption_ids(&after), ["s_a", "s_x", "s_y", "s_c"]);
+    assert_eq!(
+        ops::read_path(&after, "captions.s_c"),
+        ops::read_path(&v, "captions.s_c")
+    );
+
+    // A caption that starts at `to` is outside; one that starts at `from` is inside.
+    let after = round_trip(
+        &v,
+        &op(
+            json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 2, "to": 4,
+            "captions": null}}),
+        ),
+        &["tracks.t_subs.captions@2..4"],
+    );
+    assert_eq!(caption_ids(&after), ["s_a", "s_c"]);
+
+    // An empty range gets its new captions in order.
+    let after = round_trip(
+        &v,
+        &op(
+            json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 1, "to": 2,
+            "captions": [{"id": "s_x", "start": 1.2, "end": 1.8, "text": "between"}]}}),
+        ),
+        &["tracks.t_subs.captions@1..2"],
+    );
+    assert_eq!(caption_ids(&after), ["s_a", "s_x", "s_b", "s_c"]);
+}
+
+/// Undo of a ranged replace is exact whether the track had a list, an empty list or none.
+#[test]
+fn a_ranged_replace_undoes_exactly_with_or_without_a_list() {
+    let mut empty = base();
+    ops::apply(
+        &mut empty,
+        &op(json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": []}})),
+        Checks::default(),
+    )
+    .unwrap();
+    let mut absent = base();
+    ops::apply(
+        &mut absent,
+        &op(json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": null}})),
+        Checks::default(),
+    )
+    .unwrap();
+    let new = json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 0, "to": 5,
+        "captions": [{"id": "s_x", "start": 1, "end": 2, "text": "new"}]}});
+    for start in [&empty, &absent] {
+        let after = round_trip(start, &op(new.clone()), &["tracks.t_subs.captions@0..5"]);
+        assert_eq!(caption_ids(&after), ["s_x"]);
+    }
+
+    // Removing every caption of a list through a range drops the list, and undo brings it back.
+    let v = three_captions();
+    let after = round_trip(
+        &v,
+        &op(
+            json!({"op": "replace_captions", "args": {"track": "t_subs", "from": 0, "to": 10,
+            "captions": null}}),
+        ),
+        &["tracks.t_subs.captions@0..10"],
+    );
+    assert!(
+        ops::read_path(&after, "tracks.t_subs")
+            .get("captions")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_ranged_replace_refuses_captions_outside_the_range_and_bad_ranges() {
+    let v = three_captions();
+    let refused = [
+        // Starts before the range.
+        json!({"track": "t_subs", "from": 2, "to": 4, "captions": [{"start": 1.9, "end": 2.5, "text": "x"}]}),
+        // Starts at `to`.
+        json!({"track": "t_subs", "from": 2, "to": 4, "captions": [{"start": 4, "end": 4.5, "text": "x"}]}),
+        // No start.
+        json!({"track": "t_subs", "from": 2, "to": 4, "captions": [{"end": 2.5, "text": "x"}]}),
+        // One end of the range only.
+        json!({"track": "t_subs", "from": 2, "captions": []}),
+        json!({"track": "t_subs", "to": 4, "captions": []}),
+        // An empty or backwards range.
+        json!({"track": "t_subs", "from": 4, "to": 4, "captions": []}),
+        json!({"track": "t_subs", "from": 4, "to": 2, "captions": []}),
+    ];
+    for args in refused {
+        let mut after = v.clone();
+        let o = Op::from_parts("replace_captions", &args).unwrap();
+        let err = ops::apply(&mut after, &o, Checks::default()).unwrap_err();
+        assert_eq!(err.code, "BAD_ARGS", "{args}");
+        assert_eq!(canonical(&after), canonical(&v), "{args} changed the file");
+    }
+}
+
+/// An operation without a range is logged exactly as before ranges existed, so old logs replay.
+#[test]
+fn a_replace_without_a_range_is_written_as_before() {
+    let o = op(json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": []}}));
+    assert_eq!(
+        serde_json::to_value(&o).unwrap(),
+        json!({"op": "replace_captions", "args": {"track": "t_subs", "captions": []}})
+    );
+    let mut v = three_captions();
+    let inverse = ops::apply(&mut v, &o, Checks::default()).unwrap();
+    assert!(
+        serde_json::to_value(&inverse).unwrap()["args"]
+            .get("from")
+            .is_none()
     );
 }
