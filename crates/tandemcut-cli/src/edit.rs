@@ -1270,7 +1270,7 @@ impl Failure {
                 let rev_raised = matches!(c.mismatches.as_slice(), [m] if m.path == "head");
                 let mut lines = vec![if rev_raised {
                     format!(
-                        "conflict: the file holds revision {}'s content, but its rev says {}, and the project changed since",
+                        "conflict: the file was opened at revision {}, but its rev says {}, and the project changed since",
                         shown(&c.mismatches[0].expected),
                         shown(&c.mismatches[0].found)
                     )

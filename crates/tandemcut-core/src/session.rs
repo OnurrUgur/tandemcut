@@ -100,7 +100,7 @@ fn conflict_reason(c: &Conflict) -> String {
         match m.path.as_str() {
             "head" => {
                 return format!(
-                    "the file holds revision {}'s content but its rev says {}, and the project \
+                    "the file was opened at revision {} but its rev says {}, and the project \
                      changed since; set rev back to {} without your edit, then make the edit again",
                     m.expected, m.found, m.expected
                 );
@@ -1086,14 +1086,17 @@ fn stale_by_heads(current: &Project, history: &[Record]) -> Option<Conflict> {
     if head == newest_head {
         return None;
     }
+    // An `aborted` record carries the head of the state the log went back to, which an earlier
+    // record names with its own revision: only that revision can be set back.
     let started = history
         .iter()
         .rev()
-        .find(|r| r.head.as_deref() == Some(head))?;
+        .find(|r| r.op != ABORTED && r.head.as_deref() == Some(head))?;
+    let cancelled = aborted_revs(history);
     Some(Conflict {
         op_index: 0,
         op: EXTERNAL_EDIT.to_owned(),
-        // `head` names the revision whose content the file holds; `rev` is what the file says.
+        // `head` names the revision the file was opened at; `rev` is what the file says.
         mismatches: vec![Mismatch {
             path: "head".to_owned(),
             expected: json!(started.rev),
@@ -1102,7 +1105,7 @@ fn stale_by_heads(current: &Project, history: &[Record]) -> Option<Conflict> {
         external_edit: false,
         theirs: history
             .iter()
-            .filter(|r| r.rev > started.rev && r.op != ABORTED)
+            .filter(|r| r.rev > started.rev && r.op != ABORTED && !cancelled.contains(&r.rev))
             .cloned()
             .collect(),
     })

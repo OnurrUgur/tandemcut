@@ -1547,3 +1547,64 @@ fn a_log_without_heads_still_works() {
     assert_eq!(log.len(), 2);
     assert_eq!(log[1].op, "external_edit");
 }
+
+/// An `aborted` record carries the head of the state the log went back to, which an earlier
+/// record already names. The conflict points to that earlier revision, the one that can be set
+/// back, and leaves the cancelled change out of the list (#72).
+#[test]
+fn without_last_the_conflict_never_names_an_aborted_revision() {
+    let dir = Scratch::new("stale-raised-rev-aborted");
+    let path = dir.example();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    agent
+        .apply(
+            vec![op(
+                json!({"op": "set_clip", "args": {"id": "c_5", "fade_in": 0.5}}),
+            )],
+            0,
+        )
+        .unwrap();
+    drop(agent);
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    // Rev 2 stops after its log write; then the person edits the rev 1 file by hand.
+    assert!(!spawn_child("crash", &path, &[]).wait().unwrap().success());
+    std::fs::write(&path, buffer.replace("\"Main\"", "\"Talking head\"")).unwrap();
+    let mut s = Session::open(&path, Actor::Cli).unwrap();
+    s.apply(
+        vec![op(
+            json!({"op": "add_marker", "args": {"marker": {"time": 1.0}}}),
+        )],
+        4,
+    )
+    .unwrap();
+    drop(s);
+    let ops: Vec<String> = records(&path).into_iter().map(|r| r.op).collect();
+    assert_eq!(
+        ops,
+        [
+            "set_clip",
+            "set_clip",
+            "aborted",
+            "external_edit",
+            "add_marker"
+        ]
+    );
+    std::fs::remove_file(log::last_path(&path)).unwrap();
+    std::fs::write(&path, buffer.replace("\"rev\": 1,", "\"rev\": 5,")).unwrap();
+
+    let err = Session::open(&path, Actor::Cli).err().expect("a conflict");
+    let ApplyError::Conflict(conflict) = err else {
+        panic!("expected a conflict, got {err}");
+    };
+    assert_eq!(conflict.mismatches[0].path, "head");
+    assert_eq!(conflict.mismatches[0].expected, json!(1));
+    let theirs: Vec<u64> = conflict.theirs.iter().map(|r| r.rev).collect();
+    assert_eq!(theirs, [4, 5]);
+
+    // Setting `rev` back to the named revision brings every logged change in.
+    std::fs::write(&path, &buffer).unwrap();
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().rev, 5);
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(s.project().markers.as_ref().map(Vec::len), Some(2));
+}

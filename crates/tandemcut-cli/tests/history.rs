@@ -666,7 +666,7 @@ fn a_stale_save_after_a_crashed_hand_edit_keeps_the_hand_edit() {
 }
 
 /// Without `.last`, an old buffer saved with its `rev` raised by hand is a conflict that says
-/// which revision's content the file holds. Following its advice (take the edit back, set `rev`
+/// which revision the file was opened at. Following its advice (take the edit back, set `rev`
 /// back) brings the file up to date, and the edit can then be made again (#72).
 #[test]
 fn a_stale_save_with_a_raised_rev_names_the_way_back() {
@@ -703,7 +703,7 @@ fn a_stale_save_with_a_raised_rev_names_the_way_back() {
     let err = stderr(&out);
     assert!(
         err.starts_with(&format!(
-            "error: conflict: the file holds revision {opened_at}'s content, but its rev says {newest}, and the project changed since\n"
+            "error: conflict: the file was opened at revision {opened_at}, but its rev says {newest}, and the project changed since\n"
         )),
         "{err}"
     );

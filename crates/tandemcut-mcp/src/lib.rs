@@ -985,7 +985,7 @@ fn conflict_failure(c: Conflict, log: Option<(&Path, bool)>) -> Failure {
     let rev_raised = stale_save && matches!(c.mismatches.as_slice(), [m] if m.path == "head");
     let mut lines = vec![if rev_raised {
         format!(
-            "CONFLICT: the person's file holds revision {}'s content, but its rev says {}, and \
+            "CONFLICT: the person's file was opened at revision {}, but its rev says {}, and \
              the project changed since.",
             shown(&c.mismatches[0].expected),
             shown(&c.mismatches[0].found)
