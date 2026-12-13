@@ -87,6 +87,12 @@ pub struct Record {
     /// record (D8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undoes: Option<u64>,
+    /// The content hash of the project once this record's change is made, the `head` the file
+    /// then carries. Set on the last record of each batch (the file is only written there), so
+    /// a stale save can be told apart from a hand edit even when `.last` is missing (#72). Logs
+    /// from before #72 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// The log file next to a project: `film.tandem.json` → `film.tandem.log.jsonl`.

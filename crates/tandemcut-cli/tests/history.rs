@@ -664,3 +664,65 @@ fn a_stale_save_after_a_crashed_hand_edit_keeps_the_hand_edit() {
     let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(project["markers"][0]["label"], "intro");
 }
+
+/// Without `.last`, an old buffer saved with its `rev` raised by hand is a conflict that says
+/// which revision the file was opened at. Following its advice (take the edit back, set `rev`
+/// back) brings the file up to date, and the edit can then be made again (#72).
+#[test]
+fn a_stale_save_with_a_raised_rev_names_the_way_back() {
+    let dir = Scratch::project("stale-raised-rev");
+    let out = tandemcut_env(
+        &dir.0,
+        &[
+            "clip", "add", "--track", "t_1", "--asset", "a_talk", "--in", "0", "--out", "10",
+        ],
+        AGENT,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let file = dir.0.join("film.tandem.json");
+    let buffer = std::fs::read_to_string(&file).unwrap();
+    let rev = |text: &str| {
+        serde_json::from_str::<Value>(text).unwrap()["rev"]
+            .as_u64()
+            .unwrap()
+    };
+    let opened_at = rev(&buffer);
+    let out = tandemcut_env(&dir.0, &["clip", "set", "c_1", "--volume", "0.9"], AGENT);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let newest = rev(&std::fs::read_to_string(&file).unwrap());
+    std::fs::remove_file(dir.0.join(".film.tandem.last")).unwrap();
+    let raised = buffer.replace("\"Main\"", "\"Interview\"").replace(
+        &format!("\"rev\": {opened_at},"),
+        &format!("\"rev\": {newest},"),
+    );
+    assert_ne!(raised, buffer.replace("\"Main\"", "\"Interview\""));
+    std::fs::write(&file, &raised).unwrap();
+
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "1"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.starts_with(&format!(
+            "error: conflict: the file was opened at revision {opened_at}, but its rev says {newest}, and the project changed since\n"
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("set \"rev\" to {opened_at} again")),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), raised);
+
+    // As the message says: take the edit back and set `rev` back, then run any command.
+    std::fs::write(&file, &buffer).unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "1"]);
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(project["tracks"][0]["clips"][0]["volume"], 0.9);
+    // Then make the edit again.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\"Main\"", "\"Interview\"")).unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "2"]);
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(project["tracks"][0]["name"], "Interview");
+    assert_eq!(project["tracks"][0]["clips"][0]["volume"], 0.9);
+}

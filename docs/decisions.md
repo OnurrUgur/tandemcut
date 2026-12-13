@@ -126,13 +126,13 @@ The product rule: **nobody's work is silently overwritten; a conflict is visible
 One operation in the log:
 
 ```json
-{"rev":18,"base":17,"at":"2026-12-12T10:04:11Z","by":"agent:claude-code","op":"trim_clip","args":{"id":"c12","out":9.4},"pre":{"clips.c12.out":10.2},"inv":{"op":"trim_clip","args":{"id":"c12","out":10.2}}}
+{"rev":18,"base":17,"at":"2026-12-12T10:04:11Z","by":"agent:claude-code","op":"trim_clip","args":{"id":"c12","out":9.4},"pre":{"clips.c12.out":10.2},"inv":{"op":"trim_clip","args":{"id":"c12","out":10.2}},"head":"3f9a1c0b7e2d4a65"}
 ```
 
 Rules:
 
 1. Every operation states what it expects (`pre`). If the file moved on but `pre` still holds, the operation applies. If not, it is **rejected as a conflict** with the other side's change attached. The app shows it; the agent re-plans.
-2. **Direct JSON edits** (an agent using a text editor) are allowed. They skip the lock and the log, so we detect them by content hash, not by `rev`. The next writer diffs the file against the last logged state and logs it as one `external_edit` operation (a JSON Patch and its inverse). If the app has unsaved edits at that moment, it shows a conflict. A file saved from an older revision is merged: only what changed since the revision it was opened at counts as the edit, and an edit of something changed since, or a file whose starting state cannot be found, is a conflict, never a silent revert (#58). An old state is put back with undo, not by saving an old copy.
+2. **Direct JSON edits** (an agent using a text editor) are allowed. They skip the lock and the log, so we detect them by content hash, not by `rev`. The next writer diffs the file against the last logged state and logs it as one `external_edit` operation (a JSON Patch and its inverse). If the app has unsaved edits at that moment, it shows a conflict. A file saved from an older revision is merged: only what changed since the revision it was opened at counts as the edit, and an edit of something changed since, or a file whose starting state cannot be found, is a conflict, never a silent revert (#58). The last record of each change stores the `head` the file got, so the starting state of an old buffer is found by its `head` even without `.film.tandem.last` and even when its `rev` was raised by hand (#72); a log from before that keeps working without it. A buffer opened at a state logged before #72 has no `head` to find, so with `rev` raised and no `.last` it is still taken for a hand edit of the newest state. An old state is put back with undo, not by saving an old copy.
 3. Writes are atomic (temp file, then rename). The app watches the file and highlights changed clips by ID.
 
 **Rejected.** A CRDT (Automerge): it merges silently by design, which hides conflicts, and the readable JSON would become a secondary view. A background daemon owning the file: cleanest model, but the CLI would depend on a running process. Possible in v2; the MCP server can grow into it.
