@@ -21,6 +21,9 @@ tandemcut-whisper = { path = "crates/tandemcut-whisper" }
 tandemcut-mcp = { path = "crates/tandemcut-mcp" }
 
 anyhow = "1"
+# Our own libass bindings (D4), generated at build time against the installed headers. Same
+# version and features as ffmpeg-sys-next already uses, so nothing new is built.
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 # The user cache folder for probe results (#9).
@@ -30,6 +33,7 @@ schemars = { version = "1.2", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 json-patch = "5"
+pkg-config = "0.3"
 # MCP server (D9). No chrono (RUSTSEC-2026-0543) and no macros: tools are built from the core types.
 rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io"] }
 serde_path_to_error = "0.1"

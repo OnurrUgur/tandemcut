@@ -1025,6 +1025,13 @@ version = "0.1.0"
 [[package]]
 name = "tandemcut-ass"
 version = "0.1.0"
+dependencies = [
+ "bindgen 0.73.2",
+ "pkg-config",
+ "serde_json",
+ "tandemcut-core",
+ "thiserror",
+]
 
 [[package]]
 name = "tandemcut-cli"

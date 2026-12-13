@@ -9,6 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true
+pkg-config.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tandemcut-core.workspace = true
 
 [lints]
 workspace = true
