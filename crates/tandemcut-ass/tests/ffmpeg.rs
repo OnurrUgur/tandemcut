@@ -1,13 +1,16 @@
-//! Golden-image tests (#16): our libass images blended onto an NV12 frame must match the frame
-//! FFmpeg's own `ass` filter draws from the same script and font, within a small tolerance.
-//! FFmpeg is the reference because it is an independent blender over the same libass, so the
-//! goldens are drawn fresh on each machine and no picture is committed.
+//! Cross-checks against FFmpeg (#16): our libass images blended onto an NV12 frame must match
+//! the frame FFmpeg's own `ass` filter draws from the same script and font, within a small
+//! tolerance. FFmpeg is an independent blender over the same libass.
+//!
+//! Ignored by default: Homebrew's FFmpeg is built without libass, so CI's macOS runner has no
+//! `ass` filter. Run them where FFmpeg has it (Debian's and Ubuntu's do):
+//! `cargo test -p tandemcut-ass --test ffmpeg -- --ignored`. `tests/draw.rs` covers the same cases
+//! everywhere, against a reference blender.
 //!
 //! Colors are kept to greys: FFmpeg's `ass` filter turns colors into YUV with BT.601 in some
 //! releases and BT.709 in others, where we always use BT.709 (unit tests in `lib.rs` pin that).
 //!
-//! Needs the `ffmpeg` command (built with libass, as Homebrew's and Debian's are) and one of the
-//! fonts in `FONTS`.
+//! Needs the `ffmpeg` command built with libass, and one of the fonts in `FONTS`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -222,6 +225,7 @@ fn inked_rows(frame: &Planes, background: &Planes) -> Vec<(usize, usize)> {
 }
 
 #[test]
+#[ignore = "needs an FFmpeg with the libass `ass` filter; Homebrew\'s has none"]
 fn a_caption_matches_ffmpeg() {
     let (_, family) = font();
     compare(
@@ -231,6 +235,7 @@ fn a_caption_matches_ffmpeg() {
 }
 
 #[test]
+#[ignore = "needs an FFmpeg with the libass `ass` filter; Homebrew\'s has none"]
 fn a_half_transparent_caption_matches_ffmpeg() {
     // `&H80…`: transparency 0x80, so the background shows through about half.
     let (_, family) = font();
@@ -241,6 +246,7 @@ fn a_half_transparent_caption_matches_ffmpeg() {
 }
 
 #[test]
+#[ignore = "needs an FFmpeg with the libass `ass` filter; Homebrew\'s has none"]
 fn a_two_line_caption_matches_ffmpeg_and_has_two_lines() {
     let (_, family) = font();
     let (drawn, background) = compare(
@@ -251,6 +257,7 @@ fn a_two_line_caption_matches_ffmpeg_and_has_two_lines() {
 }
 
 #[test]
+#[ignore = "needs an FFmpeg with the libass `ass` filter; Homebrew\'s has none"]
 fn turkish_letters_match_ffmpeg() {
     let (_, family) = font();
     compare(
@@ -259,74 +266,10 @@ fn turkish_letters_match_ffmpeg() {
     );
 }
 
-#[test]
-fn a_missing_font_falls_back_to_the_fallback_file() {
-    let (font, family) = font();
-    let draw = |name: &str| {
-        let library = Library::new().unwrap();
-        let mut renderer = Renderer::new(
-            &library,
-            W as u32,
-            H as u32,
-            &Fonts {
-                fallback_file: Some(&font),
-                ..Fonts::default()
-            },
-        )
-        .unwrap();
-        let mut track =
-            Track::from_ass(&library, &script(name, 28, "&H00FFFFFF", 2, "Merhaba")).unwrap();
-        let background = Planes {
-            y: vec![16; W * H],
-            u: vec![128; W * H / 4],
-            v: vec![128; W * H / 4],
-        };
-        ours(&background, &mut track, &mut renderer)
-    };
-    let fell_back = draw("No Such Font Family");
-    assert!(fell_back.y.iter().filter(|y| **y > 100).count() > 100);
-    // With no system fonts, the family is found only as the fallback file: the same picture.
-    assert!(fell_back.y == draw(family).y);
-}
-
-#[test]
-fn a_missing_font_with_nothing_to_fall_back_on_draws_nothing_and_does_not_crash() {
-    let library = Library::new().unwrap();
-    let mut renderer = Renderer::new(&library, W as u32, H as u32, &Fonts::default()).unwrap();
-    let mut track = Track::from_ass(
-        &library,
-        &script("No Such Font", 28, "&H00FFFFFF", 2, "Merhaba"),
-    )
-    .unwrap();
-    assert_eq!(track.events(), 1);
-    assert_eq!(renderer.render(&mut track, 1000).count(), 0);
-}
-
-#[test]
-fn nothing_is_drawn_outside_an_event_and_an_unchanged_frame_says_so() {
-    let (font, family) = font();
-    let library = Library::new().unwrap();
-    let mut renderer = Renderer::new(
-        &library,
-        W as u32,
-        H as u32,
-        &Fonts {
-            fallback_file: Some(&font),
-            ..Fonts::default()
-        },
-    )
-    .unwrap();
-    let mut track =
-        Track::from_ass(&library, &script(family, 28, "&H00FFFFFF", 0, "Merhaba")).unwrap();
-    assert!(renderer.render(&mut track, 1000).count() > 0);
-    let again = renderer.render(&mut track, 1040);
-    assert!(!again.changed());
-    assert_eq!(renderer.render(&mut track, 6000).count(), 0);
-}
-
 /// A subtitle track written by `tandemcut_core::caption::to_ass`, with a grey word highlight and a
 /// line break from `max_chars`, drawn at the moment its second word is spoken.
 #[test]
+#[ignore = "needs an FFmpeg with the libass `ass` filter; Homebrew\'s has none"]
 fn a_track_written_by_core_matches_ffmpeg() {
     let (_, family) = font();
     let project: Value = json!({

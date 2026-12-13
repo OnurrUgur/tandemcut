@@ -9,4 +9,4 @@ Our own small `bindgen` bindings to libass, used to draw subtitles and text laye
 
 The bindings are generated at build time from the installed headers, found with pkg-config: `brew install libass` on macOS, `libass-dev` on Debian and Ubuntu.
 
-`tests/golden.rs` compares our frames with the ones FFmpeg's own `ass` filter draws from the same script and font, so it needs the `ffmpeg` command.
+`tests/draw.rs` runs everywhere: it checks `blend_nv12` against a plain floating-point reference blender and checks what each picture must show. `tests/ffmpeg.rs` also compares with FFmpeg's own `ass` filter; it is ignored by default, because Homebrew's FFmpeg has no libass. Run it with `cargo test -p tandemcut-ass --test ffmpeg -- --ignored`.
