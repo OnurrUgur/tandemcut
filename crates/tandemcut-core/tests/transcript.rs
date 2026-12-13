@@ -28,6 +28,15 @@ fn find_track<'a>(project: &'a Project, id: &str) -> &'a Track {
     project.tracks.iter().find(|t| t.id == id).unwrap()
 }
 
+/// The track whose clips hold `id`.
+fn clip_track<'a>(project: &'a Project, id: &str) -> &'a Track {
+    project
+        .tracks
+        .iter()
+        .find(|t| t.clips().iter().any(|c| c.id == id))
+        .unwrap()
+}
+
 fn find_clip<'a>(project: &'a Project, id: &str) -> &'a Clip {
     project
         .tracks
@@ -321,9 +330,15 @@ fn the_operation_replaces_only_the_clips_range_and_validates() {
         spoken("Next", 17.0, 17.4),
         spoken("part", 17.4, 17.8),
     ];
-    let op = captions_op(&track, &c_2, &words, &before.settings)
-        .unwrap()
-        .unwrap();
+    let op = captions_op(
+        &track,
+        clip_track(&before, "c_2"),
+        &c_2,
+        &words,
+        &before.settings,
+    )
+    .unwrap()
+    .unwrap();
     let Op::ReplaceCaptions {
         from,
         to,
@@ -333,7 +348,8 @@ fn the_operation_replaces_only_the_clips_range_and_validates() {
     else {
         panic!("{op:?}");
     };
-    assert_eq!((from, to), (Some(7.5), Some(c_2.end().unwrap())));
+    // c_2 starts at 7.5, but c_1 runs to 7.8 and owns the overlap.
+    assert_eq!((from, to), (Some(7.8), Some(c_2.end().unwrap())));
     assert!(
         captions
             .as_array()
@@ -372,15 +388,28 @@ fn the_operation_replaces_only_the_clips_range_and_validates() {
 fn silence_clears_the_clips_range_and_a_clip_without_a_source_range_is_refused() {
     let before = project(&example());
     let track = find_track(&before, "t_subs").clone();
-    let op = captions_op(&track, find_clip(&before, "c_2"), &[], &before.settings)
-        .unwrap()
-        .unwrap();
+    let op = captions_op(
+        &track,
+        clip_track(&before, "c_2"),
+        find_clip(&before, "c_2"),
+        &[],
+        &before.settings,
+    )
+    .unwrap()
+    .unwrap();
     let Op::ReplaceCaptions { captions, .. } = op else {
         panic!()
     };
     assert_eq!(captions, json!([]));
     let title = find_clip(&before, "c_4");
-    let error = captions_op(&track, title, &[], &before.settings).unwrap_err();
+    let error = captions_op(
+        &track,
+        clip_track(&before, "c_4"),
+        title,
+        &[],
+        &before.settings,
+    )
+    .unwrap_err();
     assert_eq!(error.code, "BAD_ARGS");
 }
 
@@ -412,9 +441,15 @@ fn where_clips_overlap_the_earlier_clips_caption_owns_the_overlap() {
     let track = find_track(&before, "t_subs").clone();
     let c_1 = find_clip(&before, "c_1").clone();
     let first = [spoken("Last", 10.4, 10.7), spoken("words.", 10.7, 11.0)];
-    let op = captions_op(&track, &c_1, &first, &before.settings)
-        .unwrap()
-        .unwrap();
+    let op = captions_op(
+        &track,
+        clip_track(&before, "c_1"),
+        &c_1,
+        &first,
+        &before.settings,
+    )
+    .unwrap()
+    .unwrap();
     apply_with_ids(&mut value, op, &mut next);
     let middle = project(&value);
     let kept = find_track(&middle, "t_subs")
@@ -434,9 +469,15 @@ fn where_clips_overlap_the_earlier_clips_caption_owns_the_overlap() {
         spoken("Hello", 14.8, 15.1),
         spoken("there.", 15.1, 15.4),
     ];
-    let op = captions_op(&track, &c_2, &second, &middle.settings)
-        .unwrap()
-        .unwrap();
+    let op = captions_op(
+        &track,
+        clip_track(&middle, "c_2"),
+        &c_2,
+        &second,
+        &middle.settings,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(range(&op), (Some(7.8), Some(c_2.end().unwrap())));
     apply_with_ids(&mut value, op, &mut next);
     let after = project(&value);
@@ -465,9 +506,15 @@ fn a_caption_that_runs_into_the_clip_is_kept_and_a_covered_clip_gives_no_operati
         spoken("under", 15.6, 15.9), // timeline 8.6–8.9: before 9.0, dropped
         spoken("after", 16.0, 16.4), // timeline 9.0–9.4
     ];
-    let op = captions_op(&track, &c_2, &words, &before.settings)
-        .unwrap()
-        .unwrap();
+    let op = captions_op(
+        &track,
+        clip_track(&before, "c_2"),
+        &c_2,
+        &words,
+        &before.settings,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(range(&op).0, Some(9.0));
     let mut next = 2;
     apply_with_ids(&mut value, op, &mut next);
@@ -482,7 +529,14 @@ fn a_caption_that_runs_into_the_clip_is_kept_and_a_covered_clip_gives_no_operati
     let mut covered = track.clone();
     covered.captions.as_mut().unwrap()[0].end = 30.0;
     assert_eq!(
-        captions_op(&covered, &c_2, &words, &before.settings).unwrap(),
+        captions_op(
+            &covered,
+            clip_track(&before, "c_2"),
+            &c_2,
+            &words,
+            &before.settings
+        )
+        .unwrap(),
         None
     );
 }
@@ -527,8 +581,8 @@ fn an_opening_quote_or_bracket_joins_the_word_after_it() {
         &clip(0.0, 0.0, 10.0),
     );
     let got: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
-    // A closing mark joins the word before; an opening one with nothing after it does too.
-    assert_eq!(got, ["He", "said", "“hi”("]);
+    // A closing mark joins the word before; an opening one with nothing after it is dropped.
+    assert_eq!(got, ["He", "said", "“hi”"]);
     assert!(close(words[2].start, 1.4));
 }
 
@@ -543,4 +597,76 @@ fn lines_are_measured_in_the_capitals_the_track_shows() {
         ..rules(10)
     };
     assert_eq!(texts(&group(&words, &capitals, 10.0)), ["Straße\ngut"]);
+}
+
+#[test]
+fn a_straight_quote_closes_when_one_is_open() {
+    let words = on_timeline(
+        &[
+            spoken("said", 1.0, 1.2),
+            spoken("\"", 1.2, 1.25),
+            spoken("hi", 1.25, 1.4),
+            spoken("\"", 1.4, 1.45),
+            spoken("and", 1.5, 1.7),
+            spoken("\"", 1.7, 1.75),
+            spoken("bye", 1.75, 1.9),
+            spoken("\"", 1.9, 1.95),
+        ],
+        &clip(0.0, 0.0, 10.0),
+    );
+    let got: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(got, ["said", "\"hi\"", "and", "\"bye\""]);
+}
+
+/// Sets the captions on `t_subs` of the example project.
+fn with_captions(captions: serde_json::Value) -> serde_json::Value {
+    let mut value = example();
+    value["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["id"] == "t_subs")
+        .unwrap()["captions"] = captions;
+    value
+}
+
+#[test]
+fn captions_inside_the_overlap_stay_with_the_earlier_clip() {
+    // c_1 ends at 7.8 and c_2 starts at 7.5; both kept captions start inside the overlap.
+    for kept in [
+        json!([{"id": "s_1", "start": 7.6, "end": 7.8, "text": "Late"}]),
+        json!([
+            {"id": "s_1", "start": 6.0, "end": 7.5, "text": "Before"},
+            {"id": "s_2", "start": 7.5, "end": 7.8, "text": "Late"}
+        ]),
+    ] {
+        let mut value = with_captions(kept.clone());
+        let before = project(&value);
+        let track = find_track(&before, "t_subs").clone();
+        let c_2 = find_clip(&before, "c_2").clone();
+        let words = [spoken("Hello", 15.0, 15.3), spoken("there.", 15.3, 15.6)];
+        let op = captions_op(
+            &track,
+            clip_track(&before, "c_2"),
+            &c_2,
+            &words,
+            &before.settings,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(range(&op).0, Some(7.8));
+        let mut next = 3;
+        apply_with_ids(&mut value, op, &mut next);
+        let after = project(&value);
+        assert!(validate(&after).is_empty(), "{:?}", validate(&after));
+        let captions = find_track(&after, "t_subs").captions();
+        let mut expected: Vec<&str> = kept
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap())
+            .collect();
+        expected.push("Hello there.");
+        assert_eq!(texts(captions), expected);
+    }
 }

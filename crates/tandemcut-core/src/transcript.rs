@@ -59,12 +59,15 @@ impl Rules {
 /// `track` as captions. It covers the clip's time range on the timeline, so captions elsewhere
 /// on the track, and edits to them, stay as they are; no words clears the range.
 ///
-/// The earlier caption owns an overlap: where clips overlap (a transition) or a kept caption
-/// starts before the clip and runs into it, the range starts where the last such caption ends,
-/// and words whose middle is before that are dropped, so the new captions never overlap the
-/// kept ones. `None` when kept captions cover the whole clip, so there is nothing to write.
+/// The earlier clip owns an overlap: where `clip` starts before an earlier clip on its own
+/// track (`clip_track`) ends (a transition), the range starts at that clip's end, so its
+/// captions, even ones that start inside the overlap, stay. A kept caption that still runs into
+/// the range moves its start past that caption's end too. Words whose middle is before the
+/// range's start are dropped, so the new captions never overlap the kept ones. `None` when the
+/// earlier clip or kept captions cover the whole clip, so there is nothing to write.
 pub fn captions_op(
     track: &Track,
+    clip_track: &Track,
     clip: &Clip,
     words: &[SpokenWord],
     settings: &Settings,
@@ -78,7 +81,13 @@ pub fn captions_op(
             ),
         ));
     };
-    let from = free_from(track.captions(), clip.start);
+    let after_earlier = clip_track
+        .clips()
+        .iter()
+        .filter(|c| c.id != clip.id && c.start < clip.start)
+        .filter_map(Clip::end)
+        .fold(clip.start, f64::max);
+    let from = free_from(track.captions(), after_earlier);
     if from >= end {
         return Ok(None);
     }
@@ -133,7 +142,7 @@ fn free_from(captions: &[Caption], start: f64) -> f64 {
 /// `clip.start + (t − in)`. A word is kept when its middle is in `[in, out)` and its times are
 /// clamped to that range, so a word cut by the clip's edge is shown once, by the clip that holds
 /// most of it. Words are trimmed, punctuation on its own joins the word before it (an opening
-/// quote or bracket joins the word after it), and a word never runs into the next one, as the
+/// quote or bracket joins the word after it, and one with no word after it is dropped), and a word never runs into the next one, as the
 /// project format requires.
 pub fn on_timeline(words: &[SpokenWord], clip: &Clip) -> Vec<Word> {
     // `validate` requires both on a clip with a source; a clip without them has no words.
@@ -142,6 +151,8 @@ pub fn on_timeline(words: &[SpokenWord], clip: &Clip) -> Vec<Word> {
     };
     let mut cleaned: Vec<(String, f64, Option<f64>)> = Vec::new();
     let mut opening: Option<(String, f64)> = None;
+    // Straight quotes seen so far: a lone `"` opens a quote only after an even number of them.
+    let mut straight = 0usize;
     let mut sorted: Vec<&SpokenWord> = words
         .iter()
         .filter(|w| w.start.is_finite() && !w.text.trim().is_empty())
@@ -151,17 +162,19 @@ pub fn on_timeline(words: &[SpokenWord], clip: &Clip) -> Vec<Word> {
         let text = word.text.trim();
         let end = word.end.filter(|e| e.is_finite());
         let mark = !text.chars().any(char::is_alphanumeric);
+        let opener = mark && opens(text, straight);
+        straight += text.matches('"').count();
         if let Some((open, start)) = opening.take() {
             // An opening quote or bracket held back from the word before joins this one.
             let text = format!("{open}{text}");
-            if mark && opens(&text) {
+            if opener {
                 opening = Some((text, start));
             } else {
                 cleaned.push((text, start, end));
             }
             continue;
         }
-        if mark && opens(text) {
+        if opener {
             opening = Some((text.to_owned(), word.start));
             continue;
         }
@@ -176,12 +189,7 @@ pub fn on_timeline(words: &[SpokenWord], clip: &Clip) -> Vec<Word> {
             _ => cleaned.push((text.to_owned(), word.start, end)),
         }
     }
-    // An opening mark with no word after it joins the word before, like any other mark.
-    if let Some((open, _)) = opening
-        && let Some((last, ..)) = cleaned.last_mut()
-    {
-        last.push_str(&open);
-    }
+    // An opening mark with no word after it opens nothing, so it is dropped.
     let mut timed = Vec::with_capacity(cleaned.len());
     for (i, (text, start, end)) in cleaned.iter().enumerate() {
         let next = cleaned.get(i + 1).map_or(f64::INFINITY, |w| w.1);
@@ -299,10 +307,15 @@ fn ends_clause(text: &str) -> bool {
     matches!(last_mark(text), Some(',' | ';' | ':'))
 }
 
-/// Whether a mark opens something that the next word belongs to: `"`, `(`, `[`, `«`, `“`, `‘`.
-fn opens(text: &str) -> bool {
-    text.chars()
-        .all(|c| matches!(c, '"' | '(' | '[' | '«' | '“' | '‘'))
+/// Whether a mark opens something that the next word belongs to: `(`, `[`, `«`, `“`, `‘`, or a
+/// straight `"` when `straight`, the straight quotes before it, is even (otherwise it closes).
+fn opens(text: &str, straight: usize) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| match c {
+            '"' => straight.is_multiple_of(2),
+            '(' | '[' | '«' | '“' | '‘' => true,
+            _ => false,
+        })
 }
 
 /// The last character, past closing quotes and brackets: `"Hello."` ends a sentence.
