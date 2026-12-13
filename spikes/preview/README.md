@@ -36,11 +36,12 @@ cargo build --release
 ./target/release/preview-spike clip/test-1080p30.mp4 540 drag runs/drag.json      # a 3 s drag
 python3 -I measure.py clip/test-1080p30.mp4                                       # everything, both sizes
 python3 -I measure.py clip/test-1080p30.mp4 --system                              # whole-system CPU, and ffplay
+python3 -I measure.py clip/test-1080p30.mp4 --rates                               # GPUI's default rate, 60 Hz, 30 Hz
 ```
 
-Each run opens a window, plays or scrubs on its own, writes its numbers to the JSON file and quits. `measure.py` runs every scenario at 540p and 1080p, then five cold starts, and writes `runs/summary.json` (`runs/` is gitignored). With `--system` it measures the CPU of WindowServer and coreaudiod during playback, and of FFmpeg's `ffplay` on the same clip for comparison (`runs/syscpu.json`, `runs/compare.json`).
+Each run opens a window, plays or scrubs on its own, writes its numbers to the JSON file and quits. `measure.py` runs every scenario at 540p and 1080p, then five cold starts, and writes `runs/summary.json` (`runs/` is gitignored). With `--system` it measures the CPU of WindowServer and coreaudiod during playback, and of FFmpeg's `ffplay` on the same clip for comparison (`runs/syscpu.json`, `runs/compare.json`). With `--rates` it plays and scrubs at 540p at GPUI's default render rate, then at 60 Hz and 30 Hz, and plays at 1080p at the default rate. Its window floats above the others (`SPIKE_ON_TOP=1`), and between runs it measures WindowServer and coreaudiod while idle (`runs/rates.json`).
 
-Switches, for comparisons: `SPIKE_SOFTWARE_DECODE=1` (playback in software), `SPIKE_SCRUB_HW=1` (scrub with VideoToolbox), `SPIKE_NO_SKIP=1` (don't skip non-reference frames while seeking), `SPIKE_NO_SHOW=1` and `SPIKE_NO_COMPOSE=1` (leave GPUI, or GPUI and wgpu, out of playback; used to find a memory leak), `SPIKE_SAVE_FRAME=<index>` (save that composed frame as a PNG next to the JSON).
+Switches, for comparisons: `SPIKE_SOFTWARE_DECODE=1` (playback in software), `SPIKE_SCRUB_HW=1` (scrub with VideoToolbox), `SPIKE_NO_SKIP=1` (don't skip non-reference frames while seeking), `SPIKE_NO_SHOW=1` and `SPIKE_NO_COMPOSE=1` (leave GPUI, or GPUI and wgpu, out of playback; used to find a memory leak), `SPIKE_SAVE_FRAME=<index>` (save that composed frame as a PNG next to the JSON), `SPIKE_FPS=<hz>` (ask macOS to fire GPUI's display link at that rate; see `src/frame_rate.rs`), `SPIKE_ON_TOP=1` (a pop-up level window that other windows cannot cover).
 
 The GPUI dependency uses `runtime_shaders`, so its Metal shaders are compiled at start-up and the build needs no Metal Toolchain download.
 

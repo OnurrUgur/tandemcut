@@ -9,11 +9,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use ffmpeg_next as ffmpeg;
 use ffmpeg::ffi;
+use ffmpeg_next as ffmpeg;
 
-use crate::compose::Compositor;
 use crate::FPS;
+use crate::compose::Compositor;
 
 pub struct Composed {
     pub index: i64,
@@ -46,10 +46,17 @@ impl Decoder {
     /// (several frames at once, so a seek reaches its frame sooner).
     fn open(path: &Path, hardware: bool) -> Result<Self> {
         let input = ffmpeg::format::input(path)?;
-        let stream = input.streams().best(ffmpeg::media::Type::Video).context("no video stream")?;
+        let stream = input
+            .streams()
+            .best(ffmpeg::media::Type::Video)
+            .context("no video stream")?;
         let index = stream.index();
         let tb = stream.time_base();
-        let start = if stream.start_time() == ffi::AV_NOPTS_VALUE { 0 } else { stream.start_time() };
+        let start = if stream.start_time() == ffi::AV_NOPTS_VALUE {
+            0
+        } else {
+            stream.start_time()
+        };
         let mut ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
         let mut hw = false;
         if hardware {
@@ -227,7 +234,9 @@ fn playback(path: &Path, size: (u32, u32), tx: &SyncSender<Composed>) -> Result<
     let mut c = Compositor::new(d.size(), size)?;
     loop {
         let t0 = Instant::now();
-        let Some(index) = d.next()? else { return Ok(()) };
+        let Some(index) = d.next()? else {
+            return Ok(());
+        };
         let t1 = Instant::now();
         // SPIKE_NO_COMPOSE (with SPIKE_NO_SHOW): decode only, to find a leak.
         let bgra = if std::env::var_os("SPIKE_NO_COMPOSE").is_some() {
@@ -235,7 +244,14 @@ fn playback(path: &Path, size: (u32, u32), tx: &SyncSender<Composed>) -> Result<
         } else {
             d.compose(&mut c, index)?
         };
-        let composed = Composed { index, bgra, size, request: None, decode: t1 - t0, compose: t1.elapsed() };
+        let composed = Composed {
+            index,
+            bgra,
+            size,
+            request: None,
+            decode: t1 - t0,
+            compose: t1.elapsed(),
+        };
         if tx.send(composed).is_err() {
             return Ok(());
         }
@@ -329,7 +345,14 @@ fn scrub(path: &Path, size: (u32, u32), slot: &ScrubSlot, tx: &SyncSender<Compos
         let Some(index) = found else { continue };
         let t1 = Instant::now();
         let bgra = d.compose(&mut c, index)?;
-        let composed = Composed { index, bgra, size, request: Some((id, made)), decode: t1 - t0, compose: t1.elapsed() };
+        let composed = Composed {
+            index,
+            bgra,
+            size,
+            request: Some((id, made)),
+            decode: t1 - t0,
+            compose: t1.elapsed(),
+        };
         match tx.try_send(composed) {
             Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => return Ok(()),

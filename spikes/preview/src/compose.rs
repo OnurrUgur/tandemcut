@@ -59,10 +59,20 @@ pub struct Compositor {
     pub size: (u32, u32),
 }
 
-fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+fn texture(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -88,7 +98,13 @@ impl Compositor {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let y = texture(&device, src.0, src.1, wgpu::TextureFormat::R8Unorm, sampled);
-        let uv = texture(&device, src.0 / 2, src.1 / 2, wgpu::TextureFormat::Rg8Unorm, sampled);
+        let uv = texture(
+            &device,
+            src.0 / 2,
+            src.1 / 2,
+            wgpu::TextureFormat::Rg8Unorm,
+            sampled,
+        );
         let out = texture(
             &device,
             size.0,
@@ -153,10 +169,22 @@ impl Compositor {
             label: None,
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&y_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&uv_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: uniforms.as_entire_binding(),
+                },
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -197,18 +225,46 @@ impl Compositor {
         };
         let video = pipeline("vs_full", "fs_video", None);
         let rect = pipeline("vs_rect", "fs_rect", Some(wgpu::BlendState::ALPHA_BLENDING));
-        Ok(Self { device, queue, y, uv, out, readback, uniforms, bind, video, rect, src, size })
+        Ok(Self {
+            device,
+            queue,
+            y,
+            uv,
+            out,
+            readback,
+            uniforms,
+            bind,
+            video,
+            rect,
+            src,
+            size,
+        })
     }
 
     /// Composes one NV12 frame and returns the output as BGRA bytes, `size.0 * 4` per row.
-    pub fn compose(&mut self, y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize, index: i64) -> Vec<u8> {
+    pub fn compose(
+        &mut self,
+        y: &[u8],
+        y_stride: usize,
+        uv: &[u8],
+        uv_stride: usize,
+        index: i64,
+    ) -> Vec<u8> {
         let (sw, sh) = self.src;
         let write = |tex: &wgpu::Texture, data: &[u8], stride: usize, w: u32, h: u32| {
             self.queue.write_texture(
                 tex.as_image_copy(),
                 data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride as u32), rows_per_image: None },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride as u32),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
             );
         };
         write(&self.y, y, y_stride, sw, sh);
@@ -230,7 +286,10 @@ impl Compositor {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -248,14 +307,24 @@ impl Compositor {
             self.out.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &self.readback,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: None,
+                },
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         self.queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |r| r.expect("map readback"));
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
         let out = slice.get_mapped_range().expect("mapped").to_vec();
         self.readback.unmap();
         out

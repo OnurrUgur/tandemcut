@@ -6,17 +6,19 @@
 
 mod audio;
 mod compose;
+mod frame_rate;
 mod video;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, Context, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Render,
-    RenderImage, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    RenderImage, Window, WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px, rgb,
+    size,
 };
 use serde_json::json;
 
@@ -27,7 +29,10 @@ static MAIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static MILESTONES: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
 
 fn milestone(name: &'static str) {
-    let ms = MAIN.get().map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let ms = MAIN
+        .get()
+        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
     MILESTONES.lock().unwrap().push((name, ms));
 }
 const FRAMES: i64 = 18_000; // 10 minutes
@@ -73,7 +78,10 @@ fn args() -> Args {
 }
 
 fn wall_ns() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
 }
 
 fn cpu_seconds() -> f64 {
@@ -95,7 +103,11 @@ fn footprint() -> (u64, u64) {
             (&mut r as *mut libc::rusage_info_v4).cast(),
         )
     };
-    if ok == 0 { (r.ri_phys_footprint, r.ri_lifetime_max_phys_footprint) } else { (0, 0) }
+    if ok == 0 {
+        (r.ri_phys_footprint, r.ri_lifetime_max_phys_footprint)
+    } else {
+        (0, 0)
+    }
 }
 
 /// The median of the last `n` values.
@@ -149,6 +161,7 @@ struct Player {
     last_render: Option<Instant>,
     intervals: Vec<f64>,
     window_intervals: Vec<f64>,
+    active_renders: u64,
     done: bool,
 }
 
@@ -183,7 +196,9 @@ impl Player {
             Mode::Play => Vec::new(),
         };
         Self {
-            spawned_ns: std::env::var("SPIKE_SPAWN_NS").ok().and_then(|s| s.parse().ok()),
+            spawned_ns: std::env::var("SPIKE_SPAWN_NS")
+                .ok()
+                .and_then(|s| s.parse().ok()),
             started: Instant::now(),
             args,
             image: None,
@@ -216,6 +231,7 @@ impl Player {
             last_render: None,
             intervals: Vec::new(),
             window_intervals: Vec::new(),
+            active_renders: 0,
             done: false,
         }
     }
@@ -231,7 +247,9 @@ impl Player {
             return;
         }
         let buffer = image::RgbaImage::from_raw(w, h, frame.bgra).expect("frame size");
-        let new = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)]));
+        let new = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            buffer
+        )]));
         if let Some(old) = self.image.replace(new) {
             let _ = window.drop_image(old);
         }
@@ -241,15 +259,24 @@ impl Player {
             self.first_frame = Some((Instant::now(), wall_ns()));
         }
         // SPIKE_SAVE_FRAME=<index>: save that composed frame next to the results.
-        if std::env::var("SPIKE_SAVE_FRAME").ok().and_then(|v| v.parse().ok()) == Some(self.shown) {
+        if std::env::var("SPIKE_SAVE_FRAME")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            == Some(self.shown)
+        {
             let _ = self.save_png(w, h);
         }
     }
 
     fn save_png(&self, w: u32, h: u32) -> anyhow::Result<()> {
         let bgra = self.image.as_ref().unwrap().as_bytes(0).unwrap();
-        let rgba: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-        image::RgbaImage::from_raw(w, h, rgba).unwrap().save(self.args.out.with_extension("png"))?;
+        let rgba: Vec<u8> = bgra
+            .chunks_exact(4)
+            .flat_map(|p| [p[2], p[1], p[0], 255])
+            .collect();
+        image::RgbaImage::from_raw(w, h, rgba)
+            .unwrap()
+            .save(self.args.out.with_extension("png"))?;
         Ok(())
     }
 
@@ -369,7 +396,10 @@ impl Player {
                         self.waiting = None;
                     }
                 } else if self.next < self.plan.len() {
-                    if self.last_request.is_none_or(|t| now - t > Duration::from_millis(150)) {
+                    if self
+                        .last_request
+                        .is_none_or(|t| now - t > Duration::from_millis(150))
+                    {
                         self.scrub_to(self.plan[self.next], now);
                         self.next += 1;
                     }
@@ -379,12 +409,17 @@ impl Player {
             }
             Mode::Drag => {
                 if self.next < self.plan.len() {
-                    if self.last_request.is_none_or(|t| now - t >= Duration::from_millis(10)) {
+                    if self
+                        .last_request
+                        .is_none_or(|t| now - t >= Duration::from_millis(10))
+                    {
                         self.scrub_to(self.plan[self.next], now);
                         self.next += 1;
                     }
                 } else if self.drag_final.is_some()
-                    || self.last_request.is_some_and(|t| now - t > Duration::from_secs(2))
+                    || self
+                        .last_request
+                        .is_some_and(|t| now - t > Duration::from_secs(2))
                 {
                     self.done = true;
                 }
@@ -413,8 +448,9 @@ impl Player {
             (Some(spawn), Some((_, wall))) => Some((wall - spawn) as f64 / 1e6),
             _ => None,
         };
-        let first_in_process_ms =
-            self.first_frame.map(|(t, _)| (t - self.started).as_secs_f64() * 1000.0);
+        let first_in_process_ms = self
+            .first_frame
+            .map(|(t, _)| (t - self.started).as_secs_f64() * 1000.0);
         let mut out = json!({
             "mode": format!("{:?}", self.args.mode),
             "size": [self.args.size.0, self.args.size.1],
@@ -433,6 +469,11 @@ impl Player {
             "render_interval_ms_p95": percentile(&self.window_intervals, 0.95),
             "render_interval_ms_max": percentile(&self.window_intervals, 1.0),
             "renders_in_window": self.window_intervals.len(),
+            // A gap means the window was hidden or covered: GPUI stops drawing it.
+            "render_gaps_over_100ms": self.window_intervals.iter().filter(|i| **i > 100.0).count(),
+            "active_window_render_share": self.active_renders as f64 / self.window_intervals.len().max(1) as f64,
+            "ordered_front_again": REORDERS.load(std::sync::atomic::Ordering::Relaxed),
+            "requested_frame_rate_hz": std::env::var("SPIKE_FPS").ok(),
         });
         let o = out.as_object_mut().unwrap();
         match self.args.mode {
@@ -440,8 +481,12 @@ impl Player {
                 let audio = self.audio.as_ref().unwrap();
                 let lo = (WARMUP * FPS) as i64;
                 let hi = ((WARMUP + self.args.seconds) * FPS) as i64;
-                let shown: BTreeSet<i64> =
-                    self.presented.iter().map(|p| p.0).filter(|i| (lo..hi).contains(i)).collect();
+                let shown: BTreeSet<i64> = self
+                    .presented
+                    .iter()
+                    .map(|p| p.0)
+                    .filter(|i| (lo..hi).contains(i))
+                    .collect();
                 let expected = hi - lo;
                 let dropped = expected - shown.len() as i64;
                 let beeps = audio.beeps.lock().unwrap().clone();
@@ -450,10 +495,9 @@ impl Player {
                     .iter()
                     .map(|&(index, clock)| {
                         let flash = index as f64 / FPS;
-                        let beep = beeps
-                            .iter()
-                            .copied()
-                            .min_by(|a, b| (a - flash).abs().partial_cmp(&(b - flash).abs()).unwrap());
+                        let beep = beeps.iter().copied().min_by(|a, b| {
+                            (a - flash).abs().partial_cmp(&(b - flash).abs()).unwrap()
+                        });
                         json!({
                             "frame": index,
                             "beep_s": beep,
@@ -462,35 +506,74 @@ impl Player {
                         })
                     })
                     .collect();
-                let offs: Vec<f64> = offsets.iter().filter_map(|v| v["offset_ms"].as_f64()).collect();
+                let offs: Vec<f64> = offsets
+                    .iter()
+                    .filter_map(|v| v["offset_ms"].as_f64())
+                    .collect();
                 o.insert("seconds".into(), json!(self.args.seconds));
                 o.insert("expected_frames".into(), json!(expected));
                 o.insert("dropped_frames".into(), json!(dropped));
-                o.insert("dropped_percent".into(), json!(dropped as f64 / expected as f64 * 100.0));
+                o.insert(
+                    "dropped_percent".into(),
+                    json!(dropped as f64 / expected as f64 * 100.0),
+                );
                 o.insert("late_ticks".into(), json!(self.late));
-                o.insert("audio_underruns".into(), json!(audio.underruns.load(std::sync::atomic::Ordering::Relaxed)));
-                o.insert("audio_output_latency_ms".into(), json!(*audio.latency.lock().unwrap() * 1000.0));
+                o.insert(
+                    "audio_underruns".into(),
+                    json!(audio.underruns.load(std::sync::atomic::Ordering::Relaxed)),
+                );
+                o.insert(
+                    "audio_output_latency_ms".into(),
+                    json!(*audio.latency.lock().unwrap() * 1000.0),
+                );
                 o.insert("audio_rate".into(), json!(audio.rate));
-                o.insert("av_offset_ms_min".into(), json!(offs.iter().copied().fold(f64::INFINITY, f64::min)));
-                o.insert("av_offset_ms_max".into(), json!(offs.iter().copied().fold(f64::NEG_INFINITY, f64::max)));
+                o.insert(
+                    "av_offset_ms_min".into(),
+                    json!(offs.iter().copied().fold(f64::INFINITY, f64::min)),
+                );
+                o.insert(
+                    "av_offset_ms_max".into(),
+                    json!(offs.iter().copied().fold(f64::NEG_INFINITY, f64::max)),
+                );
                 o.insert("av_offset_ms_p50".into(), json!(percentile(&offs, 0.5)));
                 o.insert("av_offsets".into(), json!(offsets));
                 o.insert("beeps_found".into(), json!(beeps.len()));
             }
             Mode::Scrub => {
                 o.insert("scrubs".into(), json!(self.latencies.len()));
-                o.insert("scrub_ms_p50".into(), json!(percentile(&self.latencies, 0.5)));
-                o.insert("scrub_ms_p95".into(), json!(percentile(&self.latencies, 0.95)));
-                o.insert("scrub_ms_max".into(), json!(percentile(&self.latencies, 1.0)));
-                o.insert("seek_decode_ms_p50".into(), json!(percentile(&self.decode_ms, 0.5)));
-                o.insert("seek_decode_ms_p95".into(), json!(percentile(&self.decode_ms, 0.95)));
-                o.insert("compose_readback_ms_p50".into(), json!(percentile(&self.compose_ms, 0.5)));
+                o.insert(
+                    "scrub_ms_p50".into(),
+                    json!(percentile(&self.latencies, 0.5)),
+                );
+                o.insert(
+                    "scrub_ms_p95".into(),
+                    json!(percentile(&self.latencies, 0.95)),
+                );
+                o.insert(
+                    "scrub_ms_max".into(),
+                    json!(percentile(&self.latencies, 1.0)),
+                );
+                o.insert(
+                    "seek_decode_ms_p50".into(),
+                    json!(percentile(&self.decode_ms, 0.5)),
+                );
+                o.insert(
+                    "seek_decode_ms_p95".into(),
+                    json!(percentile(&self.decode_ms, 0.95)),
+                );
+                o.insert(
+                    "compose_readback_ms_p50".into(),
+                    json!(percentile(&self.compose_ms, 0.5)),
+                );
                 o.insert("scrub_ms_all".into(), json!(self.latencies));
             }
             Mode::Drag => {
                 let lat: Vec<f64> = self.drag_shown.iter().map(|d| d.1).collect();
                 o.insert("moves".into(), json!(self.plan.len()));
-                o.insert("frames_shown_during_drag".into(), json!(self.drag_shown.len()));
+                o.insert(
+                    "frames_shown_during_drag".into(),
+                    json!(self.drag_shown.len()),
+                );
                 o.insert("shown_ms_p50".into(), json!(percentile(&lat, 0.5)));
                 o.insert("shown_ms_p95".into(), json!(percentile(&lat, 0.95)));
                 o.insert("final_frame_ms".into(), json!(self.drag_final));
@@ -507,7 +590,9 @@ impl Render for Player {
         if let Some(prev) = self.last_render.replace(now) {
             self.intervals.push((now - prev).as_secs_f64() * 1000.0);
             if self.window_start.is_some() && self.window_end.is_none() {
-                self.window_intervals.push((now - prev).as_secs_f64() * 1000.0);
+                self.window_intervals
+                    .push((now - prev).as_secs_f64() * 1000.0);
+                self.active_renders += window.is_window_active() as u64;
             }
         }
         match self.args.mode {
@@ -519,13 +604,21 @@ impl Render for Player {
             let now_fp = footprint().0;
             self.peak_footprint = self.peak_footprint.max(now_fp);
             let t = self.started.elapsed().as_secs_f64();
-            if self.footprint_series.last().is_none_or(|(last, _)| t - last >= 5.0) {
+            if self
+                .footprint_series
+                .last()
+                .is_none_or(|(last, _)| t - last >= 5.0)
+            {
                 self.footprint_series.push((t, now_fp as f64 / 1048576.0));
             }
         }
         if self.done {
             let results = self.results();
-            std::fs::write(&self.args.out, serde_json::to_string_pretty(&results).unwrap()).unwrap();
+            std::fs::write(
+                &self.args.out,
+                serde_json::to_string_pretty(&results).unwrap(),
+            )
+            .unwrap();
             eprintln!("{}", serde_json::to_string(&results).unwrap());
             cx.quit();
         } else {
@@ -537,11 +630,11 @@ impl Render for Player {
             .flex()
             .flex_col()
             .bg(rgb(0x111111))
-            .child(
-                div().flex_1().children(self.image.clone().map(|i| {
-                    img(ImageSource::Render(i)).size_full().object_fit(gpui::ObjectFit::Contain)
-                })),
-            )
+            .child(div().flex_1().children(self.image.clone().map(|i| {
+                img(ImageSource::Render(i))
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+            })))
             .child(
                 // The scrub slider: every mouse move asks for an exact frame.
                 div()
@@ -578,11 +671,35 @@ impl Player {
     }
 }
 
+static REORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Puts the window on screen even if macOS did not activate the app. A process started while the
+/// person types in another app is not activated (macOS 14+), and its window stays off screen, where
+/// GPUI does not draw it.
+fn order_front_regardless(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let view = appkit.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
+    // SAFETY: `view` is GPUI's live NSView, on the main thread; both messages exist on AppKit types.
+    unsafe {
+        let ns_window: *mut objc2::runtime::AnyObject = objc2::msg_send![view, window];
+        if !ns_window.is_null() {
+            let _: () = objc2::msg_send![ns_window, orderFrontRegardless];
+        }
+    }
+}
+
 fn main() {
     MAIN.set(Instant::now()).unwrap();
     ffmpeg_next::init().unwrap();
     ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Error);
     let args = args();
+    frame_rate::install_from_env();
     milestone("ffmpeg_ready");
     gpui_platform::application().run(move |cx: &mut App| {
         milestone("gpui_app_running");
@@ -590,12 +707,48 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // SPIKE_ON_TOP: a pop-up level window, so other windows cannot cover it mid-run.
+                kind: if std::env::var_os("SPIKE_ON_TOP").is_some() {
+                    WindowKind::PopUp
+                } else {
+                    WindowKind::Normal
+                },
                 focus: true,
                 ..Default::default()
             },
-            move |_, cx| {
+            move |window, cx| {
                 milestone("window_created");
-                cx.new(|_| Player::new(args))
+                let player = cx.new(|_| Player::new(args));
+                if std::env::var_os("SPIKE_ON_TOP").is_some() {
+                    order_front_regardless(window);
+                    // A window put on another Space (say, behind a full-screen app) is never drawn,
+                    // so the run would stall. While nothing renders, order it front again.
+                    let weak = player.downgrade();
+                    window
+                        .spawn(cx, async move |cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(500))
+                                    .await;
+                                let Some(player) = weak.upgrade() else { break };
+                                let stalled = cx
+                                    .update(|_, app| {
+                                        let p = player.read(app);
+                                        !p.done
+                                            && p.last_render.is_none_or(|t| {
+                                                t.elapsed() > Duration::from_millis(500)
+                                            })
+                                    })
+                                    .unwrap_or(false);
+                                if stalled {
+                                    REORDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let _ = cx.update(|window, _| order_front_regardless(window));
+                                }
+                            }
+                        })
+                        .detach();
+                }
+                player
             },
         )
         .detach();
