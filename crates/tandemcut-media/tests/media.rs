@@ -53,7 +53,13 @@ fn the_codecs_tandemcut_uses_are_linked() {
         "pcm_s24le",
         "pcm_f32le",
     ];
-    let encoders = ["h264_videotoolbox", "hevc_videotoolbox", "aac", "png"];
+    let encoders = [
+        "h264_videotoolbox",
+        "hevc_videotoolbox",
+        "aac",
+        "png",
+        "mjpeg",
+    ];
     let missing: Vec<String> = decoders
         .iter()
         .filter(|name| ffmpeg::decoder::find_by_name(name).is_none())

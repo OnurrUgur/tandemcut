@@ -138,7 +138,7 @@ pub fn render(
 /// so the rename at the end stays on one disk. Refuses an output that is not a file in a folder
 /// that exists, and one that is any of the project's files, under any path to it (hard links
 /// and `..` included): writing it would destroy the source while the render reads it.
-fn part_file(project: &Project, base: &Path, output: &Path) -> Result<PathBuf, Error> {
+pub(crate) fn part_file(project: &Project, base: &Path, output: &Path) -> Result<PathBuf, Error> {
     let refuse = |why: String| {
         Err(Error::Media(format!(
             "cannot write the output {}: {why}",
@@ -229,22 +229,22 @@ fn same_file(a: &Metadata, b: &Metadata, a_path: &Path, b_path: &Path) -> bool {
 }
 
 /// `error` with the file it is about: `the source /x.mp4: FFmpeg: No such file or directory`.
-fn in_file(what: &str, path: &Path, error: Error) -> Error {
+pub(crate) fn in_file(what: &str, path: &Path, error: Error) -> Error {
     Error::Media(format!("{what} {}: {error}", path.display()))
 }
 
 /// The pictures of the render, worked out from the project before anything is decoded.
 #[derive(Debug, Clone, PartialEq)]
-struct Plan {
-    fps: f64,
-    width: u32,
-    height: u32,
+pub(crate) struct Plan {
+    pub(crate) fps: f64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     sample_rate: u32,
     background: Yuv,
     /// The first output frame on the timeline's frame grid.
-    first: i64,
+    pub(crate) first: i64,
     /// Frames to write.
-    frames: u64,
+    pub(crate) frames: u64,
     /// Runs of output frames with one clip, or none, in order; they cover every frame.
     segments: Vec<Segment>,
     /// What the compose stage draws over every frame.
@@ -270,7 +270,11 @@ struct Shown {
 }
 
 impl Plan {
-    fn new(project: &Project, base: &Path, options: &RenderOptions) -> Result<Plan, Error> {
+    pub(crate) fn new(
+        project: &Project,
+        base: &Path,
+        options: &RenderOptions,
+    ) -> Result<Plan, Error> {
         let fps = project.settings.fps;
         if !fps.is_finite() || fps <= 0.0 {
             return Err(Error::Media(format!(
@@ -358,7 +362,7 @@ impl Plan {
     }
 
     /// Timeline time of output frame `n`.
-    fn time(&self, n: u64) -> f64 {
+    pub(crate) fn time(&self, n: u64) -> f64 {
         (self.first + n as i64) as f64 / self.fps
     }
 }
@@ -607,6 +611,60 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
     Ok(())
 }
 
+/// Output frames `wanted` (in any order) of `plan`, each decoded and composed on its own, as the
+/// render would show them: what [`crate::still`] is made of. Each is found by a seek to the
+/// source frame showing at its time, where [`decode`] reads on from the last one; both take the
+/// last frame that starts by that time.
+pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFrame>>, Error> {
+    let options = VideoOptions {
+        format: PixelFormat::Nv12,
+        // On the caller's thread, which waits for this frame alone.
+        threads: default_threads(),
+        hardware: Hardware::Ranges,
+    };
+    let library = plan.subtitles.library()?;
+    let mut composer = Composer::new(plan, library.as_ref())?;
+    let mut open: Option<(PathBuf, VideoDecoder)> = None;
+    let mut composed = Vec::with_capacity(wanted.len());
+    for &n in wanted {
+        let segment = plan
+            .segments
+            .iter()
+            .find(|s| s.from <= n && n < s.to)
+            .ok_or_else(|| {
+                Error::Media(format!(
+                    "frame {n} is past the end ({} frames)",
+                    plan.frames
+                ))
+            })?;
+        let picture = match &segment.clip {
+            None => Picture::Background,
+            Some(shown) => {
+                if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
+                    drop(open.take());
+                    open = Some((
+                        shown.path.clone(),
+                        VideoDecoder::open(&shown.path, options)
+                            .map_err(|e| in_file("the source", &shown.path, e))?,
+                    ));
+                }
+                let decoder = &mut open.as_mut().expect("opened above").1;
+                let at = (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
+                match decoder
+                    .frames(at + SAME_TIME, f64::INFINITY)
+                    .next()
+                    .transpose()?
+                {
+                    Some(frame) => Picture::Frame(Arc::new(frame), shown.framing),
+                    None => Picture::Background,
+                }
+            }
+        };
+        composed.push(composer.frame_at(n, picture)?);
+    }
+    Ok(composed)
+}
+
 /// The compose stage: places each picture on an output frame, then draws the subtitles on it.
 /// Frames are shared, not copied: a decoded frame of the output's size goes on as it is, and a
 /// frame that shows again, or the background, is the same frame each time, as long as the
@@ -647,7 +705,12 @@ impl<'a> Composer<'a> {
 
     fn frame(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
         let n = self.next;
-        self.next += 1;
+        self.frame_at(n, picture)
+    }
+
+    /// Output frame `n` from `picture`; the next picture is for frame `n + 1`.
+    fn frame_at(&mut self, n: u64, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
+        self.next = n + 1;
         let placed = self.place(picture)?;
         match &mut self.overlay {
             Some(overlay) => overlay.frame(placed, self.plan.first + n as i64),
@@ -772,6 +835,107 @@ mod tests {
         (0..plan.frames)
             .map(|_| composer.frame(Picture::Background).unwrap())
             .collect()
+    }
+
+    /// A source made with the `ffmpeg` command in a folder of this test run: `seconds` of
+    /// `testsrc2` at `size` and `fps`, H.264 with B-frames and a keyframe each second, so frames
+    /// are found by seeking into a GOP. `None` without the command.
+    fn source(name: &str, size: &str, fps: u32, seconds: u32) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("tandemcut-render-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!(
+                "testsrc2=size={size}:rate={fps}:duration={seconds}"
+            ))
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "2", "-g"])
+            .arg(fps.to_string())
+            .arg(&path)
+            .output();
+        match made {
+            Ok(out) if out.status.success() => Some(path),
+            Ok(out) => panic!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr)),
+            Err(_) => {
+                eprintln!("skipped: the ffmpeg command is not installed");
+                None
+            }
+        }
+    }
+
+    /// Every frame of `plan`, decoded and composed as the render's own stages do.
+    fn rendered(plan: &Plan) -> Vec<Arc<VideoFrame>> {
+        let library = plan.subtitles.library().unwrap();
+        let mut composer = Composer::new(plan, library.as_ref()).unwrap();
+        let mut frames = Vec::new();
+        decode(plan, &mut |picture| {
+            frames.push(composer.frame(picture).unwrap());
+            true
+        })
+        .unwrap();
+        frames
+    }
+
+    #[test]
+    fn a_frame_on_its_own_is_the_frame_the_render_shows() {
+        let (Some(wide), Some(square)) = (
+            source("wide.mp4", "640x360", 30, 3),
+            source("square.mp4", "240x240", 25, 2),
+        ) else {
+            return;
+        };
+        // Cuts that seek back and forth in one file, a gap, another file at another rate and
+        // shape, and captions over all of it, at a timeline rate neither source has.
+        let mut p = captions_only(&[(0.2, 1.3), (1.6, 3.1)]);
+        p.settings.fps = 24.0;
+        p.assets.extend([
+            serde_json::from_value(json!({"id": "a_wide", "kind": "video",
+                "path": wide.to_str().unwrap()}))
+            .unwrap(),
+            serde_json::from_value(json!({"id": "a_square", "kind": "video",
+                "path": square.to_str().unwrap()}))
+            .unwrap(),
+        ]);
+        p.tracks.insert(
+            0,
+            serde_json::from_value(json!({"id": "t_v", "kind": "video", "clips": [
+                {"id": "c_1", "asset": "a_wide", "start": 0.0, "in": 1.3, "out": 2.5},
+                {"id": "c_2", "asset": "a_wide", "start": 1.4, "in": 0.45, "out": 1.6},
+                {"id": "c_3", "asset": "a_square", "start": 2.6, "in": 0.5, "out": 1.6,
+                 "framing": "fit"}
+            ]}))
+            .unwrap(),
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let all = rendered(&plan);
+        assert_eq!(all.len() as u64, plan.frames);
+
+        // Each frame alone, in order, backwards, and a few out of order.
+        let forward: Vec<u64> = (0..plan.frames).collect();
+        let backward: Vec<u64> = forward.iter().rev().copied().collect();
+        let scattered = [40, 3, 77, 33, 34, 0, 62, 20];
+        for wanted in [&forward[..], &backward[..], &scattered[..]] {
+            let alone = compose_at(&plan, wanted).unwrap();
+            for (frame, &n) in alone.iter().zip(wanted) {
+                assert!(
+                    frame.planes == all[n as usize].planes,
+                    "frame {n} at {} s differs from the render's",
+                    plan.time(n)
+                );
+            }
+        }
+        // The frames tell the parts of the edit apart, so equal frames mean something.
+        assert_ne!(all[10].planes, all[40].planes);
+        assert_ne!(all[40].planes, all[70].planes);
     }
 
     #[test]

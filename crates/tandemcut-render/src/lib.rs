@@ -5,7 +5,9 @@
 pub mod audio;
 mod captions;
 mod render;
+mod still;
 mod system;
 
 pub use render::{Progress, RenderOptions, Rendered, render};
+pub use still::{MOST_ON_A_SHEET, Sheet, Still, contact_sheet, size_for_width, still, write_jpeg};
 pub use system::Memory;
