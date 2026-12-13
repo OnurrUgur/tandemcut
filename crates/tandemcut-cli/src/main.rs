@@ -12,6 +12,7 @@ use tandemcut_core::{Issue, Preset, Project};
 mod add;
 mod edit;
 mod history;
+mod models;
 mod summary;
 
 use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
@@ -137,6 +138,14 @@ enum Command {
         after_help = "Examples:\n  tandemcut probe media/interview.mp4\n  tandemcut probe media/interview.mp4 --json\n\nResults are cached by path, size and modification time in the user cache folder (TANDEMCUT_CACHE_DIR to choose another)."
     )]
     Probe(add::ProbeArgs),
+    /// List or download the speech models transcribe uses. Changes no project.
+    #[command(
+        after_help = "Examples:\n  tandemcut models list\n  tandemcut models download small\n\nModels go in the user cache folder (TANDEMCUT_CACHE_DIR to choose another), never in a project, and are kept only when their SHA-256 matches the pinned one. Downloads use the curl command."
+    )]
+    Models {
+        #[command(subcommand)]
+        cmd: models::ModelsCmd,
+    },
     /// Add media files to the project as assets, and with --to-track as clips one after another.
     #[command(
         after_help = "Examples:\n  tandemcut add media/interview.mp4 media/music.mp3\n  tandemcut add media/broll-1.mp4 media/broll-2.mp4 --to-track t_1\n  tandemcut add logo.png --to-track t_1 --at 0:10\n\nKinds come from the file itself. Paths are stored relative to the project file. A clip covers the whole file; an image clip is 5 seconds. Everything is one change (one undo step)."
@@ -209,6 +218,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Settings { cmd, opts } => Ok(edit_run(Edit::Settings(cmd), &opts)),
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
         Command::Probe(args) => Ok(add::probe(args)),
+        Command::Models { cmd } => models::run(cmd),
         Command::Add { cmd, opts } => Ok(edit_run(Edit::Add(cmd), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),

@@ -79,6 +79,8 @@ As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFm
 
 The check on the maintainer's real recordings is still open on #11; it sets the final DTW offsets.
 
+**Note (2026-12-13, #81).** Models are downloaded with the system `curl`, not an HTTP crate: it ships with macOS, adds no dependency, and the download code only sees a `Source` trait, so moving to a crate later is a small change. This does not change the decision above.
+
 ## D6. Desktop app and preview
 
 **Decision (2026-12-12, product owner).** A native Rust app built with **GPUI**, Zed's UI framework (standalone on crates.io since 9 Dec 2026, Apache-2.0, with accessibility through AccessKit). This replaces Tauri + React from the first plan.

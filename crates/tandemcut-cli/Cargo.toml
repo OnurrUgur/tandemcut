@@ -20,6 +20,7 @@ serde_json.workspace = true
 tandemcut-core.workspace = true
 tandemcut-mcp.workspace = true
 tandemcut-media.workspace = true
+tandemcut-whisper.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
