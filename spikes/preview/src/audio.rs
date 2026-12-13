@@ -63,8 +63,13 @@ impl Audio {
         }
 
         let stream = {
-            let (queue, clock, playing, underruns, latency) =
-                (queue.clone(), clock.clone(), playing.clone(), underruns.clone(), latency.clone());
+            let (queue, clock, playing, underruns, latency) = (
+                queue.clone(),
+                clock.clone(),
+                playing.clone(),
+                underruns.clone(),
+                latency.clone(),
+            );
             let mut consumed: u64 = 0; // media samples per channel played so far
             let ch = usize::from(channels);
             device.build_output_stream(
@@ -83,7 +88,11 @@ impl Audio {
                     let have = q.len() / ch;
                     let take = frames.min(have);
                     for (i, s) in data.iter_mut().enumerate() {
-                        *s = if i < take * ch { q.pop_front().unwrap_or(0.0) } else { 0.0 };
+                        *s = if i < take * ch {
+                            q.pop_front().unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
                     }
                     drop(q);
                     if take < frames {
@@ -98,7 +107,17 @@ impl Audio {
             )?
         };
         stream.play()?;
-        Ok(Self { clock, rate, channels, beeps, underruns, latency, queue, playing, stream })
+        Ok(Self {
+            clock,
+            rate,
+            channels,
+            beeps,
+            underruns,
+            latency,
+            queue,
+            playing,
+            stream,
+        })
     }
 
     /// Seconds of audio decoded and waiting.
@@ -124,7 +143,10 @@ fn decode(
     beeps: &Mutex<Vec<f64>>,
 ) -> Result<()> {
     let mut input = ffmpeg::format::input(path)?;
-    let stream = input.streams().best(ffmpeg::media::Type::Audio).context("no audio stream")?;
+    let stream = input
+        .streams()
+        .best(ffmpeg::media::Type::Audio)
+        .context("no audio stream")?;
     let index = stream.index();
     let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
     let mut decoder = ctx.decoder().audio()?;
@@ -162,7 +184,10 @@ fn decode(
             for (i, s) in first.iter().enumerate() {
                 if s.abs() > 0.1 {
                     if quiet > 4800 {
-                        beeps.lock().unwrap().push((decoded + i as u64) as f64 / src_rate);
+                        beeps
+                            .lock()
+                            .unwrap()
+                            .push((decoded + i as u64) as f64 / src_rate);
                     }
                     quiet = 0;
                 } else {
@@ -173,7 +198,9 @@ fn decode(
             resampler.run(&frame, &mut out)?;
             let n = out.samples() * usize::from(channels);
             let bytes = &out.data(0)[..n * 4];
-            let samples = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let samples = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             loop {
                 let len = queue.lock().unwrap().len();
                 if len < max {
