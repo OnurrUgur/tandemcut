@@ -747,6 +747,17 @@ fn a_stale_save_with_a_raised_rev_names_the_way_back() {
     assert_ne!(raised, buffer.replace("\"Main\"", "\"Interview\""));
     std::fs::write(&file, &raised).unwrap();
 
+    // `summary` already names the conflict the next change gives (#110).
+    let summary: Value = serde_json::from_str(&ok(&dir.0, &["summary", "--json"])).unwrap();
+    assert_eq!(summary["hand_edit"]["code"], "CONFLICT", "{summary}");
+    assert!(
+        summary["hand_edit"]["problem"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("opened at revision {opened_at}")),
+        "{summary}"
+    );
+
     let out = tandemcut(&dir.0, &["marker", "add", "--at", "1"]);
     assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
     let err = stderr(&out);

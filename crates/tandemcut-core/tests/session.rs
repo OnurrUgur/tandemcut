@@ -1632,7 +1632,15 @@ fn without_last_a_stale_save_with_a_raised_rev_is_a_conflict() {
     std::fs::write(&path, &edited).unwrap();
     let logged = std::fs::read(log::log_path(&path)).unwrap();
 
+    // `summary` says what the next change does: a conflict, naming the revision to go back to
+    // (#110).
+    let project = read_file(&path).unwrap();
+    let pending = tandemcut_core::unlogged_edit(&path, &project)
+        .unwrap()
+        .expect("a hand edit");
     let err = Session::open(&path, Actor::Cli).err().expect("a conflict");
+    assert_eq!(pending.code, Some("CONFLICT"));
+    assert_eq!(pending.problem.as_deref(), Some(err.to_string().as_str()));
     let ApplyError::Conflict(conflict) = err else {
         panic!("expected a conflict, got {err}");
     };
