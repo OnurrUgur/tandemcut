@@ -695,51 +695,12 @@ impl Session {
             }
             return Ok(());
         }
-        // A save from an editor buffer opened at an older revision: its `head` still names that
-        // revision, or, without a `head`, its `rev` is below the log's. Diffing it against the
-        // newest state would silently take back everything logged since, so only the person's
-        // own edit is kept, and only if it does not touch what changed since (#58). A stale
-        // buffer with no edit of its own (only reformatted, say) keeps the newest state. One
-        // whose starting state cannot be found is a conflict: putting an old state back is what
-        // undo is for, never a silent revert (D7).
+        // A save from an editor buffer opened at an older revision: only the person's own edit is
+        // kept, put on top of the newest state (#58).
         if let Some(last) = &last
-            && last.rev == logged_rev
-            && !head_names(current.head.as_deref(), last)
-            && (!clean || current.rev < logged_rev)
+            && let Some(merged) = merge_if_stale(current, last, history)?
         {
-            let newest = to_value(last);
-            let base = match current.head.as_deref() {
-                Some(head) => named_state(&newest, history, head),
-                None if current.rev < logged_rev => {
-                    rebuild(&newest, history, current.rev).map(|state| (current.rev, state))
-                }
-                None => None,
-            };
-            match base {
-                Some((rev, base)) => {
-                    *current = merge_stale_edit(&base, rev, last, current, history)?
-                }
-                None if current.rev < logged_rev => {
-                    return Err(ApplyError::Conflict(Conflict {
-                        op_index: 0,
-                        op: EXTERNAL_EDIT.to_owned(),
-                        mismatches: vec![Mismatch {
-                            path: "rev".to_owned(),
-                            expected: json!(current.rev),
-                            found: json!(logged_rev),
-                        }],
-                        external_edit: false,
-                        theirs: history
-                            .iter()
-                            .filter(|r| r.rev > current.rev && r.op != ABORTED)
-                            .cloned()
-                            .collect(),
-                    }));
-                }
-                // Saved at the newest revision with a `head` that names nothing: an ordinary hand
-                // edit of the newest state.
-                None => {}
-            }
+            *current = merged;
         }
         if let Some(last) = &last
             && content(last) == content(current)
@@ -763,7 +724,7 @@ impl Session {
                 }
                 let (before, after) = (content(last), content(current));
                 if let Some(change) = ops::locked_track_change(&before, &after) {
-                    return Err(locked_edit(&change));
+                    return Err(locked_edit(&change, &last_path));
                 }
                 let patch = json_patch::diff(&before, &after);
                 let inverse = json_patch::diff(&after, &before);
@@ -879,6 +840,58 @@ fn named_state(newest: &Value, history: &[Record], head: &str) -> Option<(u64, V
     start
         .filter(|start| names(start, 0))
         .map(|start| (0, start))
+}
+
+/// What the next write takes in from a save made from an editor buffer opened at an older
+/// revision: its `head` still names that revision, or, without a `head`, its `rev` is below the
+/// log's. Diffing it against the newest state would silently take back everything logged since,
+/// so only the person's own edit is kept, put on top of `last`, and only if it does not touch
+/// what changed since (#58). A stale buffer with no edit of its own (only reformatted, say)
+/// keeps the newest state. One whose starting state cannot be found is a conflict: putting an
+/// old state back is what undo is for, never a silent revert (D7). None when `current` is not
+/// such a save, so it is taken as it is.
+fn merge_if_stale(
+    current: &Project,
+    last: &Project,
+    history: &[Record],
+) -> Result<Option<Project>, ApplyError> {
+    let logged_rev = history.last().map_or(0, |r| r.rev);
+    let clean = head_matches(current);
+    if last.rev != logged_rev
+        || head_names(current.head.as_deref(), last)
+        || (clean && current.rev >= logged_rev)
+    {
+        return Ok(None);
+    }
+    let newest = to_value(last);
+    let base = match current.head.as_deref() {
+        Some(head) => named_state(&newest, history, head),
+        None if current.rev < logged_rev => {
+            rebuild(&newest, history, current.rev).map(|state| (current.rev, state))
+        }
+        None => None,
+    };
+    match base {
+        Some((rev, base)) => merge_stale_edit(&base, rev, last, current, history).map(Some),
+        None if current.rev < logged_rev => Err(ApplyError::Conflict(Conflict {
+            op_index: 0,
+            op: EXTERNAL_EDIT.to_owned(),
+            mismatches: vec![Mismatch {
+                path: "rev".to_owned(),
+                expected: json!(current.rev),
+                found: json!(logged_rev),
+            }],
+            external_edit: false,
+            theirs: history
+                .iter()
+                .filter(|r| r.rev > current.rev && r.op != ABORTED)
+                .cloned()
+                .collect(),
+        })),
+        // Saved at the newest revision with a `head` that names nothing: an ordinary hand edit of
+        // the newest state.
+        None => Ok(None),
+    }
 }
 
 /// A hand edit saved from a stale buffer, made against `base` (the state at revision `rev`), put
@@ -1045,17 +1058,25 @@ fn merge_stale_edit(
 pub struct HandEdit {
     /// The revision the file says it was edited from.
     pub since: u64,
-    /// The first problem the edit leaves that the logged state did not have. While there is one,
-    /// every change is refused until the file is fixed.
+    /// Why the next change would refuse the edit, if it would: a problem the edit leaves that
+    /// the logged state did not have, a change to a locked track (#104), or, for a save from an
+    /// older buffer, a clash with what changed since (#58). While there is one, every change is
+    /// refused until the file is fixed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// The error code that refusal gives: `EDITED_INVALID`, `TRACK_LOCKED` or `CONFLICT`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 /// Whether `project`, read from `path`, holds a hand edit the next change will log (or refuse),
 /// without logging or writing anything. A file TandemCut has never written (no log and no copy
-/// of the last written state) has none: it is the person's own starting point.
+/// of the last written state) has none: it is the person's own starting point. It is judged as
+/// the next change judges it, a save from an older buffer after it is merged onto the newest
+/// state (#58), so the answer is the one that change gives.
 pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<HandEdit>> {
-    let last = read_file(&log::last_path(path)).ok();
+    let last_path = log::last_path(path);
+    let last = read_file(&last_path).ok();
     // Only formatting or `rev` changed: the next change logs nothing either.
     if head_matches(project)
         || last
@@ -1064,23 +1085,55 @@ pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<H
     {
         return Ok(None);
     }
-    if last.is_none() && log::read(&log::log_path(path))?.is_empty() {
+    let history = log::read(&log::log_path(path))?;
+    if last.is_none() && history.is_empty() {
         return Ok(None);
     }
-    let issues = match &last {
-        Some(last) => new_issues(last, project),
-        None => validate(project),
+    let refused = |problem: String, code| {
+        Ok(Some(HandEdit {
+            since: project.rev,
+            problem: Some(problem),
+            code: Some(code),
+        }))
     };
-    let locked = last
-        .as_ref()
-        .and_then(|last| ops::locked_track_change(&content(last), &content(project)));
-    Ok(Some(HandEdit {
+    let unrefused = HandEdit {
         since: project.rev,
-        problem: issues
-            .first()
-            .map(ToString::to_string)
-            .or_else(|| locked.as_ref().map(locked_edit_message)),
-    }))
+        problem: None,
+        code: None,
+    };
+    let Some(last) = last else {
+        return match validate(project).first() {
+            Some(issue) => refused(issue.to_string(), "EDITED_INVALID"),
+            None => Ok(Some(unrefused)),
+        };
+    };
+    let edited = match merge_if_stale(project, &last, &history) {
+        Ok(merged) => merged,
+        Err(ApplyError::EditedInvalid(issues)) => {
+            return match issues.first() {
+                Some(issue) => refused(issue.to_string(), "EDITED_INVALID"),
+                None => Ok(None),
+            };
+        }
+        Err(e @ ApplyError::Conflict(_)) => return refused(e.to_string(), "CONFLICT"),
+        Err(_) => None,
+    };
+    let edited = edited.as_ref().unwrap_or(project);
+    // A stale buffer with no edit of its own keeps the newest state: nothing to log.
+    if content(&last) == content(edited) {
+        return Ok(None);
+    }
+    if let Some(issue) = new_issues(&last, edited).first() {
+        return refused(issue.to_string(), "EDITED_INVALID");
+    }
+    // Compared only with the state the edit started from, as the next change compares it.
+    let logged_rev = history.last().map_or(0, |r| r.rev);
+    if (head_names(project.head.as_deref(), &last) || last.rev == logged_rev)
+        && let Some(change) = ops::locked_track_change(&content(&last), &content(edited))
+    {
+        return refused(locked_edit_message(&change, &last_path), "TRACK_LOCKED");
+    }
+    Ok(Some(unrefused))
 }
 
 /// Without `.last`, the log's `head`s tell a save from an older buffer apart from a hand edit
@@ -1418,18 +1471,23 @@ fn rejected(op_index: usize, op: &str, error: OpError) -> ApplyError {
 
 /// A direct edit that changes a locked track is refused like a command would be (exit 4), and
 /// the file keeps the edit so the person can fix or undo it (#104).
-fn locked_edit(change: &ops::LockedChange) -> ApplyError {
+fn locked_edit(change: &ops::LockedChange, last: &Path) -> ApplyError {
     ApplyError::Rejected {
         op_index: 0,
         op: EXTERNAL_EDIT.to_owned(),
-        error: OpError::new("TRACK_LOCKED", locked_edit_message(change)),
+        error: OpError::new("TRACK_LOCKED", locked_edit_message(change, last)),
     }
 }
 
-fn locked_edit_message(change: &ops::LockedChange) -> String {
+/// `last` is the copy of the last logged state, named so the person knows it puts the file back.
+fn locked_edit_message(change: &ops::LockedChange, last: &Path) -> String {
+    let copy = last
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     format!(
         "the file was edited directly and changes locked track {} ({}); take that part of the \
-         edit out of the file, or unlock the track in the same edit, then try again",
+         edit out of the file, or unlock the track in the same edit, then try again (copying \
+         {copy} over the file puts back the last logged state, without any of the edit)",
         change.track,
         change.fields.join(", ")
     )

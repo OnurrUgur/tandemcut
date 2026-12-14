@@ -309,6 +309,12 @@ fn a_hand_edit_of_a_locked_track_exits_with_4() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
     let summary = ok(&dir.0, &["summary"]);
     assert!(summary.contains("locked track t_1"), "{summary}");
+    assert!(
+        summary.contains("and every change is refused") && !summary.contains("invalid"),
+        "a lock refusal is not called invalid: {summary}"
+    );
+    let summary: Value = serde_json::from_str(&ok(&dir.0, &["summary", "--json"])).unwrap();
+    assert_eq!(summary["hand_edit"]["code"], "TRACK_LOCKED");
 
     // Unlocked in the same edit, the change is taken in.
     std::fs::write(

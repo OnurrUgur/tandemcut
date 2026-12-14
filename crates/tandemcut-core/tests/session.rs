@@ -1897,3 +1897,94 @@ fn a_hand_edit_of_a_locked_and_an_unlocked_track_is_refused_whole() {
         json!({"patch": [{"op": "replace", "path": "/tracks/0/name", "value": "Talking head"}]})
     );
 }
+
+/// A buffer opened on the locked example, then the agent's `agent_ops`, then the buffer saved
+/// with `edit`: the save is merged onto the newest state before the lock check (#58, #104).
+fn locked_stale_save(
+    name: &str,
+    agent_ops: Vec<Value>,
+    edit: impl FnOnce(&mut Value),
+) -> (Scratch, PathBuf) {
+    let dir = Scratch::new(name);
+    let path = locked_example(&dir);
+    let buffer = std::fs::read_to_string(&path).unwrap();
+    let mut agent = Session::open(&path, Actor::Agent("claude-code".into())).unwrap();
+    let rev = agent.project().rev;
+    agent
+        .apply(agent_ops.into_iter().map(op).collect(), rev)
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&buffer).unwrap();
+    edit(&mut value);
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    (dir, path)
+}
+
+/// The buffer's own edit touches only an unlocked track, while the agent changed a locked one
+/// since: `summary` and the next change both take the edit in (#104).
+#[test]
+fn a_stale_save_that_leaves_locked_tracks_alone_is_taken_in() {
+    let (_dir, path) = locked_stale_save(
+        "stale-locked-untouched",
+        vec![
+            json!({"op": "set_track", "args": {"id": "t_overlay", "locked": false}}),
+            json!({"op": "set_clip", "args": {"id": "c_3", "opacity": 0.5}}),
+            json!({"op": "set_track", "args": {"id": "t_overlay", "locked": true}}),
+        ],
+        |v| track(v, "t_main")["name"] = json!("Talking head"),
+    );
+    let project = read_file(&path).unwrap();
+    let pending = tandemcut_core::unlogged_edit(&path, &project)
+        .unwrap()
+        .expect("a hand edit");
+    assert_eq!((pending.problem, pending.code), (None, None));
+    let s = Session::open(&path, Actor::Cli).unwrap();
+    assert_eq!(s.project().tracks[0].name.as_deref(), Some("Talking head"));
+    assert_eq!(records(&path).last().unwrap().op, "external_edit");
+}
+
+/// The buffer's own edit changes a track the agent locked since: `summary` and the next change
+/// both refuse it (#104).
+#[test]
+fn a_stale_save_that_changes_a_track_locked_since_is_refused() {
+    let (_dir, path) = locked_stale_save(
+        "stale-locked-since",
+        vec![json!({"op": "set_track", "args": {"id": "t_main", "locked": true}})],
+        |v| track(v, "t_main")["name"] = json!("Talking head"),
+    );
+    let project = read_file(&path).unwrap();
+    let pending = tandemcut_core::unlogged_edit(&path, &project)
+        .unwrap()
+        .expect("a hand edit");
+    assert_eq!(pending.code, Some("TRACK_LOCKED"));
+    assert!(
+        pending.problem.unwrap().contains("t_main (name)"),
+        "the summary names the track"
+    );
+    let logged = records(&path).len();
+    let message = refused_as_locked(&path);
+    assert!(message.contains("t_main (name)"), "{message}");
+    assert!(
+        message.contains("copying .film.tandem.last over the file"),
+        "{message}"
+    );
+    assert_eq!(records(&path).len(), logged);
+}
+
+/// A stale save that clashes with a newer change is named as the conflict the next change
+/// gives, not as an edit waiting to be logged (#58).
+#[test]
+fn a_stale_save_that_clashes_is_named_as_a_conflict() {
+    let (_dir, path) = stale_buffer_save("stale-buffer-conflict-summary", |text| {
+        text.replace("\"volume\": 0.25", "\"volume\": 0.5")
+    });
+    let project = read_file(&path).unwrap();
+    let pending = tandemcut_core::unlogged_edit(&path, &project)
+        .unwrap()
+        .expect("a hand edit");
+    assert_eq!(pending.code, Some("CONFLICT"));
+    assert!(pending.problem.unwrap().contains("c_5"));
+    assert!(matches!(
+        Session::open(&path, Actor::Cli),
+        Err(ApplyError::Conflict(_))
+    ));
+}

@@ -342,14 +342,20 @@ pub fn text(file: &str, s: &Summary, all_clips: &str) -> String {
         plural(s.assets)
     ));
     if let Some(edit) = &s.hand_edit {
-        line(match &edit.problem {
-            None => format!(
+        line(match (&edit.problem, edit.code) {
+            (None, _) => format!(
                 "Edited by hand since rev {}, not logged yet: the next change logs it.",
                 edit.since
             ),
-            Some(problem) => format!(
+            (Some(problem), Some("EDITED_INVALID")) => format!(
                 "Edited by hand since rev {} and invalid, so every change is refused until it is \
                  fixed: {problem}",
+                edit.since
+            ),
+            // A locked track or a clash with a newer change: refused, but not invalid.
+            (Some(problem), _) => format!(
+                "Edited by hand since rev {}, and every change is refused until it is fixed: \
+                 {problem}",
                 edit.since
             ),
         });
