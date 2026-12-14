@@ -159,8 +159,7 @@ fn a_failed_render_leaves_no_mp4_and_says_why() {
         here.join("film.mp4").to_str().unwrap()
     );
 
-    // Its lock is gone: the next render is not turned away.
-    assert!(!p.jobs().join("render.lock").exists());
+    // It let go of the project: the next render is not turned away.
     let out = tandemcut(&p.0, &["render", "--json", "-o", "other.mp4"]);
     assert_eq!(out.status.code(), Some(5));
     let last: Value =
@@ -195,30 +194,59 @@ fn a_detached_render_that_fails_reads_as_failed() {
     assert_eq!(files(&p.0), ["film.tandem.json"]);
 }
 
+/// Holds the project's render the way a render process does: an OS lock on `render.lock`,
+/// with the job's ID in it.
+fn hold(p: &Scratch, id: &str) -> std::fs::File {
+    use std::io::Write as _;
+    std::fs::create_dir_all(p.jobs()).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(p.jobs().join("render.lock"))
+        .unwrap();
+    file.try_lock().unwrap();
+    file.write_all(id.as_bytes()).unwrap();
+    file
+}
+
 #[test]
 fn one_render_per_project() {
     let p = project("busy", 2, Value::Null);
-    let me = std::process::id();
-    write_record(&p, &record("j0000000000100001", "running", me, None));
-    std::fs::write(p.jobs().join("render.lock"), "j0000000000100001").unwrap();
+    let lock = hold(&p, "j0000000000100001");
+    write_record(&p, &record("j0000000000100001", "running", 1, None));
 
-    let out = tandemcut(&p.0, &["render", "--json"]);
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
-    let error = json_of(&out);
-    assert_eq!(error["ok"], false);
-    assert_eq!(error["error"]["code"], "RENDER_BUSY");
-    let message = error["error"]["message"].as_str().unwrap();
-    assert!(message.contains("j0000000000100001"), "{message}");
-    assert!(
-        message.contains("tandemcut render cancel j0000000000100001"),
-        "{message}"
-    );
+    for args in [&["render", "--json"][..], &["render", "--detach", "--json"]] {
+        let out = tandemcut(&p.0, args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {}", text(&out));
+        let error = json_of(&out);
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"]["code"], "RENDER_BUSY");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("tandemcut render cancel j0000000000100001"),
+            "{message}"
+        );
+    }
+    let out = tandemcut(&p.0, &["render", "status", "--json"]);
+    assert_eq!(json_of(&out)["state"], "running");
+    // The detached render that was turned away left nothing behind.
+    let mut left: Vec<String> = std::fs::read_dir(p.jobs())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["j0000000000100001.json", "render.lock"]);
 
-    // A lock whose job was killed blocks nothing.
-    write_record(
-        &p,
-        &record("j0000000000100001", "running", dead_pid(), None),
-    );
+    // Once no process holds the lock, the job reads as killed and blocks nothing, whatever
+    // the lock file and the record's pid say (pid 1 is always alive).
+    drop(lock);
+    let out = tandemcut(&p.0, &["render", "status", "--json"]);
+    assert_eq!(json_of(&out)["state"], "failed");
+    let out = tandemcut(&p.0, &["render"]);
+    assert_ne!(out.status.code(), Some(3), "{}", text(&out));
+
     let out = tandemcut(&p.0, &["render", "-o", "x.mov"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
@@ -337,11 +365,12 @@ mod on_macos {
             "{said}"
         );
 
-        // An edit after the start changes nothing in the render.
+        // An edit after the start changes nothing in the render: the last caption now ends
+        // at 10 s, which would make 300 frames.
         let path = p.0.join("film.tandem.json");
-        let edited = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace("\"rev\": 4", "\"rev\": 5");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = text.replace("\"end\": 3.0", "\"end\": 10.0");
+        assert_ne!(edited, text);
         std::fs::write(&path, edited).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -376,6 +405,26 @@ mod on_macos {
         assert!(p.0.join("film.mp4").exists());
     }
 
+    /// Renders started together: exactly one runs, the others are busy.
+    #[test]
+    fn of_renders_started_together_one_runs() {
+        let p = project("together", 60, Value::Null);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (dir, barrier) = (p.0.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    tandemcut(&dir, &["render", "--json"]).status.code()
+                })
+            })
+            .collect();
+        let mut codes: Vec<Option<i32>> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        codes.sort();
+        assert_eq!(codes, [Some(0), Some(3), Some(3), Some(3)]);
+        assert_eq!(files(&p.0), ["film.mp4", "film.tandem.json"]);
+    }
+
     #[test]
     fn a_cancelled_render_writes_nothing() {
         let p = project("cancel", 900, Value::Null);
@@ -390,7 +439,8 @@ mod on_macos {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(&format!("Job {id}: cancelled at")), "{said}");
         assert_eq!(files(&p.0), ["film.tandem.json"]);
-        assert!(!p.jobs().join("render.lock").exists());
+        // It let go of the project.
+        drop(hold(&p, "j_next"));
 
         let out = tandemcut(&p.0, &["render", "cancel", &id]);
         assert_eq!(out.status.code(), Some(1));

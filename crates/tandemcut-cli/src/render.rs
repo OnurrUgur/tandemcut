@@ -4,7 +4,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +12,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 use tandemcut_core::Project;
 use tandemcut_core::time::format_time;
-use tandemcut_render::jobs::{self, Job, Jobs, StartError, State};
+use tandemcut_render::jobs::{self, Hold, Job, Jobs, StartError, State};
 
 use crate::edit::{EXIT_CONFLICT, Failure, print_json};
 
@@ -57,7 +57,7 @@ pub struct StartArgs {
     /// The project file. Default: the only *.tandem.json in the current folder.
     #[arg(long, value_name = "FILE")]
     pub project: Option<PathBuf>,
-    /// Run job ID, already started by --detach: the background process.
+    /// Run job ID from its snapshot: the background process that --detach starts.
     #[arg(long, hide = true, value_name = "ID")]
     pub job: Option<String>,
 }
@@ -120,8 +120,8 @@ pub fn render(args: RenderArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode 
 
 fn report(result: Result<ExitCode>, json: bool) -> ExitCode {
     result.unwrap_or_else(|e| match e.downcast::<StartError>() {
-        Ok(StartError::Busy(holder)) => {
-            let message = StartError::Busy(holder).to_string();
+        Ok(busy @ StartError::Busy(_)) => {
+            let message = busy.to_string();
             if json {
                 print_json(
                     &json!({"ok": false, "error": {"code": "RENDER_BUSY", "message": message}}),
@@ -178,10 +178,6 @@ fn size(project: &Project, preset: Option<SizePreset>) -> (u32, u32) {
 fn start(args: StartArgs, find: impl Fn() -> Result<PathBuf>) -> Result<ExitCode> {
     let path = project_file(args.project, find)?;
     let jobs = Jobs::of(&path);
-    if let Some(id) = args.job {
-        return Ok(work(&jobs, &id, &path));
-    }
-    let project = read_project(&path)?;
     let here = std::env::current_dir().context("cannot read the current folder")?;
     let output = match args.output {
         Some(output) => here.join(output),
@@ -204,28 +200,32 @@ fn start(args: StartArgs, find: impl Fn() -> Result<PathBuf>) -> Result<ExitCode
             output.display()
         );
     }
+    if let Some(id) = args.job {
+        return Ok(work(&jobs, &id, &path, &output, args.preset));
+    }
+    let project = read_project(&path)?;
     let id = Jobs::new_id();
-    jobs.lock(&id)?;
-    let job = jobs::queued(&id, &path, &project, &output, size(&project, args.preset));
-    if let Err(e) = jobs.write(&job) {
-        jobs.unlock(&id);
-        return Err(e).context(format!(
-            "cannot write the job into {}",
-            jobs.dir().display()
-        ));
-    }
     if args.detach {
-        return detach(&jobs, job, &project, &path, args.json);
+        return detach(&jobs, &id, &project, &path, &output, args.preset, args.json);
     }
-    Ok(foreground(&jobs, job, &project, &path, args.json))
+    let hold = jobs.lock(&id)?;
+    let job = jobs::queued(&id, &path, &project, &output, size(&project, args.preset));
+    Ok(foreground(&jobs, hold, job, &project, &path, args.json))
 }
 
 /// Renders in this process, printing progress: as text on stderr about once a second, or as
 /// one JSON record per line on stdout.
-fn foreground(jobs: &Jobs, job: Job, project: &Project, path: &Path, json: bool) -> ExitCode {
+fn foreground(
+    jobs: &Jobs,
+    hold: Hold,
+    job: Job,
+    project: &Project,
+    path: &Path,
+    json: bool,
+) -> ExitCode {
     let started = Instant::now();
     let mut printed: Option<Instant> = None;
-    let job = jobs::run(jobs, job, project, folder(path), |job| {
+    let job = jobs::run(jobs, hold, job, project, folder(path), |job| {
         if json {
             println!("{}", serde_json::to_string(job).unwrap_or_default());
             let _ = std::io::stdout().flush();
@@ -254,44 +254,58 @@ fn foreground(jobs: &Jobs, job: Job, project: &Project, path: &Path, json: bool)
     exit(&job)
 }
 
-/// Starts this command again in the background on job `job`, waits for it to start rendering,
-/// and prints the job.
-fn detach(jobs: &Jobs, job: Job, project: &Project, path: &Path, json: bool) -> Result<ExitCode> {
-    let id = job.id.clone();
-    let snapshot = jobs.snapshot(&id);
-    if let Err(e) = std::fs::write(&snapshot, tandemcut_core::to_canonical_string(project)) {
-        jobs::fail(
-            jobs,
-            job,
-            format!("cannot write {}: {e}", snapshot.display()),
-        );
-        return Err(e).context(format!("cannot write {}", snapshot.display()));
-    }
+/// Starts this command again in the background on job `id`, from a snapshot of `project`,
+/// waits for it to start rendering, and prints the job. The background process takes the
+/// project's render, so a busy project still exits 3 here.
+fn detach(
+    jobs: &Jobs,
+    id: &str,
+    project: &Project,
+    path: &Path,
+    output: &Path,
+    preset: Option<SizePreset>,
+    json: bool,
+) -> Result<ExitCode> {
+    let snapshot = jobs.snapshot(id);
+    std::fs::create_dir_all(jobs.dir())
+        .and_then(|()| std::fs::write(&snapshot, tandemcut_core::to_canonical_string(project)))
+        .with_context(|| format!("cannot write {}", snapshot.display()))?;
     let exe = std::env::current_exe().context("cannot find the tandemcut program")?;
     let mut command = Command::new(exe);
     command
-        .args(["render", "--job", &id, "--project"])
+        .args(["render", "--job", id, "--project"])
         .arg(path)
+        .arg("--output")
+        .arg(output)
         .current_dir(folder(path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(preset) = preset {
+        command.args([
+            "--preset",
+            match preset {
+                SizePreset::P1080 => "1080p",
+                SizePreset::P720 => "720p",
+            },
+        ]);
+    }
     // A process group of its own: the terminal's hangup on close goes to the shell's groups,
     // not this one, and Ctrl-C in the terminal does not reach it either.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            jobs::fail(jobs, job, format!("cannot start the render process: {e}"));
-            return Err(e).context("cannot start the render process");
+    let child = command.spawn().map_err(|e| {
+        let _ = std::fs::remove_file(&snapshot);
+        anyhow::Error::new(e).context("cannot start the render process")
+    })?;
+    let Some(job) = started(jobs, id, child)? else {
+        if !json {
+            println!(
+                "Started job {id}; it has not begun rendering yet.\nFollow it: tandemcut render status {id}"
+            );
         }
+        return Ok(ExitCode::SUCCESS);
     };
-    // Not waited for: it outlives this process.
-    drop(child);
-    let job = jobs
-        .wait_started(&id, START_WAIT)
-        .with_context(|| format!("cannot read job {id}"))?;
     if json {
         print_json(&serde_json::to_value(&job)?);
     } else if job.state == State::Failed {
@@ -305,27 +319,56 @@ fn detach(jobs: &Jobs, job: Job, project: &Project, path: &Path, json: bool) -> 
             job.height
         );
     }
-    Ok(if job.state == State::Failed {
-        exit(&job)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(exit(&job))
 }
 
-/// The background process of a detached job: renders the snapshot taken when it started.
-fn work(jobs: &Jobs, id: &str, path: &Path) -> ExitCode {
-    let job = match jobs.read(id) {
-        Ok(job) if job.state == State::Queued => job,
-        _ => return ExitCode::from(EXIT_RENDER_FAILED),
-    };
-    let project = match read_project(&jobs.snapshot(id)) {
-        Ok(project) => project,
+/// Waits for the background process of job `id` to write its record, which it does once it
+/// holds the project's render. `None` if it is still starting after [`START_WAIT`]. The
+/// process is never waited for past that: it outlives this one.
+fn started(jobs: &Jobs, id: &str, mut child: Child) -> Result<Option<Job>> {
+    let deadline = Instant::now() + START_WAIT;
+    loop {
+        if let Ok(job) = jobs.read(id) {
+            return Ok(Some(job));
+        }
+        if let Some(status) = child.try_wait()? {
+            // It ended without writing a record: busy, or it could not start.
+            if let Ok(job) = jobs.read(id) {
+                return Ok(Some(job));
+            }
+            let _ = std::fs::remove_file(jobs.snapshot(id));
+            if status.code() == Some(i32::from(EXIT_CONFLICT)) {
+                return Err(StartError::Busy(jobs.holder()).into());
+            }
+            bail!("the background render stopped before it started ({status})");
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The background process of a detached job: takes the project's render and renders the
+/// snapshot taken when the job was started. Exits 3 when the project is busy.
+fn work(jobs: &Jobs, id: &str, path: &Path, output: &Path, preset: Option<SizePreset>) -> ExitCode {
+    let snapshot = jobs.snapshot(id);
+    let hold = match jobs.lock(id) {
+        Ok(hold) => hold,
         Err(e) => {
-            let job = jobs::fail(jobs, job, format!("{e:#}"));
-            return exit(&job);
+            let _ = std::fs::remove_file(&snapshot);
+            return ExitCode::from(match e {
+                StartError::Busy(_) => EXIT_CONFLICT,
+                StartError::Io(_) => EXIT_RENDER_FAILED,
+            });
         }
     };
-    let job = jobs::run(jobs, job, &project, folder(path), |_| {});
+    let Ok(project) = read_project(&snapshot) else {
+        let _ = std::fs::remove_file(&snapshot);
+        return ExitCode::from(EXIT_RENDER_FAILED);
+    };
+    let job = jobs::queued(id, path, &project, output, size(&project, preset));
+    let job = jobs::run(jobs, hold, job, &project, folder(path), |_| {});
     exit(&job)
 }
 
@@ -380,15 +423,17 @@ fn cancel(
     }
     jobs.cancel(id)?;
     let job = jobs.wait(id, CANCEL_WAIT)?;
+    if !job.state.ended() {
+        bail!(
+            "asked job {id} to stop, but it is still rendering after {} s ({:.1}%); check with `tandemcut render status {id}`",
+            CANCEL_WAIT.as_secs(),
+            job.percent
+        );
+    }
     if json {
         print_json(&serde_json::to_value(&job)?);
-    } else if job.state.ended() {
-        println!("{}", describe(&job));
     } else {
-        println!(
-            "Asked job {id} to stop; it has not yet ({}, {:.1}%). Check with: tandemcut render status {id}",
-            job.state, job.percent
-        );
+        println!("{}", describe(&job));
     }
     Ok(ExitCode::SUCCESS)
 }

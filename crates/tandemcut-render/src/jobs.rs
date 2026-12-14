@@ -8,15 +8,19 @@
 //! - `<id>.project.json`: the project as it was when the job started. The render works on this
 //!   snapshot, so edits made while it runs change nothing in it. Removed when the job ends.
 //! - `<id>.cancel`: asks the job to stop. The job looks for it about ten times a second.
-//! - `render.lock`: the ID of the job that holds the project's one render. A job that ended, or
-//!   whose process no longer runs, holds nothing, so a killed render never blocks the next.
+//! - `render.lock`: the project's one render. The process that renders holds an OS lock on it
+//!   for as long as it runs and writes its job ID into it. The lock goes when the process ends,
+//!   however it ends, so a killed render never blocks the next. The file itself stays.
 //!
-//! A job whose process is gone while its record still says `queued` or `running` was killed:
-//! [`Jobs::read`] reports it `failed` with an error saying so.
+//! A job whose record still says `queued` or `running` while no process holds the lock for it
+//! was killed: [`Jobs::read`] reports it `failed` with an error saying so. Liveness comes from
+//! the lock alone, never from the `pid` in the record, which is only there to read.
+//!
+//! Only the newest [`KEEP`] ended jobs are kept; older records go when a render starts.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,10 +30,16 @@ use tandemcut_core::Project;
 use tandemcut_media::Error;
 
 use crate::render::{Progress, RenderOptions, STOPPED, render_until};
-use crate::system;
 
 /// The longest a running job's record goes without being written again.
 const WRITE_EVERY: Duration = Duration::from_millis(500);
+
+/// How long a render tries for the project's lock before it is busy: long enough to ride out
+/// another process looking at the lock.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
+
+/// How many ended jobs are kept.
+pub const KEEP: usize = 20;
 
 /// The error of a job whose process ended without saying how the render went.
 pub const KILLED: &str = "the render process ended before the render finished (killed or crashed)";
@@ -107,11 +117,28 @@ pub struct Jobs {
 /// Why a job could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    /// Another job holds the project's render.
-    #[error("job {} is already rendering this project ({}, {:.0}%): one render per project at a time; wait for it or run `tandemcut render cancel {}`", .0.id, .0.state, .0.percent, .0.id)]
-    Busy(Box<Job>),
+    /// Another process holds the project's render: the job it runs, when its record can be
+    /// read yet.
+    #[error("{}", busy_message(.0.as_deref()))]
+    Busy(Option<Box<Job>>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+fn busy_message(holder: Option<&Job>) -> String {
+    match holder {
+        Some(job) => format!(
+            "job {} is already rendering this project ({}, {:.0}%): one render per project at a time; wait for it or run `tandemcut render cancel {}`",
+            job.id, job.state, job.percent, job.id
+        ),
+        None => "another render of this project is starting: one render per project at a time; see it with `tandemcut render status`".to_owned(),
+    }
+}
+
+/// The project's one render, held by this process until it is dropped.
+#[derive(Debug)]
+pub struct Hold {
+    _file: File,
 }
 
 impl Jobs {
@@ -161,44 +188,83 @@ impl Jobs {
         format!("j{millis:011x}{:05x}", std::process::id() & 0xf_ffff)
     }
 
-    /// Takes the project's one render for job `id`, refusing while another job holds it.
-    /// A lock left by a job that ended or whose process is gone is taken over.
-    pub fn lock(&self, id: &str) -> Result<(), StartError> {
+    /// Takes the project's one render for job `id`, refusing while another process holds it.
+    /// It is held until the returned [`Hold`] is dropped or this process ends.
+    pub fn lock(&self, id: &str) -> Result<Hold, StartError> {
         fs::create_dir_all(&self.dir)?;
-        for _ in 0..3 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(self.lock_file())
-            {
-                Ok(mut file) => {
-                    file.write_all(id.as_bytes())?;
-                    return Ok(());
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lock_file())?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let holder = fs::read_to_string(self.lock_file()).unwrap_or_default();
-                    let holder = holder.trim();
-                    if let Ok(job) = self.read(holder)
-                        && !job.state.ended()
-                    {
-                        return Err(StartError::Busy(Box::new(job)));
-                    }
-                    // Ended, killed, unreadable or half written: no one holds it.
-                    let _ = fs::remove_file(self.lock_file());
-                }
-                Err(e) => return Err(e.into()),
+                Err(TryLockError::WouldBlock) => return Err(StartError::Busy(self.holder())),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-        Err(StartError::Io(std::io::Error::other(format!(
-            "cannot take {}: other renders keep starting",
-            self.lock_file().display()
-        ))))
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(id.as_bytes())?;
+        self.prune();
+        Ok(Hold { _file: file })
     }
 
-    /// Lets go of the project's render, if job `id` holds it.
-    pub fn unlock(&self, id: &str) {
-        if fs::read_to_string(self.lock_file()).is_ok_and(|holder| holder.trim() == id) {
-            let _ = fs::remove_file(self.lock_file());
+    /// The running job that holds the project's render. A render that has just taken the lock
+    /// writes its record within moments, so this waits up to a second for it.
+    pub fn holder(&self) -> Option<Box<Job>> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let id = fs::read_to_string(self.lock_file()).unwrap_or_default();
+            if let Ok(job) = self.read(id.trim())
+                && !job.state.ended()
+            {
+                return Some(Box::new(job));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether a process holds the project's render for job `id`.
+    fn holds(&self, id: &str) -> bool {
+        let Ok(mut file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.lock_file())
+        else {
+            return false;
+        };
+        match file.try_lock() {
+            // No one holds it: let go at once.
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => {
+                let mut holder = String::new();
+                file.read_to_string(&mut holder).is_ok() && holder.trim() == id
+            }
+            Err(TryLockError::Error(_)) => false,
+        }
+    }
+
+    /// Removes the records of ended jobs beyond the newest [`KEEP`].
+    fn prune(&self) {
+        let ended: Vec<Job> = self
+            .list()
+            .into_iter()
+            .filter(|j| j.state.ended())
+            .collect();
+        for job in ended.iter().rev().skip(KEEP) {
+            let _ = fs::remove_file(self.record(&job.id));
+            let _ = fs::remove_file(self.cancel_file(&job.id));
+            let _ = fs::remove_file(self.snapshot(&job.id));
         }
     }
 
@@ -216,8 +282,8 @@ impl Jobs {
         })
     }
 
-    /// The record of job `id`, as it stands: a job that has not ended but whose process is gone
-    /// is reported `failed`, with [`KILLED`].
+    /// The record of job `id`, as it stands: a job that has not ended but that no process holds
+    /// the render for is reported `failed`, with [`KILLED`].
     pub fn read(&self, id: &str) -> std::io::Result<Job> {
         if id.is_empty() || id.contains(['/', '\\', '.']) {
             return Err(std::io::Error::new(
@@ -237,7 +303,7 @@ impl Jobs {
         })?;
         let mut job: Job = serde_json::from_str(&text)
             .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-        if !job.state.ended() && job.pid != std::process::id() && !system::process_alive(job.pid) {
+        if !job.state.ended() && !self.holds(id) {
             job.state = State::Failed;
             job.error = Some(KILLED.into());
         }
@@ -270,8 +336,8 @@ impl Jobs {
                 job.state = State::Cancelled;
                 job.ended_at = Some(tandemcut_core::log::now());
                 self.write(&job)?;
-                self.unlock(id);
                 let _ = fs::remove_file(self.snapshot(id));
+                let _ = fs::remove_file(self.cancel_file(id));
             }
             return Ok(job);
         }
@@ -293,18 +359,6 @@ impl Jobs {
                 return Ok(job);
             }
             std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    /// Waits up to `limit` for job `id` to leave `queued`.
-    pub fn wait_started(&self, id: &str, limit: Duration) -> std::io::Result<Job> {
-        let started = Instant::now();
-        loop {
-            let job = self.read(id)?;
-            if job.state != State::Queued || started.elapsed() >= limit {
-                return Ok(job);
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -341,10 +395,11 @@ pub fn queued(
 /// Runs job `job` in this process: renders `project` (asset paths relative to `base`) to the
 /// job's output at its size, keeping its record up to date, and stops when the job is
 /// cancelled. `each` sees the record every time it is written, and once more at the end.
-/// The job must hold the project's render ([`Jobs::lock`]); it lets go of it when it ends.
-/// Returns the final record.
+/// `hold` is the project's render, taken for this job ([`Jobs::lock`]); it is let go of when
+/// the job ends. Returns the final record.
 pub fn run(
     jobs: &Jobs,
+    hold: Hold,
     mut job: Job,
     project: &Project,
     base: &Path,
@@ -405,19 +460,8 @@ pub fn run(
     let _ = jobs.write(&job);
     let _ = fs::remove_file(jobs.cancel_file(&job.id));
     let _ = fs::remove_file(jobs.snapshot(&job.id));
-    jobs.unlock(&job.id);
+    drop(hold);
     each(&job);
-    job
-}
-
-/// Records job `job` as failed before it rendered anything, and lets go of the render.
-pub fn fail(jobs: &Jobs, mut job: Job, error: impl fmt::Display) -> Job {
-    job.state = State::Failed;
-    job.error = Some(error.to_string());
-    job.ended_at = Some(tandemcut_core::log::now());
-    let _ = jobs.write(&job);
-    let _ = fs::remove_file(jobs.snapshot(&job.id));
-    jobs.unlock(&job.id);
     job
 }
 
@@ -431,17 +475,28 @@ fn megabytes(bytes: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Barrier};
+
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
+    /// A fresh folder, removed when the test ends.
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp(name: &str) -> Temp {
         let dir =
             std::env::temp_dir().join(format!("tandemcut-jobs-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Temp(dir)
     }
 
-    fn job(id: &str, state: State, pid: u32) -> Job {
+    fn job(id: &str, state: State) -> Job {
         Job {
             id: id.into(),
             state,
@@ -456,19 +511,11 @@ mod tests {
             height: 360,
             project: "/x/film.tandem.json".into(),
             rev: 7,
-            pid,
+            pid: std::process::id(),
             started_at: "2026-12-14T10:00:00Z".into(),
             ended_at: None,
             error: None,
         }
-    }
-
-    /// A process ID that runs no process: a child that has exited and been waited for.
-    fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
     }
 
     #[test]
@@ -492,27 +539,33 @@ mod tests {
         assert!(a.starts_with('j') && a.len() == 17 && !a.contains('.'));
     }
 
+    /// A running job is alive while a process holds the render for it, whatever `pid` its
+    /// record names.
     #[test]
-    fn a_record_reads_back_and_a_killed_job_reads_as_failed() {
-        let dir = temp("records");
-        let jobs = Jobs::of(&dir.join("film.tandem.json"));
-        let mine = job("j1", State::Running, std::process::id());
+    fn a_job_no_process_holds_reads_as_failed() {
+        let t = temp("records");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        let hold = jobs.lock("j1").unwrap();
+        let mine = job("j1", State::Running);
         jobs.write(&mine).unwrap();
         assert_eq!(jobs.read("j1").unwrap(), mine);
 
-        jobs.write(&job("j2", State::Running, dead_pid())).unwrap();
+        // Not the holder: its pid is alive (this process), but it holds nothing.
+        jobs.write(&job("j2", State::Running)).unwrap();
         let killed = jobs.read("j2").unwrap();
         assert_eq!(killed.state, State::Failed);
         assert_eq!(killed.error.as_deref(), Some(KILLED));
-        // An ended job stays as it was written, whoever wrote it.
-        jobs.write(&job("j3", State::Done, dead_pid())).unwrap();
+
+        drop(hold);
+        assert_eq!(jobs.read("j1").unwrap().state, State::Failed);
+        // An ended job stays as it was written.
+        jobs.write(&job("j3", State::Done)).unwrap();
         assert_eq!(jobs.read("j3").unwrap().state, State::Done);
 
         let ids: Vec<String> = jobs.list().into_iter().map(|j| j.id).collect();
         assert_eq!(ids, ["j1", "j2", "j3"]);
         assert!(jobs.read("nope").is_err());
         assert!(jobs.read("../j1").is_err());
-        // No part files are left.
         let names: Vec<String> = fs::read_dir(jobs.dir())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -521,56 +574,93 @@ mod tests {
     }
 
     #[test]
-    fn one_render_per_project_and_a_killed_one_blocks_nothing() {
-        let dir = temp("lock");
-        let jobs = Jobs::of(&dir.join("film.tandem.json"));
-        jobs.write(&job("j1", State::Running, std::process::id()))
-            .unwrap();
-        jobs.lock("j1").unwrap();
+    fn one_render_per_project() {
+        let t = temp("lock");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        let hold = jobs.lock("j1").unwrap();
+        // Before its record is written the holder is not named, but it is still busy.
+        assert!(matches!(jobs.lock("j2"), Err(StartError::Busy(None))));
+        jobs.write(&job("j1", State::Running)).unwrap();
         match jobs.lock("j2") {
-            Err(StartError::Busy(holder)) => assert_eq!(holder.id, "j1"),
+            Err(StartError::Busy(Some(holder))) => assert_eq!(holder.id, "j1"),
             other => panic!("{other:?}"),
         }
-        // Another job's unlock leaves the lock alone.
-        jobs.unlock("j2");
-        assert!(jobs.lock("j2").is_err());
-        jobs.unlock("j1");
-        jobs.lock("j2").unwrap();
-        jobs.unlock("j2");
+        let message = StartError::Busy(None).to_string();
+        assert!(message.contains("one render per project"), "{message}");
+        drop(hold);
+        // A lock file nobody holds is free, whatever it says.
+        assert_eq!(
+            fs::read_to_string(jobs.dir().join("render.lock")).unwrap(),
+            "j1"
+        );
+        let hold = jobs.lock("j2").unwrap();
+        assert_eq!(
+            fs::read_to_string(jobs.dir().join("render.lock")).unwrap(),
+            "j2"
+        );
+        drop(hold);
+    }
 
-        // The holder was killed: its lock is taken over.
-        jobs.write(&job("j3", State::Running, dead_pid())).unwrap();
-        jobs.lock("j3").unwrap();
-        jobs.lock("j4").unwrap();
-        jobs.unlock("j4");
-        // The holder ended without letting go.
-        jobs.write(&job("j5", State::Done, std::process::id()))
-            .unwrap();
-        jobs.lock("j5").unwrap();
-        jobs.lock("j6").unwrap();
+    /// Renders that start together: exactly one gets the project.
+    #[test]
+    fn of_renders_started_together_one_runs() {
+        let t = temp("race");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let threads: Vec<_> = (0..n)
+            .map(|i| {
+                let (jobs, barrier) = (jobs.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let id = format!("j{i}");
+                    let hold = jobs.lock(&id).ok()?;
+                    jobs.write(&job(&id, State::Running)).unwrap();
+                    std::thread::sleep(LOCK_WAIT * 3);
+                    drop(hold);
+                    Some(id)
+                })
+            })
+            .collect();
+        let won: Vec<String> = threads
+            .into_iter()
+            .filter_map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(won.len(), 1, "{won:?}");
     }
 
     #[test]
     fn cancel_asks_a_running_job_and_closes_a_killed_one() {
-        let dir = temp("cancel");
-        let jobs = Jobs::of(&dir.join("film.tandem.json"));
-        jobs.write(&job("j1", State::Running, std::process::id()))
-            .unwrap();
+        let t = temp("cancel");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        let hold = jobs.lock("j1").unwrap();
+        jobs.write(&job("j1", State::Running)).unwrap();
         assert!(!jobs.cancel_asked("j1"));
         assert_eq!(jobs.cancel("j1").unwrap().state, State::Running);
         assert!(jobs.cancel_asked("j1"));
 
-        jobs.write(&job("j2", State::Running, dead_pid())).unwrap();
-        jobs.lock("j2").unwrap();
-        let cancelled = jobs.cancel("j2").unwrap();
+        // The process went without ending the job: cancel closes it, and leaves no flag.
+        drop(hold);
+        let cancelled = jobs.cancel("j1").unwrap();
         assert_eq!(cancelled.state, State::Cancelled);
-        assert_eq!(jobs.read("j2").unwrap().state, State::Cancelled);
-        assert!(!jobs.cancel_asked("j2"));
-        jobs.lock("j3").unwrap();
+        assert_eq!(jobs.read("j1").unwrap().state, State::Cancelled);
+        assert!(!jobs.cancel_asked("j1"));
 
-        jobs.write(&job("j4", State::Done, std::process::id()))
-            .unwrap();
+        jobs.write(&job("j4", State::Done)).unwrap();
         assert_eq!(jobs.cancel("j4").unwrap().state, State::Done);
         assert!(!jobs.cancel_asked("j4"));
+    }
+
+    #[test]
+    fn only_the_newest_ended_jobs_are_kept() {
+        let t = temp("prune");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        for i in 0..KEEP + 5 {
+            jobs.write(&job(&format!("j{i:03}"), State::Done)).unwrap();
+        }
+        drop(jobs.lock("j999").unwrap());
+        let ids: Vec<String> = jobs.list().into_iter().map(|j| j.id).collect();
+        assert_eq!(ids.len(), KEEP);
+        assert_eq!(ids[0], "j005");
     }
 }
