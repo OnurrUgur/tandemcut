@@ -213,6 +213,33 @@ async fn the_summary_names_a_hand_edit_not_logged_yet() {
     client.cancel().await.unwrap();
 }
 
+/// A hand edit of a locked track is refused at the next change with the same error as a tool's
+/// edit of it, and the summary says why (#104).
+#[tokio::test]
+async fn a_hand_edit_of_a_locked_track_is_a_locked_track_error() {
+    let scratch = Scratch::new("hand-edit-locked");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    ok(&client, "set_track", json!({"id": "t_1", "locked": true})).await;
+    let path = scratch.path("film.tandem.json");
+    let file = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, file.replace("\"Main\"", "\"Talk\"")).unwrap();
+
+    let summary = text(&call(&client, "summary", json!({})).await);
+    assert!(
+        summary.contains("changes locked track t_1 (name)"),
+        "{summary}"
+    );
+    let refused = call(&client, "add_track", json!({"track": {"kind": "audio"}})).await;
+    assert_eq!(refused.is_error, Some(true));
+    let error = &data(&refused)["error"];
+    assert_eq!(error["code"], "TRACK_LOCKED");
+    assert_eq!(error["op"], "external_edit");
+    assert!(text(&refused).contains("ask them"));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("\"Talk\""));
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_stale_edit_is_a_conflict_that_shows_the_other_change() {
     let scratch = Scratch::new("conflict");
