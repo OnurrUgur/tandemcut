@@ -23,11 +23,31 @@ fn rgba() -> VideoOptions {
     }
 }
 
-/// The colour near a corner, by name: R, G, B or W (? for anything else).
+/// The colour of a pixel, by name: R, G, B or W (? for anything else). An NV12 frame is turned
+/// into RGB first (BT.601, limited range), so its chroma plane is checked along with its luma.
 fn colour(frame: &VideoFrame, x: u32, y: u32) -> char {
-    let plane = &frame.planes[0];
-    let at = y as usize * plane.stride + x as usize * 4;
-    match plane.data[at..at + 3] {
+    let (x, y) = (x as usize, y as usize);
+    let [r, g, b] = match frame.format {
+        PixelFormat::Rgba => {
+            let plane = &frame.planes[0];
+            let at = y * plane.stride + x * 4;
+            [plane.data[at], plane.data[at + 1], plane.data[at + 2]]
+        }
+        PixelFormat::Nv12 => {
+            let (luma, chroma) = (&frame.planes[0], &frame.planes[1]);
+            let l = f32::from(luma.data[y * luma.stride + x]) - 16.0;
+            let at = (y / 2) * chroma.stride + (x / 2) * 2;
+            let u = f32::from(chroma.data[at]) - 128.0;
+            let v = f32::from(chroma.data[at + 1]) - 128.0;
+            let to_byte = |c: f32| c.round().clamp(0.0, 255.0) as u8;
+            [
+                to_byte(1.164 * l + 1.596 * v),
+                to_byte(1.164 * l - 0.392 * u - 0.813 * v),
+                to_byte(1.164 * l + 2.017 * u),
+            ]
+        }
+    };
+    match [r, g, b] {
         [r, g, b] if r > 150 && g < 100 && b < 100 => 'R',
         [r, g, b] if g > 150 && r < 100 && b < 100 => 'G',
         [r, g, b] if b > 150 && r < 100 && g < 100 => 'B',
@@ -129,6 +149,7 @@ fn a_jpeg_is_turned_as_its_exif_orientation_says() {
         .unwrap()
         .unwrap();
         assert_eq!((nv12.width, nv12.height), size, "orientation {value}, NV12");
+        assert_eq!(corners(&nv12), shown, "orientation {value}, NV12");
         let info = probe(&path).unwrap();
         assert_eq!((info.width, info.height), (Some(size.0), Some(size.1)));
         std::fs::remove_file(&path).unwrap();

@@ -402,7 +402,9 @@ impl VideoDecoder {
         let ts = ((target + self.origin * self.time_base) * 1e6).floor() as i64;
         // A seek can fail on a file without an index; reading from the start then still works.
         // Time 0 is always the start of the file: in MPEG-TS, a seek to its timestamp can land
-        // after the first keyframe.
+        // after the first keyframe. When even the seek to the start fails, the file is opened
+        // again: a JPEG's demuxer needs that (#99). For video that seek failing was an error
+        // before, so opening again only ever turns an error into a working start.
         if (target <= 0.0 || self.input.seek(ts, ..ts).is_err())
             && self.input.seek(i64::MIN, ..).is_err()
         {

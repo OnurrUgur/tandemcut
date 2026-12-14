@@ -58,6 +58,8 @@ pub(crate) fn jpeg_orientation(path: &Path) -> Option<Orientation> {
             }
             // Start of scan or end of image: the picture data, and no EXIF before it.
             0xDA | 0xD9 => return None,
+            // Markers with no length field: TEM and the restart markers RST0 to RST7.
+            0x01 | 0xD0..=0xD7 => continue,
             _ => {}
         }
         let mut length = [0u8; 2];
@@ -187,6 +189,14 @@ mod tests {
                 mirror: false
             })
         );
+    }
+
+    #[test]
+    fn markers_without_a_length_are_stepped_over() {
+        // TEM and a restart marker before the EXIF segment.
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0x01, 0xFF, 0xD3];
+        bytes.extend_from_slice(&jpeg_with(&tiff(true, 0x0112, 3, 6))[2..]);
+        assert_eq!(read(&bytes, "markers.jpg"), Orientation::from_tag(6));
     }
 
     #[test]
