@@ -29,9 +29,25 @@ fn tandemcut(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// The top-level commands, from `tandemcut --help`.
+fn subcommands() -> Vec<String> {
+    let out = tandemcut(&repo(), &["--help"]);
+    String::from_utf8_lossy(&out.stdout)
+        .split("Commands:\n")
+        .nth(1)
+        .unwrap_or("")
+        .lines()
+        .take_while(|line| line.starts_with("  "))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
 /// The `tandemcut …` commands in the guide: the lines of its `sh` blocks and its inline code
-/// spans, without their comments.
+/// spans, without their comments. A span that starts with a command, like `undo --session`,
+/// counts as `tandemcut undo --session`.
 fn commands(guide: &str) -> Vec<String> {
+    let subcommands = subcommands();
     let mut found = Vec::new();
     let mut in_sh = false;
     for line in guide.lines() {
@@ -43,7 +59,14 @@ fn commands(guide: &str) -> Vec<String> {
         if in_sh {
             found.push(trimmed.split(" #").next().unwrap_or("").trim().to_string());
         } else {
-            found.extend(line.split('`').skip(1).step_by(2).map(str::to_string));
+            for span in line.split('`').skip(1).step_by(2) {
+                let first = span.split_whitespace().next().unwrap_or("");
+                if subcommands.iter().any(|c| c == first) && span.contains(" -") {
+                    found.push(format!("tandemcut {span}"));
+                } else {
+                    found.push(span.to_string());
+                }
+            }
         }
     }
     found.retain(|command| command.starts_with("tandemcut "));
@@ -65,11 +88,47 @@ fn the_skill_says_what_the_guide_says() {
     );
 }
 
+/// One option from a command's `--help`: its names and, when it lists them, its possible values.
+struct HelpOption {
+    names: Vec<String>,
+    takes_value: bool,
+    values: Vec<String>,
+}
+
+/// The options clap prints under `Options:`, read as whole names (`-o`, `--output`), not as text.
+fn options(help: &str) -> Vec<HelpOption> {
+    let mut found = Vec::new();
+    for line in help.lines() {
+        let trimmed = line.trim_start();
+        if !line.starts_with(' ') || !trimmed.starts_with('-') {
+            continue;
+        }
+        let mut names = Vec::new();
+        let mut rest = trimmed;
+        while let Some(name) = rest.split([',', ' ']).next().filter(|n| n.starts_with('-')) {
+            names.push(name.to_string());
+            rest = rest[name.len()..].trim_start_matches(',').trim_start();
+        }
+        let values = rest
+            .split_once("[possible values: ")
+            .and_then(|(_, list)| list.split_once(']'))
+            .map(|(list, _)| list.split(", ").map(str::to_string).collect())
+            .unwrap_or_default();
+        found.push(HelpOption {
+            names,
+            takes_value: rest.starts_with('<'),
+            values,
+        });
+    }
+    found
+}
+
 #[test]
 fn every_command_in_the_guide_exists() {
     let guide = read("docs/agent-guide.md");
     let commands = commands(&guide);
     assert!(commands.len() > 15, "found only {commands:?}");
+    let mut every_option: Vec<String> = Vec::new();
     for command in commands {
         // The subcommand path: the words up to the first option, argument or placeholder.
         let words: Vec<&str> = command
@@ -87,12 +146,48 @@ fn every_command_in_the_guide_exists() {
             args.join(" "),
             String::from_utf8_lossy(&out.stderr)
         );
-        let help = String::from_utf8_lossy(&out.stdout);
-        for option in command.split_whitespace().filter(|w| w.starts_with("--")) {
+        let known = options(&String::from_utf8_lossy(&out.stdout));
+        every_option.extend(known.iter().flat_map(|o| o.names.clone()));
+        let tokens: Vec<&str> = command.split_whitespace().collect();
+        for (i, token) in tokens.iter().enumerate() {
+            if !token.starts_with('-') {
+                continue;
+            }
+            let (name, inline) = match token.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (*token, None),
+            };
+            let option = known
+                .iter()
+                .find(|o| o.names.iter().any(|n| n == name))
+                .unwrap_or_else(|| {
+                    panic!("`{command}`: `tandemcut {}` has no {name}", words.join(" "))
+                });
+            let value =
+                inline.or_else(|| tokens.get(i + 1).copied().filter(|_| option.takes_value));
+            if let Some(value) = value.filter(|v| !option.values.is_empty() && !v.starts_with('<'))
+            {
+                assert!(
+                    option.values.iter().any(|v| v == value),
+                    "`{command}`: {name} takes one of {:?}, not {value}",
+                    option.values
+                );
+            }
+        }
+    }
+    // Options named on their own in the text, like `--dry-run`, must be some command's option.
+    for span in guide.split('`').skip(1).step_by(2) {
+        if !span.starts_with("--") {
+            continue;
+        }
+        for name in span
+            .split_whitespace()
+            .filter(|w| w.starts_with("--") && w.len() > 2)
+            .map(|w| w.split('=').next().unwrap_or(w))
+        {
             assert!(
-                help.contains(option),
-                "`{command}`: `tandemcut {}` has no {option}",
-                words.join(" ")
+                every_option.iter().any(|o| o == name),
+                "the guide names `{span}`, but no command it shows has {name}"
             );
         }
     }

@@ -9,6 +9,16 @@ How to edit a video with TandemCut as an agent. This is the skill copy of
 [docs/agent-guide.md](https://github.com/OnurrUgur/tandemcut/blob/main/docs/agent-guide.md); from the
 first section on the two are the same, and a test keeps it that way.
 
+## Install
+
+- The CLI: build it from the repository with `cargo install --locked --path crates/tandemcut-cli`
+  (it needs FFmpeg, as in the repository's
+  [AGENTS.md](https://github.com/OnurrUgur/tandemcut/blob/main/AGENTS.md#build-and-test)), then
+  check that `tandemcut --version` runs.
+- The skill, for Claude Code: copy the repository's `skills/tandemcut` folder to
+  `~/.claude/skills/tandemcut` (for every project) or to `.claude/skills/tandemcut` in one
+  project's folder. Claude Code then uses it when you ask it to cut a video with TandemCut.
+
 ## Before you start
 
 - Sign your changes and group them: `export TANDEMCUT_ACTOR=agent:<your-name>` (letters, digits,
@@ -30,7 +40,8 @@ first section on the two are the same, and a test keeps it that way.
    tandemcut add media/take.mp4 --to-track t_main
    ```
 
-2. Transcribe the speech. The first run downloads the speech model. The captions go to the
+2. Transcribe the speech. The first run downloads the speech models (about 190 MB), even with
+   `--dry-run`; `tandemcut models list` shows whether they are there. The captions go to the
    project's subtitle track, or a new one, `t_subs`.
 
    ```sh
@@ -75,7 +86,7 @@ first section on the two are the same, and a test keeps it that way.
    the old captions stay at their old times, past the end of the cut and over the wrong footage.
 5. Check without rendering. `tandemcut summary` should show the clips back to back, with the
    captions ending before the last clip does. `tandemcut frame --sheet 12 -o sheet.jpg` writes a
-   contact sheet of the edit, and `tandemcut frame --at 0:12.5 -o frame.jpg` one frame, captions
+   contact sheet of the edit, and `tandemcut frame --at 0:04.5 -o frame.jpg` one frame, captions
    included; open the JPEGs and look at them. `tandemcut validate` checks only that the file is
    valid, not that the edit looks right.
 6. Render in the background and follow it:
@@ -144,12 +155,17 @@ gives a length of at most 1:00.
   five higher: take the next `--base` from what the command prints (`--json` gives `rev`).
 - **Editing the JSON yourself is allowed**, as one write. Run `tandemcut validate` afterwards.
   `summary` then says the file was edited by hand; the next edit, `undo` or `redo` logs your edit
-  as one change by `external`. To take it back, find its number with `tandemcut log` and run
-  `tandemcut undo --rev <N>`; `undo --session` never takes back a direct edit.
-- **Never touch a locked track.** `summary` marks it `(locked)`, and any change to it exits with
-  4. The person locked it on purpose: leave it, and tell them if your task needs it.
+  as one change by `external`. Every hand edit is logged as `external`, the person's too, so take
+  back only the `external` change logged right after your own write in this task: find its number
+  with `tandemcut log` and run `tandemcut undo --rev <N>`. If you are not sure the change is
+  yours, ask the person. `undo --session` never takes back a direct edit. If the person has
+  unsaved changes in the app when your edit is logged, the app shows them a conflict.
+- **Never touch a locked track**, with a command or in the file. `summary` marks it `(locked)`,
+  and a command that changes it exits with 4, but a hand edit of the file is not stopped. The
+  person locked it on purpose: leave it, and tell them if your task needs it.
 - **Exit codes:** 0 done, 1 invalid input, 2 the change would make the project invalid, 3 a
   conflict (or a render already running), 4 a locked track, 5 a download or render failed, 6 a
   render was cancelled. Add `--json` to any edit for a result you can parse.
 - **Undo your own mistakes** with `tandemcut undo --by agent:<your-name>`, or the whole task with
-  `tandemcut undo --session <ID>`. Never undo the person's changes unless they ask.
+  `tandemcut undo --session <ID>`. An undo that would change a track the person has locked since
+  exits with 4; leave it, and tell them. Never undo the person's changes unless they ask.
