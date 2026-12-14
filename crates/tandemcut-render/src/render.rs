@@ -27,7 +27,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -113,13 +113,39 @@ pub fn render(
     project: &Project,
     base: &Path,
     options: &RenderOptions,
+    progress: impl FnMut(&Progress),
+) -> Result<Rendered, Error> {
+    render_until(project, base, options, &AtomicBool::new(false), progress)
+}
+
+/// What a render stopped by [`render_until`]'s `stop` fails with.
+pub const STOPPED: &str = "the render was stopped before it finished";
+
+/// [`render`], stopping when `stop` turns true: the writer looks at it before each frame, so
+/// the render ends within a frame or two and fails with [`STOPPED`], leaving no output, like any
+/// failed render. `progress` may set it.
+pub fn render_until(
+    project: &Project,
+    base: &Path,
+    options: &RenderOptions,
+    stop: &AtomicBool,
     mut progress: impl FnMut(&Progress),
 ) -> Result<Rendered, Error> {
     let plan = Plan::new(project, base, options)?;
     let part = part_file(project, base, &options.output)?;
     let started = Instant::now();
     let output = &options.output;
-    let result = run(project, base, output, &part, &plan, started, &mut progress).and_then(|()| {
+    let result = run(
+        project,
+        base,
+        output,
+        &part,
+        &plan,
+        started,
+        stop,
+        &mut progress,
+    )
+    .and_then(|()| {
         std::fs::rename(&part, output).map_err(|e| in_file("the output", output, e.into()))
     });
     if result.is_err() {
@@ -434,6 +460,7 @@ enum Picture {
 
 /// Starts the stages and waits for them.
 /// Writes to `part`; errors name `output`.
+#[allow(clippy::too_many_arguments)]
 fn run(
     project: &Project,
     base: &Path,
@@ -441,6 +468,7 @@ fn run(
     part: &Path,
     plan: &Plan,
     started: Instant,
+    stop: &AtomicBool,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<(), Error> {
     let workers = default_threads();
@@ -515,7 +543,7 @@ fn run(
         };
         let writer = scope.spawn(move || {
             system::lower_priority();
-            write(part, output, plan, frames_out, sound, started, report)
+            write(part, output, plan, frames_out, sound, started, stop, report)
         });
 
         for p in reports {
@@ -739,7 +767,8 @@ impl<'a> Composer<'a> {
 }
 
 /// The write stage: encodes each frame, with the sound up to its end, and reports progress.
-/// Returns the frames written.
+/// Returns the frames written. Stops with [`STOPPED`] when `stop` turns true.
+#[allow(clippy::too_many_arguments)]
 fn write(
     path: &Path,
     output: &Path,
@@ -747,6 +776,7 @@ fn write(
     frames: Receiver<Arc<VideoFrame>>,
     mut sound: Box<dyn FnMut() -> Result<Option<Vec<f32>>, Error> + Send + '_>,
     started: Instant,
+    stop: &AtomicBool,
     report: Sender<Progress>,
 ) -> Result<u64, Error> {
     let named = |e| in_file("the output", output, e);
@@ -756,6 +786,9 @@ fn write(
     let mut reported = started;
     let mut written = 0;
     for frame in frames {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Media(STOPPED.into()));
+        }
         // Sound to the end of this frame first, so the file interleaves the two.
         let until = (written + 1) as f64 / plan.fps;
         while sound_left && writer.audio_time() < until - SAME_TIME {

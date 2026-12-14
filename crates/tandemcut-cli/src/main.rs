@@ -14,6 +14,7 @@ mod edit;
 mod frame;
 mod history;
 mod models;
+mod render;
 mod summary;
 mod transcribe;
 
@@ -78,6 +79,12 @@ enum Command {
         after_help = "Examples:\n  tandemcut frame --at 0:12.5 -o frame.jpg\n  tandemcut frame --at 3 --width 480 -o small.jpg\n  tandemcut frame --sheet 12 -o sheet.jpg\n\nA time shows the frame of the timeline it falls on (at 30 fps, 0:12.51 is the frame at 0:12.500). A sheet takes each frame from the middle of its share of the edit and labels it with its time."
     )]
     Frame(frame::FrameArgs),
+    /// Render the project to an MP4, as a job other shells can follow and cancel: `render
+    /// status` and `render cancel`. The render works on the project as it is when it starts.
+    #[command(
+        after_help = "Examples:\n  tandemcut render\n  tandemcut render -o out/film.mp4 --preset 720p\n  tandemcut render --detach\n  tandemcut render status\n  tandemcut render cancel j19c1f2a3b4c00042\n\nEdits made while it renders change nothing in it. One render per project at a time: another exits with 3. A render that fails exits with 5 and one that is cancelled with 6; neither writes the output. Jobs are kept in .<name>.tandem.jobs/ next to the project."
+    )]
+    Render(render::RenderArgs),
     /// Serve every edit as a tool to an MCP client, such as Claude Code, over stdin and stdout.
     #[command(
         after_help = "Example (Claude Code):\n  claude mcp add tandemcut -- tandemcut mcp\n\nThe server works on --project, or on the only *.tandem.json in the folder it starts in; the agent can also call open_project or new_project. Changes are logged as agent:<client name>, or TANDEMCUT_ACTOR when set."
@@ -241,6 +248,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Transcribe { cmd, opts } => Ok(edit_run(Edit::Transcribe(cmd), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
         Command::Frame(args) => Ok(frame::frame(args, here)),
+        Command::Render(args) => Ok(render::render(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),
         Command::Mcp { project } => mcp(project),
         Command::Undo(args) => Ok(history::undo(args, here)),

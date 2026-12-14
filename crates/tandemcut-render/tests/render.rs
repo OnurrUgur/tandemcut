@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 use tandemcut_core::Project;
 use tandemcut_media::{AudioDecoder, Hardware, PixelFormat, VideoDecoder, VideoOptions, probe};
-use tandemcut_render::{Progress, RenderOptions, render};
+use tandemcut_render::{Progress, RenderOptions, STOPPED, render, render_until};
 
 const FPS: f64 = 30.0;
 const RATE: f64 = 48_000.0;
@@ -606,6 +606,49 @@ fn a_failed_render_keeps_the_file_at_the_output_and_names_the_file_at_fault() {
     let rendered = render(&p, Path::new("/"), &RenderOptions::new(&output), |_| {}).unwrap();
     assert_eq!(rendered.frames, 30);
     assert_eq!(probe(&output).unwrap().video_codec.as_deref(), Some("h264"));
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+}
+
+/// A render stopped part way (`render cancel`, #19) ends with [`STOPPED`] and, like a failed
+/// one, leaves the file at the output as it was and no part file.
+#[test]
+fn a_stopped_render_writes_nothing() {
+    let p: Project = serde_json::from_value(json!({
+        "tandemcut": "0.1",
+        "rev": 0,
+        "head": "0000000000000000",
+        "settings": {"width": 320, "height": 240, "fps": FPS, "background": "#336699"},
+        "assets": [{"id": "a_font", "kind": "font", "path": dejavu().to_str().unwrap()}],
+        "tracks": [{"id": "t_s", "kind": "subtitle",
+                    "style": {"font": "a_font", "size": 28, "color": "#FFFFFF"},
+                    "captions": [{"id": "s_1", "start": 0.0, "end": 60.0, "text": "Dur"}]}]
+    }))
+    .unwrap();
+    let dir = fresh_dir("render-stopped");
+    let output = dir.join("export.mp4");
+    std::fs::write(&output, "an earlier export").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut seen = 0;
+    let error = render_until(
+        &p,
+        Path::new("/"),
+        &RenderOptions::new(&output),
+        &stop,
+        |progress| {
+            seen = progress.frame;
+            if progress.frame >= 30 {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(error, STOPPED);
+    assert!((30..1800).contains(&seen), "stopped at frame {seen}");
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "an earlier export"
+    );
     assert_eq!(leftovers(&dir), Vec::<String>::new());
 }
 
