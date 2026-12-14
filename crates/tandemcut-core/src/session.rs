@@ -1102,6 +1102,11 @@ pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<H
         code: None,
     };
     let Some(last) = last else {
+        // Without `.last`, a save from an older buffer is found by its `head`, as the next
+        // change finds it (#72, #110).
+        if let Some(conflict) = stale_by_heads(project, &history) {
+            return refused(ApplyError::Conflict(conflict).to_string(), "CONFLICT");
+        }
         return match validate(project).first() {
             Some(issue) => refused(issue.to_string(), "EDITED_INVALID"),
             None => Ok(Some(unrefused)),
