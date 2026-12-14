@@ -9,7 +9,7 @@
 //! Video decodes in software, or on VideoToolbox on macOS when asked ([`Hardware`]), with a
 //! fallback to software wherever VideoToolbox cannot decode.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ffmpeg::util::error::EAGAIN;
 use ffmpeg_next as ffmpeg;
@@ -135,6 +135,7 @@ pub struct VideoFrame {
 
 /// Decodes one video stream of a file.
 pub struct VideoDecoder {
+    path: PathBuf,
     input: ffmpeg::format::context::Input,
     stream: usize,
     /// FFmpeg's threaded software decoder.
@@ -149,6 +150,8 @@ pub struct VideoDecoder {
     /// Start of the file in the stream's time base: time 0.
     origin: f64,
     rotation: u32,
+    /// Mirrored left to right before the turn: a JPEG's EXIF can ask for it.
+    mirror: bool,
     format: PixelFormat,
     scaler: Option<(
         ffmpeg::format::Pixel,
@@ -198,7 +201,7 @@ impl VideoDecoder {
             .ok_or_else(|| Error::Media(format!("{} has no video", path.display())))?;
         let index = stream.index();
         let time_base = f64::from(stream.time_base());
-        let rotation = crate::probe::rotation(&stream);
+        let orientation = crate::probe::orientation(&stream, path);
         let mut context = ffmpeg::codec::Context::from_parameters(stream.parameters())?;
         let mut threading =
             ffmpeg::codec::threading::Config::kind(ffmpeg::codec::threading::Type::Frame);
@@ -212,6 +215,7 @@ impl VideoDecoder {
         crate::demux::only(&mut input, index);
         let origin = origin(&input) / time_base;
         Ok(VideoDecoder {
+            path: path.to_path_buf(),
             input,
             stream: index,
             software,
@@ -220,7 +224,8 @@ impl VideoDecoder {
             mode: opts.hardware,
             time_base,
             origin,
-            rotation,
+            rotation: orientation.rotation,
+            mirror: orientation.mirror,
             format: opts.format,
             scaler: None,
             ahead: None,
@@ -398,8 +403,10 @@ impl VideoDecoder {
         // A seek can fail on a file without an index; reading from the start then still works.
         // Time 0 is always the start of the file: in MPEG-TS, a seek to its timestamp can land
         // after the first keyframe.
-        if target <= 0.0 || self.input.seek(ts, ..ts).is_err() {
-            self.input.seek(i64::MIN, ..)?;
+        if (target <= 0.0 || self.input.seek(ts, ..ts).is_err())
+            && self.input.seek(i64::MIN, ..).is_err()
+        {
+            self.reopen_file()?;
         }
         if self.on_hardware {
             self.reopen_hardware();
@@ -412,6 +419,16 @@ impl VideoDecoder {
         self.decoded = None;
         self.sent_eof = false;
         self.done = false;
+        Ok(())
+    }
+
+    /// Opens the file again, at its start, for a demuxer that cannot seek back to it. A JPEG's
+    /// (`jpeg_pipe`) cannot seek at all before it has read a packet, nor after a seek to a later
+    /// time failed (#99).
+    fn reopen_file(&mut self) -> Result<(), Error> {
+        let mut input = ffmpeg::format::input(&self.path)?;
+        crate::demux::only(&mut input, self.stream);
+        self.input = input;
         Ok(())
     }
 
@@ -632,12 +649,15 @@ impl VideoDecoder {
         let mut planes = Vec::new();
         let mut size = (w, h);
         for (index, (pw, ph, bpp)) in plane_sizes(self.format, w, h).into_iter().enumerate() {
-            let packed = pack(
+            let mut packed = pack(
                 out.data(index),
                 out.stride(index),
                 pw as usize * bpp,
                 ph as usize,
             );
+            if self.mirror {
+                mirror(&mut packed, pw as usize, bpp);
+            }
             let (data, rw) = match self.rotation {
                 0 => (packed, pw as usize),
                 degrees => {
@@ -758,6 +778,18 @@ fn pack(data: &[u8], stride: usize, row: usize, rows: usize) -> Vec<u8> {
         out.extend_from_slice(&data[r * stride..r * stride + row]);
     }
     out
+}
+
+/// Mirrors a packed picture `w` elements of `bpp` bytes wide left to right, in place.
+fn mirror(data: &mut [u8], w: usize, bpp: usize) {
+    for row in data.chunks_exact_mut(w * bpp) {
+        for x in 0..w / 2 {
+            let (left, right) = (x * bpp, (w - 1 - x) * bpp);
+            for b in 0..bpp {
+                row.swap(left + b, right + b);
+            }
+        }
+    }
 }
 
 /// Turns a packed picture of `w`×`h` elements of `bpp` bytes counterclockwise by `degrees`

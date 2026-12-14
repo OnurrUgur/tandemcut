@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::Error;
+use crate::exif::Orientation;
 
 /// What a file is, as an asset of a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +141,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
                 let decoder = ffmpeg::codec::Context::from_parameters(params)?
                     .decoder()
                     .video()?;
-                info.rotation = rotation(&stream);
+                info.rotation = orientation(&stream, path).rotation;
                 let (w, h) = (decoder.width(), decoder.height());
                 let (w, h) = if info.rotation % 180 == 90 {
                     (h, w)
@@ -238,9 +239,25 @@ fn rate(r: ffmpeg::Rational) -> Option<f64> {
         .then(|| f64::from(r.numerator()) / f64::from(r.denominator()))
 }
 
+/// How the video stream of the file at `path` is turned, and mirrored, for display: the
+/// stream's own rotation, or for a JPEG with none, the orientation in its EXIF data (#99).
+pub(crate) fn orientation(stream: &ffmpeg::format::stream::Stream, path: &Path) -> Orientation {
+    let rotation = rotation(stream);
+    if rotation == 0
+        && stream.parameters().id() == ffmpeg::codec::Id::MJPEG
+        && let Some(found) = crate::exif::jpeg_orientation(path)
+    {
+        return found;
+    }
+    Orientation {
+        rotation,
+        mirror: false,
+    }
+}
+
 /// The display rotation of a video stream, counterclockwise in degrees, rounded to a quarter turn:
 /// from the display matrix, or from the `rotate` tag older files carry (clockwise there).
-pub(crate) fn rotation(stream: &ffmpeg::format::stream::Stream) -> u32 {
+fn rotation(stream: &ffmpeg::format::stream::Stream) -> u32 {
     let from_matrix = stream.side_data().find_map(|sd| {
         if sd.kind() != ffmpeg::codec::packet::side_data::Type::DisplayMatrix {
             return None;
@@ -282,7 +299,7 @@ pub struct Probed {
 }
 
 /// Bumped when [`MediaInfo`] or how it is read changes, so old cache entries are not used.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 /// [`probe`], cached in `<cache dir>/tandemcut/probe/` by the file's path, size and modification
 /// time. `TANDEMCUT_CACHE_DIR` replaces `<cache dir>/tandemcut`. A cache that cannot be read or

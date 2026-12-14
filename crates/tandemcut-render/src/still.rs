@@ -311,6 +311,66 @@ mod tests {
         picture.planes[0].data[y * picture.planes[0].stride + x]
     }
 
+    /// A 320 × 180 project at 30 fps on black showing the picture at `path` for 3 s, fitted:
+    /// 270 × 180 in the middle for the 3:2 JPEG fixtures.
+    fn image(path: &Path) -> Project {
+        serde_json::from_value(json!({
+            "tandemcut": "0.1",
+            "rev": 0,
+            "head": "0000000000000000",
+            "settings": {"width": 320, "height": 180, "fps": 30.0, "background": "#000000"},
+            "assets": [{"id": "a_img", "kind": "image", "path": path.to_str().unwrap()}],
+            "tracks": [{"id": "t_v", "kind": "video", "clips": [
+                {"id": "c_1", "asset": "a_img", "start": 0, "duration": 3.0}
+            ]}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_jpeg_shows_upright_at_any_time_of_its_clip() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tandemcut-media/tests/fixtures");
+        // Red, green, blue and white quarters (top left, top right, bottom left, bottom right),
+        // so their lumas go up in the order blue, red, green, white.
+        for name in ["baseline.jpg", "progressive.jpg", "exif-6.jpg"] {
+            let p = image(&fixtures.join(name));
+            for at in [0.0, 1.0, 2.5] {
+                let picture = still(&p, Path::new("/"), at, None).unwrap().picture;
+                let [red, green, blue, white] = [(92, 45), (227, 45), (92, 135), (227, 135)]
+                    .map(|(x, y)| luma_at(&picture, x, y));
+                assert!(
+                    blue < red && red < green && green < white,
+                    "{name} at {at}: red {red}, green {green}, blue {blue}, white {white}"
+                );
+                assert!(
+                    luma_at(&picture, 10, 90) < 20,
+                    "{name} at {at}: the bar beside it"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_that_does_not_decode_names_its_file() {
+        let dir =
+            std::env::temp_dir().join(format!("tandemcut-still-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("notes.jpg");
+        std::fs::write(&text, "not a picture\n".repeat(200)).unwrap();
+        let missing = dir.join("missing.jpg");
+        for path in [&text, &missing] {
+            let error = still(&image(path), Path::new("/"), 1.0, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(&format!("the image {}: ", path.display())),
+                "{error}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_time_shows_the_frame_it_falls_on() {
         let p = captions(&[(0.5, 1.0, "Merhaba")]);

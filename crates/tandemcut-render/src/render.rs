@@ -293,6 +293,34 @@ struct Shown {
     start: f64,
     source_in: f64,
     framing: Framing,
+    /// A still picture: it decodes to one frame, so none is an error.
+    image: bool,
+}
+
+impl Shown {
+    /// `error` with the file it is about, as `the image /x.jpg: …` or `the source /x.mp4: …`.
+    fn in_file(&self, error: Error) -> Error {
+        in_file(
+            if self.image {
+                "the image"
+            } else {
+                "the source"
+            },
+            &self.path,
+            error,
+        )
+    }
+
+    /// For a still picture, an error when it gave no frame: the file holds no picture FFmpeg
+    /// can decode.
+    fn check_some(&self, frame: Option<VideoFrame>) -> Result<Option<VideoFrame>, Error> {
+        match frame {
+            None if self.image => Err(self.in_file(Error::Media(
+                "it holds no picture that can be decoded".to_owned(),
+            ))),
+            frame => Ok(frame),
+        }
+    }
 }
 
 impl Plan {
@@ -411,6 +439,7 @@ fn picture_clips(
         .iter()
         .filter_map(|clip| {
             let asset = project.asset(clip.asset.as_deref()?)?;
+            let image = asset.kind == AssetKind::Image;
             let default = match asset.kind {
                 AssetKind::Video => Framing::Fill,
                 AssetKind::Image => Framing::Fit,
@@ -430,6 +459,7 @@ fn picture_clips(
                     start: clip.start,
                     source_in: clip.source_in.unwrap_or(0.0),
                     framing,
+                    image,
                 },
             ))
         })
@@ -609,8 +639,7 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
             drop(open.take());
             open = Some((
                 shown.path.clone(),
-                VideoDecoder::open(&shown.path, options)
-                    .map_err(|e| in_file("the source", &shown.path, e))?,
+                VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
             ));
         }
         let decoder = &mut open.as_mut().expect("opened above").1;
@@ -618,13 +647,17 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
         let end = source(segment.to - 1) + 1.0 / plan.fps;
         let mut frames = decoder.frames(source(segment.from), end);
         let mut showing: Option<Arc<VideoFrame>> = None;
-        let mut next = frames.next().transpose()?;
+        let mut next = frames
+            .next()
+            .transpose()
+            .map_err(|e| shown.in_file(e))
+            .and_then(|f| shown.check_some(f))?;
         for n in segment.from..segment.to {
             let at = source(n);
             // The last frame that starts by `at`; the first one even if it starts later.
             while let Some(frame) = next.take_if(|f| showing.is_none() || f.pts <= at + SAME_TIME) {
                 showing = Some(Arc::new(frame));
-                next = frames.next().transpose()?;
+                next = frames.next().transpose().map_err(|e| shown.in_file(e))?;
             }
             let picture = match &showing {
                 Some(frame) => Picture::Frame(Arc::clone(frame), shown.framing),
@@ -672,17 +705,17 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
                     drop(open.take());
                     open = Some((
                         shown.path.clone(),
-                        VideoDecoder::open(&shown.path, options)
-                            .map_err(|e| in_file("the source", &shown.path, e))?,
+                        VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
                     ));
                 }
                 let decoder = &mut open.as_mut().expect("opened above").1;
                 let at = (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
-                match decoder
+                let frame = decoder
                     .frames(at + SAME_TIME, f64::INFINITY)
                     .next()
-                    .transpose()?
-                {
+                    .transpose()
+                    .map_err(|e| shown.in_file(e))?;
+                match shown.check_some(frame)? {
                     Some(frame) => Picture::Frame(Arc::new(frame), shown.framing),
                     None => Picture::Background,
                 }
