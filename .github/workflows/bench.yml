@@ -41,10 +41,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
+      # FFmpeg for tandemcut-media, libass for tandemcut-ass (render links both since #97). Both
+      # versions are part of the cache key, so a cached build never links an older library.
       - id: ffmpeg
         run: |
-          brew install ffmpeg pkg-config
+          brew install ffmpeg pkg-config libass
           echo "version=$(pkg-config --modversion libavcodec)" >> "$GITHUB_OUTPUT"
+          echo "libass=$(pkg-config --modversion libass)" >> "$GITHUB_OUTPUT"
       # A release build of its own; the generated source video stays out of the cache.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -54,8 +57,8 @@ jobs:
             ~/.cargo/git/db
             target
             !target/bench-media
-          key: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-
+          key: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-libass-${{ steps.ffmpeg.outputs.libass }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-libass-${{ steps.ffmpeg.outputs.libass }}-
       # The runner is a virtual Mac: H.264 decodes in software there (#86), so its numbers
       # differ from a real Mac's. The script sees that and uses D10's 500 MB limit; on a real
       # Mac it uses #12's 300 MB (see bench/README.md).
