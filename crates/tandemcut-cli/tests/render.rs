@@ -152,9 +152,11 @@ fn a_failed_render_leaves_no_mp4_and_says_why() {
     assert_eq!(job["rev"], 4);
     assert!(job["error"].as_str().unwrap().contains("gone.mp4"));
     assert!(job["ended_at"].is_string());
+    // The current folder, as the binary reads it: on macOS the temp folder sits behind a link.
+    let here = p.0.canonicalize().unwrap();
     assert_eq!(
         job["output"].as_str().unwrap(),
-        p.0.join("film.mp4").to_str().unwrap()
+        here.join("film.mp4").to_str().unwrap()
     );
 
     // Its lock is gone: the next render is not turned away.
