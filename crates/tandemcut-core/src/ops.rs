@@ -670,28 +670,17 @@ fn apply_patch(root: &mut Value, patch: &[Value], checks: Checks) -> R<Op> {
     let mut after = root.clone();
     json_patch::patch(&mut after, &parsed)
         .map_err(|e| OpError::new("BAD_ARGS", format!("the patch does not apply: {e}")))?;
-    if checks.locks {
-        let tracks = |v: &Value| -> Vec<Value> {
-            v.get("tracks")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        };
-        let (old, new) = (tracks(root), tracks(&after));
-        for track in &old {
-            let id = track.get("id");
-            let locked = |t: &Value| t.get("locked") == Some(&Value::Bool(true));
-            let now = new.iter().find(|t| t.get("id") == id);
-            if locked(track) && now.is_none_or(|n| locked(n) && n != track) {
-                return Err(OpError::new(
-                    "TRACK_LOCKED",
-                    format!(
-                        "track {} is locked; unlock it to change it",
-                        id.and_then(Value::as_str).unwrap_or("?")
-                    ),
-                ));
-            }
-        }
+    if checks.locks
+        && let Some(change) = locked_track_change(root, &after)
+    {
+        return Err(OpError::new(
+            "TRACK_LOCKED",
+            format!(
+                "track {} is locked; unlock it to change it ({})",
+                change.track,
+                change.fields.join(", ")
+            ),
+        ));
     }
     let inverse = json_patch::diff(&after, root);
     *root = after;
@@ -700,6 +689,100 @@ fn apply_patch(root: &mut Value, patch: &[Value], checks: Checks) -> R<Op> {
     Ok(Op::Patch {
         patch: inverse.as_array().cloned().unwrap_or_default(),
     })
+}
+
+/// A change to a track that is locked before and after it: the track's ID and what changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LockedChange {
+    pub track: String,
+    /// What changed, as paths within the track like `clips.c_3.out` (at most five), or
+    /// `removed` for the whole track.
+    pub fields: Vec<String>,
+}
+
+/// The first track that is locked in `before` and changed in `after` while still locked there
+/// (rule 5 of the project format). Locking or unlocking is not a change of a locked track, so a
+/// track unlocked and changed in one step is not one, as with `set_track` then an edit in one
+/// `apply`. Clips and captions live inside their track, so a clip moved onto or off a locked
+/// track changes it.
+pub(crate) fn locked_track_change(before: &Value, after: &Value) -> Option<LockedChange> {
+    let tracks = |v: &Value| -> Vec<Value> {
+        v.get("tracks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let locked = |t: &Value| t.get("locked") == Some(&Value::Bool(true));
+    let new = tracks(after);
+    for track in tracks(before).iter().filter(|t| locked(t)) {
+        let id = track.get("id");
+        let name = id.and_then(Value::as_str).unwrap_or("?").to_owned();
+        match new.iter().find(|t| t.get("id") == id) {
+            None => {
+                return Some(LockedChange {
+                    track: name,
+                    fields: vec!["removed".to_owned()],
+                });
+            }
+            Some(now) if locked(now) && now != track => {
+                let mut fields: Vec<String> = Vec::new();
+                for op in json_patch::diff(track, now).iter() {
+                    let path = named_path(track, now, &op_path(op));
+                    if !fields.contains(&path) {
+                        fields.push(path);
+                    }
+                }
+                let more = fields.len().saturating_sub(5);
+                fields.truncate(5);
+                if more > 0 {
+                    fields.push(format!("{more} more"));
+                }
+                return Some(LockedChange {
+                    track: name,
+                    fields,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
+/// The JSON Pointer a patch operation changes.
+fn op_path(op: &json_patch::PatchOperation) -> String {
+    serde_json::to_value(op)
+        .ok()
+        .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A JSON Pointer within a track as a dotted path, with an array index replaced by the `id` of
+/// the thing at that place (`/clips/2/out` becomes `clips.c_3.out`).
+fn named_path(before: &Value, after: &Value, pointer: &str) -> String {
+    let mut parts = Vec::new();
+    let (mut old, mut new) = (Some(before), Some(after));
+    for raw in pointer.split('/').skip(1) {
+        let part = raw.replace("~1", "/").replace("~0", "~");
+        fn step<'a>(v: Option<&'a Value>, part: &str) -> Option<&'a Value> {
+            match v? {
+                Value::Array(items) => items.get(part.parse::<usize>().ok()?),
+                Value::Object(map) => map.get(part),
+                _ => None,
+            }
+        }
+        let (o, n) = (step(old, &part), step(new, &part));
+        let id = [o, n]
+            .into_iter()
+            .flatten()
+            .find_map(|v| v.get("id").and_then(Value::as_str));
+        let is_index = matches!(old.or(new), Some(Value::Array(_)));
+        parts.push(match id {
+            Some(id) if is_index => id.to_owned(),
+            _ => part.clone(),
+        });
+        (old, new) = (o, n);
+    }
+    parts.join(".")
 }
 
 /// The values an operation depends on, read from the project before it is applied, as

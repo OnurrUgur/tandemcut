@@ -762,6 +762,9 @@ impl Session {
                     return Err(ApplyError::EditedInvalid(issues));
                 }
                 let (before, after) = (content(last), content(current));
+                if let Some(change) = ops::locked_track_change(&before, &after) {
+                    return Err(locked_edit(&change));
+                }
                 let patch = json_patch::diff(&before, &after);
                 let inverse = json_patch::diff(&after, &before);
                 (
@@ -1068,9 +1071,15 @@ pub fn unlogged_edit(path: &Path, project: &Project) -> std::io::Result<Option<H
         Some(last) => new_issues(last, project),
         None => validate(project),
     };
+    let locked = last
+        .as_ref()
+        .and_then(|last| ops::locked_track_change(&content(last), &content(project)));
     Ok(Some(HandEdit {
         since: project.rev,
-        problem: issues.first().map(ToString::to_string),
+        problem: issues
+            .first()
+            .map(ToString::to_string)
+            .or_else(|| locked.as_ref().map(locked_edit_message)),
     }))
 }
 
@@ -1405,6 +1414,25 @@ fn rejected(op_index: usize, op: &str, error: OpError) -> ApplyError {
         op: op.to_owned(),
         error,
     }
+}
+
+/// A direct edit that changes a locked track is refused like a command would be (exit 4), and
+/// the file keeps the edit so the person can fix or undo it (#104).
+fn locked_edit(change: &ops::LockedChange) -> ApplyError {
+    ApplyError::Rejected {
+        op_index: 0,
+        op: EXTERNAL_EDIT.to_owned(),
+        error: OpError::new("TRACK_LOCKED", locked_edit_message(change)),
+    }
+}
+
+fn locked_edit_message(change: &ops::LockedChange) -> String {
+    format!(
+        "the file was edited directly and changes locked track {} ({}); take that part of the \
+         edit out of the file, or unlock the track in the same edit, then try again",
+        change.track,
+        change.fields.join(", ")
+    )
 }
 
 /// What a direct edit is compared on: the project without `rev` and `head`.

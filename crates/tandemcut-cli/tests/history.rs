@@ -279,6 +279,49 @@ fn an_invalid_hand_edit_exits_with_2() {
     ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
 }
 
+/// A hand edit of a locked track exits with 4 at the next command, names the track and what
+/// changed, logs nothing and leaves the file as it is; unlocking by hand still works (#104).
+#[test]
+fn a_hand_edit_of_a_locked_track_exits_with_4() {
+    let dir = Scratch::project("hand-edit-locked");
+    let file = dir.0.join("film.tandem.json");
+    ok(&dir.0, &["track", "set", "t_1", "--locked", "true"]);
+    let before = std::fs::read_to_string(&file).unwrap();
+    let edited = before.replace("\"Main\"", "\"Interview\"");
+    assert_ne!(edited, before);
+    std::fs::write(&file, &edited).unwrap();
+
+    let logged = log_without_times(&dir.0);
+    let out = tandemcut(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the file was edited directly and changes locked track t_1 (name)"),
+        "{}",
+        stderr(&out)
+    );
+    let json = json_out(&tandemcut(
+        &dir.0,
+        &["marker", "add", "--at", "1", "--label", "intro", "--json"],
+    ));
+    assert_eq!(json["error"]["code"], "TRACK_LOCKED");
+    assert_eq!(json["error"]["op"], "external_edit");
+    assert_eq!(log_without_times(&dir.0), logged);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    let summary = ok(&dir.0, &["summary"]);
+    assert!(summary.contains("locked track t_1"), "{summary}");
+
+    // Unlocked in the same edit, the change is taken in.
+    std::fs::write(
+        &file,
+        edited.replace("\"locked\": true", "\"locked\": false"),
+    )
+    .unwrap();
+    ok(&dir.0, &["marker", "add", "--at", "1", "--label", "intro"]);
+    let project: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(project["tracks"][0]["name"], "Interview");
+    assert_eq!(project["tracks"][0]["locked"], false);
+}
+
 /// A hand edit that gives a field the wrong type is an invalid hand edit too: exit 2, not 1.
 #[test]
 fn a_hand_edit_with_a_wrong_type_exits_with_2() {

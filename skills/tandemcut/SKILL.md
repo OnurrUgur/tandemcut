@@ -161,8 +161,10 @@ gives a length of at most 1:00.
   yours, ask the person. `undo --session` never takes back a direct edit. If the person has
   unsaved changes in the app when your edit is logged, the app shows them a conflict.
 - **Never touch a locked track**, with a command or in the file. `summary` marks it `(locked)`,
-  and a command that changes it exits with 4, but a hand edit of the file is not stopped. The
-  person locked it on purpose: leave it, and tell them if your task needs it.
+  and a command that changes it exits with 4. A hand edit that changes it is refused too: the
+  next command exits with 4 and names the track, nothing is logged, and the file keeps the edit
+  until you take that part out again. The person locked it on purpose: leave it, and tell them
+  if your task needs it.
 - **Exit codes:** 0 done, 1 invalid input, 2 the change would make the project invalid, 3 a
   conflict (or a render already running), 4 a locked track, 5 a download or render failed, 6 a
   render was cancelled. Add `--json` to any edit for a result you can parse.
