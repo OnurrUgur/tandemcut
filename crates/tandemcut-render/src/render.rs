@@ -676,12 +676,17 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
 /// render would show them: what [`crate::still`] is made of. Each is found by a seek to the
 /// source frame showing at its time, where [`decode`] reads on from the last one; both take the
 /// last frame that starts by that time.
+///
+/// The seeks decode in software, on threads, never on VideoToolbox: VideoToolbox hands out one
+/// frame at a time and copies each frame it passes into memory, so a seek to a frame far after its
+/// keyframe is slower there (#100). H.264 and HEVC decode to the same picture either way, so the
+/// frame is still the render's.
 pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFrame>>, Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
         // On the caller's thread, which waits for this frame alone.
         threads: default_threads(),
-        hardware: Hardware::Ranges,
+        hardware: Hardware::Off,
     };
     let library = plan.subtitles.library()?;
     let mut composer = Composer::new(plan, library.as_ref())?;
