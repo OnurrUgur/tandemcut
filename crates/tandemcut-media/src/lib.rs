@@ -6,6 +6,7 @@
 mod decode;
 mod demux;
 mod encode;
+mod exif;
 mod frame;
 mod jpeg;
 mod log;
