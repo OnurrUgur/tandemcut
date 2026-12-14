@@ -67,6 +67,8 @@ libx265 or OpenH264.
 
 ## Docs
 
+- [docs/agent-guide.md](docs/agent-guide.md): the workflow and rules for an agent cutting a video
+  (also a Claude Code skill: [skills/tandemcut/SKILL.md](skills/tandemcut/SKILL.md))
 - [docs/decisions.md](docs/decisions.md): technical decisions and why (wins over the other docs)
 - [docs/project-format.md](docs/project-format.md): the project file format
 - [docs/v1-plan.md](docs/v1-plan.md): the 12-week plan and milestones
