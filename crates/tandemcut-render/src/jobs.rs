@@ -41,9 +41,20 @@ const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// How many ended jobs are kept.
 pub const KEEP: usize = 20;
 
+/// How long `tandemcut render --detach` waits for its job to write its record before it answers
+/// `queued`.
+pub const START_WAIT: Duration = Duration::from_secs(15);
+
+/// How long a job may go from its snapshot without writing its record before it counts as never
+/// started: its process ended first. The CLI's [`START_WAIT`], and 30 s more.
+pub const NEVER_STARTED: Duration = Duration::from_secs(45);
+
 /// How old a snapshot or cancel file of a job that never wrote its record must be before
 /// [`Jobs`] removes it: no job is still starting after this.
 const ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Why a job counts as never started ([`Found::NeverStarted`]), after "job <id>".
+pub const NEVER_STARTED_ERROR: &str = "never started: its process ended before it wrote its record";
 
 /// The error of a job whose process ended without saying how the render went.
 pub const KILLED: &str = "the render process ended before the render finished (killed or crashed)";
@@ -113,6 +124,18 @@ pub struct Job {
     /// Damaged sources a finished render went on through, one line each (#106).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// A job looked up by ID, whether or not it has written its record yet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Found {
+    /// Its record, as [`Jobs::read`] gives it.
+    Record(Box<Job>),
+    /// Started, with no record yet, for less than [`NEVER_STARTED`]: still starting.
+    Starting(String),
+    /// Started [`NEVER_STARTED`] ago or more and still without a record: its process ended
+    /// before it began. Nothing was rendered.
+    NeverStarted(String),
 }
 
 /// The job folder of one project.
@@ -337,6 +360,14 @@ impl Jobs {
 
     /// Every job's record, oldest first. Unreadable records are left out.
     pub fn list(&self) -> Vec<Job> {
+        self.ids()
+            .iter()
+            .filter_map(|id| self.read(id).ok())
+            .collect()
+    }
+
+    /// The IDs of every job with a record or a snapshot, oldest first.
+    fn ids(&self) -> Vec<String> {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -344,31 +375,51 @@ impl Jobs {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
-                let id = name.strip_suffix(".json")?;
+                let id = name
+                    .strip_suffix(".project.json")
+                    .or_else(|| name.strip_suffix(".json"))?;
                 (!id.contains('.') && !id.starts_with('.')).then(|| id.to_owned())
             })
             .collect();
         ids.sort();
-        ids.iter().filter_map(|id| self.read(id).ok()).collect()
+        ids.dedup();
+        ids
+    }
+
+    /// Job `id`: its record, or, while it has none, whether it is still starting. A record
+    /// written between the two looks is read, so a job that just began is never missing.
+    pub fn find(&self, id: &str) -> std::io::Result<Found> {
+        match self.read(id) {
+            Err(e) if e.kind() == ErrorKind::NotFound => match self.starting_for(id) {
+                Some(waited) if waited >= NEVER_STARTED => Ok(Found::NeverStarted(id.to_owned())),
+                Some(_) => Ok(Found::Starting(id.to_owned())),
+                None => self.read(id).map(|job| Found::Record(Box::new(job))),
+            },
+            read => read.map(|job| Found::Record(Box::new(job))),
+        }
+    }
+
+    /// The newest job, one still starting included; `None` when there is none.
+    pub fn newest(&self) -> Option<Found> {
+        self.ids().iter().rev().find_map(|id| self.find(id).ok())
     }
 
     /// Asks job `id` to stop. Returns its record as it stands; one that has already ended is
     /// left as it is. One whose process is gone is recorded as cancelled here.
     ///
     /// A job whose process has not written its record yet, but whose snapshot is there, is
-    /// asked all the same, so it ends as cancelled when it starts: the answer is then the
-    /// `NotFound` error of a job not yet started (#30).
+    /// asked all the same, so it ends as cancelled when it starts, never started or not: the
+    /// answer is then the `NotFound` error of a job not yet started (#30).
     pub fn cancel(&self, id: &str) -> std::io::Result<Job> {
-        let mut job = match self.read(id) {
-            Ok(job) => job,
-            Err(e) if e.kind() == ErrorKind::NotFound && self.starting(id) => {
+        let mut job = match self.find(id)? {
+            Found::Record(job) => *job,
+            Found::Starting(_) | Found::NeverStarted(_) => {
                 fs::write(self.cancel_file(id), b"")?;
                 return Err(std::io::Error::new(
                     ErrorKind::NotFound,
                     format!("job {id} has not started yet; it is asked to stop when it does"),
                 ));
             }
-            Err(e) => return Err(e),
         };
         if job.state.ended() {
             if job.error.as_deref() == Some(KILLED) {
@@ -802,6 +853,80 @@ mod tests {
         assert!(!jobs.cancel_asked("j9"));
         assert!(!jobs.snapshot("j9").exists());
         assert!(!t.0.join("film.mp4").exists());
+    }
+
+    /// Sets when `file` was last written to `ago` before now.
+    fn written_ago(file: &Path, ago: Duration) {
+        File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(SystemTime::now() - ago)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_job_without_a_record_is_starting_until_the_cutoff() {
+        let t = temp("find");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        assert!(jobs.newest().is_none());
+        jobs.write(&job("j1", State::Done)).unwrap();
+        assert_eq!(
+            jobs.find("j1").unwrap(),
+            Found::Record(Box::new(job("j1", State::Done)))
+        );
+        assert_eq!(jobs.find("j9").unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(jobs.find("../j1").is_err());
+
+        // A newer job still starting is the newest, though `list` has only records.
+        fs::write(jobs.snapshot("j2"), "{}").unwrap();
+        assert_eq!(jobs.find("j2").unwrap(), Found::Starting("j2".into()));
+        assert_eq!(jobs.newest(), Some(Found::Starting("j2".into())));
+        assert_eq!(jobs.list().len(), 1);
+
+        written_ago(&jobs.snapshot("j2"), NEVER_STARTED - Duration::from_secs(2));
+        assert_eq!(jobs.find("j2").unwrap(), Found::Starting("j2".into()));
+        written_ago(&jobs.snapshot("j2"), NEVER_STARTED + Duration::from_secs(1));
+        assert_eq!(jobs.find("j2").unwrap(), Found::NeverStarted("j2".into()));
+        assert_eq!(jobs.newest(), Some(Found::NeverStarted("j2".into())));
+        // It is asked to stop all the same, should it start after all.
+        assert_eq!(jobs.cancel("j2").unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(jobs.cancel_asked("j2"));
+
+        // A running job keeps its snapshot: its record is what counts.
+        jobs.write(&job("j3", State::Done)).unwrap();
+        fs::write(jobs.snapshot("j3"), "{}").unwrap();
+        assert_eq!(
+            jobs.newest(),
+            Some(Found::Record(Box::new(job("j3", State::Done))))
+        );
+    }
+
+    /// A job that writes its record while it is looked up is found, never missing (#135).
+    #[test]
+    fn a_job_that_begins_while_it_is_looked_up_is_found() {
+        let t = temp("find-race");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        fs::create_dir_all(jobs.dir()).unwrap();
+        for i in 0..200 {
+            let id = format!("j{i:03}");
+            fs::write(jobs.snapshot(&id), "{}").unwrap();
+            let writer = {
+                let (jobs, id) = (jobs.clone(), id.clone());
+                std::thread::spawn(move || {
+                    jobs.write(&job(&id, State::Done)).unwrap();
+                    let _ = fs::remove_file(jobs.snapshot(&id));
+                })
+            };
+            loop {
+                match jobs.find(&id) {
+                    Ok(Found::Record(_)) => break,
+                    Ok(Found::Starting(_)) => {}
+                    other => panic!("{id}: {other:?}"),
+                }
+            }
+            writer.join().unwrap();
+        }
     }
 
     #[test]
