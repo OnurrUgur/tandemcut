@@ -1,7 +1,7 @@
 //! Single frames of the edit without a render (#18): one frame at a time, or a contact sheet of
 //! frames spread over the timeline, each labelled with its time. An agent looks at these to check
-//! an edit. Each frame is made as the render makes it ([`compose_at`]): the same clip, the same
-//! source frame, the same framing and the same captions.
+//! an edit. Each frame is made as the render makes it ([`compose_at`]): the same clips on every
+//! track, the same source frames, placed and blended the same way, and the same captions.
 
 use std::path::Path;
 use std::sync::Arc;
