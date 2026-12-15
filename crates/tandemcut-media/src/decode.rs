@@ -9,6 +9,7 @@
 //! Video decodes in software, or on VideoToolbox on macOS when asked ([`Hardware`]), with a
 //! fallback to software wherever VideoToolbox cannot decode.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use ffmpeg::util::error::EAGAIN;
@@ -945,7 +946,29 @@ impl AudioBlock {
     }
 }
 
+/// A jump forward in the audio's timestamps longer than this is a gap in the sound, filled with
+/// silence: a recording that was paused, or files joined (#94). Shorter ones are timing jitter.
+const AUDIO_GAP: f64 = 0.01;
+
+/// Sample frames of silence in one block, at most: a gap can last hours.
+const SILENCE_BLOCK: usize = 8192;
+
+/// What the resampler puts out: packed f32.
+const SAMPLE_FORMAT: ffmpeg::format::Sample =
+    ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
+
+/// Sound decoded and ready to hand out, in order.
+enum Pending {
+    /// Interleaved stereo samples.
+    Samples(Vec<f32>),
+    /// This many sample frames of silence, for a gap in the timestamps.
+    Silence(usize),
+}
+
 /// Decodes the first audio stream of a file, resampled to stereo f32 at a chosen rate.
+///
+/// The blocks run on without a break from the first one's start, as the mixer reads them: where
+/// the file's timestamps jump forward, the decoder hands out silence for the time between.
 pub struct AudioDecoder {
     input: ffmpeg::format::context::Input,
     stream: usize,
@@ -958,8 +981,13 @@ pub struct AudioDecoder {
     mono: bool,
     /// Time of the next sample handed out, once known.
     next_start: Option<f64>,
-    /// Sample frames to drop before handing out, after a seek.
+    /// Sample frames to drop before handing out, after a seek. A gap in the timestamps counts
+    /// as its length in sample frames.
     skip: usize,
+    /// Source time just after the last decoded frame, to find gaps in the timestamps.
+    frame_end: Option<f64>,
+    /// Sound ready to hand out, before decoding more.
+    pending: VecDeque<Pending>,
     /// The seek target, until the first block after the seek is known.
     seek_to: Option<f64>,
     /// How far before the target the file was sought, in seconds; `None` after a seek to the
@@ -998,6 +1026,8 @@ impl AudioDecoder {
             mono: false,
             next_start: None,
             skip: 0,
+            frame_end: None,
+            pending: VecDeque::new(),
             seek_to: Some(0.0),
             back: None,
             land_late: false,
@@ -1048,6 +1078,8 @@ impl AudioDecoder {
         self.resampler = None;
         self.next_start = None;
         self.skip = 0;
+        self.frame_end = None;
+        self.pending.clear();
         self.sent_eof = false;
         self.flushed = false;
         Ok(())
@@ -1070,19 +1102,18 @@ impl AudioDecoder {
     /// The next block, or `None` at the end of the audio.
     pub fn next_block(&mut self) -> Result<Option<AudioBlock>, Error> {
         loop {
+            if let Some(block) = self.take_pending() {
+                return Ok(Some(block));
+            }
             let mut frame = ffmpeg::frame::Audio::empty();
             match self.decoder.receive_frame(&mut frame) {
-                Ok(()) => {
-                    if let Some(block) = self.resample(Some(&mut frame))? {
-                        return Ok(Some(block));
-                    }
-                }
+                Ok(()) => self.resample(&mut frame)?,
                 Err(ffmpeg::Error::Eof) => {
                     if self.flushed || self.resampler.is_none() {
                         return Ok(None);
                     }
                     self.flushed = true;
-                    return self.resample(None);
+                    self.flush_resampler()?;
                 }
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {
                     self.feed()?;
@@ -1117,64 +1148,92 @@ impl AudioDecoder {
         }
     }
 
-    /// Resamples a decoded frame (or what the resampler still holds, with `None`) into a block,
-    /// dropping the samples before a seek target. `None` when nothing is left to hand out yet.
-    fn resample(
-        &mut self,
-        frame: Option<&mut ffmpeg::frame::Audio>,
-    ) -> Result<Option<AudioBlock>, Error> {
-        let target = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
-        let out = match frame {
-            Some(frame) => {
-                let start = frame.timestamp().or(frame.pts()).unwrap_or(0) as f64 * self.time_base
-                    - self.origin;
-                if self.next_start.is_none() && self.landed_late(start)? {
-                    return Ok(None);
+    /// The next block of what is ready to hand out, if anything is.
+    fn take_pending(&mut self) -> Option<AudioBlock> {
+        let samples = match self.pending.pop_front()? {
+            Pending::Samples(samples) => samples,
+            Pending::Silence(frames) => {
+                let now = frames.min(SILENCE_BLOCK);
+                if frames > now {
+                    self.pending.push_front(Pending::Silence(frames - now));
                 }
-                if frame.channel_layout().is_empty() {
-                    frame.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(
-                        frame.channels(),
-                    )));
-                }
-                if self.resampler.is_none() {
-                    // Mono stays mono here and is copied to both sides below, at full level as
-                    // editors play it; FFmpeg's own upmix would lower it by 3 dB.
-                    self.mono = frame.channels() == 1;
-                    self.resampler = Some(ffmpeg::software::resampling::Context::get(
-                        frame.format(),
-                        frame.channel_layout(),
-                        frame.rate(),
-                        target,
-                        self.layout(),
-                        self.rate,
-                    )?);
-                }
-                if self.next_start.is_none() {
-                    let seek_to = self.seek_to.take().unwrap_or(start);
-                    self.skip =
-                        ((seek_to - start) * f64::from(self.rate)).round().max(0.0) as usize;
-                    self.next_start = Some(seek_to.max(start));
-                }
-                let layout = self.layout();
-                let resampler = self.resampler.as_mut().expect("set above");
-                // Room for the samples the rate change adds, and what the resampler holds back.
-                let room = (frame.samples() as u64 * u64::from(self.rate)
-                    / u64::from(frame.rate().max(1))) as usize
-                    + 256;
-                let mut out = ffmpeg::frame::Audio::new(target, room, layout);
-                resampler.run(frame, &mut out)?;
-                out
-            }
-            None => {
-                let layout = self.layout();
-                let Some(resampler) = self.resampler.as_mut() else {
-                    return Ok(None);
-                };
-                let mut out = ffmpeg::frame::Audio::new(target, 4096, layout);
-                resampler.flush(&mut out)?;
-                out
+                vec![0.0; now * 2]
             }
         };
+        let start = self.next_start.unwrap_or(0.0);
+        self.next_start = Some(start + (samples.len() / 2) as f64 / f64::from(self.rate));
+        Some(AudioBlock { start, samples })
+    }
+
+    /// Resamples a decoded frame into what is ready to hand out, dropping the samples before a
+    /// seek target. After a jump in the timestamps, silence for the gap comes first.
+    fn resample(&mut self, frame: &mut ffmpeg::frame::Audio) -> Result<(), Error> {
+        let start =
+            frame.timestamp().or(frame.pts()).unwrap_or(0) as f64 * self.time_base - self.origin;
+        if self.next_start.is_none() && self.landed_late(start)? {
+            return Ok(());
+        }
+        if let Some(end) = self.frame_end
+            && start > end + AUDIO_GAP
+        {
+            // What the resampler holds back belongs before the gap. The gap is counted by time,
+            // so a seek into it or past it lands on the right sample (#94).
+            self.flush_resampler()?;
+            let gap = ((start - end) * f64::from(self.rate)).round() as usize;
+            let skipped = self.skip.min(gap);
+            self.skip -= skipped;
+            if gap > skipped {
+                self.pending.push_back(Pending::Silence(gap - skipped));
+            }
+        }
+        self.frame_end = Some(start + frame.samples() as f64 / f64::from(frame.rate().max(1)));
+        if frame.channel_layout().is_empty() {
+            frame.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(frame.channels())));
+        }
+        if self.resampler.is_none() {
+            // Mono stays mono here and is copied to both sides below, at full level as editors
+            // play it; FFmpeg's own upmix would lower it by 3 dB.
+            self.mono = frame.channels() == 1;
+            self.resampler = Some(ffmpeg::software::resampling::Context::get(
+                frame.format(),
+                frame.channel_layout(),
+                frame.rate(),
+                SAMPLE_FORMAT,
+                self.layout(),
+                self.rate,
+            )?);
+        }
+        if self.next_start.is_none() {
+            let seek_to = self.seek_to.take().unwrap_or(start);
+            self.skip = ((seek_to - start) * f64::from(self.rate)).round().max(0.0) as usize;
+            self.next_start = Some(seek_to.max(start));
+        }
+        let layout = self.layout();
+        let resampler = self.resampler.as_mut().expect("set above");
+        // Room for the samples the rate change adds, and what the resampler holds back.
+        let room = (frame.samples() as u64 * u64::from(self.rate) / u64::from(frame.rate().max(1)))
+            as usize
+            + 256;
+        let mut out = ffmpeg::frame::Audio::new(SAMPLE_FORMAT, room, layout);
+        resampler.run(frame, &mut out)?;
+        self.push(&out);
+        Ok(())
+    }
+
+    /// Hands out what the resampler still holds and drops it, so the next frame starts a new one.
+    fn flush_resampler(&mut self) -> Result<(), Error> {
+        let layout = self.layout();
+        let Some(mut resampler) = self.resampler.take() else {
+            return Ok(());
+        };
+        let mut out = ffmpeg::frame::Audio::new(SAMPLE_FORMAT, 4096, layout);
+        resampler.flush(&mut out)?;
+        self.push(&out);
+        Ok(())
+    }
+
+    /// Queues resampled sound to hand out, less the sample frames still to skip.
+    fn push(&mut self, out: &ffmpeg::frame::Audio) {
         let count = out.samples();
         let drop = self.skip.min(count);
         self.skip -= drop;
@@ -1189,12 +1248,9 @@ impl AudioDecoder {
                 .flat_map(|&(l, r)| [l, r])
                 .collect()
         };
-        if samples.is_empty() {
-            return Ok(None);
+        if !samples.is_empty() {
+            self.pending.push_back(Pending::Samples(samples));
         }
-        let start = self.next_start.unwrap_or(0.0);
-        self.next_start = Some(start + (samples.len() / 2) as f64 / f64::from(self.rate));
-        Ok(Some(AudioBlock { start, samples }))
     }
 
     /// What the resampler puts out: mono for a mono source, otherwise stereo.

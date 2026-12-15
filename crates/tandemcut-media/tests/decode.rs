@@ -722,6 +722,107 @@ fn an_audio_seek_that_lands_late_steps_back() {
     seeks_land_on_the_sample(true);
 }
 
+/// Where the sound after the jump in `chirp-gap.ts` starts, in sample frames: after the first
+/// second of silence, the first sample that is not.
+fn after_the_gap(through: &[f32]) -> usize {
+    let quiet = through
+        .chunks(2)
+        .position(|lr| lr[0] == 0.0)
+        .expect("the gap is silent");
+    let gap_end = quiet
+        + through[quiet * 2..]
+            .chunks(2)
+            .position(|lr| lr[0] != 0.0)
+            .expect("sound after the gap");
+    assert!(
+        gap_end - quiet > 48_000,
+        "a gap of {} samples",
+        gap_end - quiet
+    );
+    gap_end
+}
+
+/// Seeks `chirp-gap.ts` before, into and after its jump in the timestamps: the sound starts at
+/// the time asked, silence fills the gap, and the sound after it is there at the right time.
+fn seeks_around_a_gap(late: bool) {
+    let Some(dir) = fixtures() else { return };
+    let mut decoder = AudioDecoder::open(&dir.join("chirp-gap.ts"), 48_000).unwrap();
+    let (first, through) = decode_all(&mut decoder);
+    assert_eq!(first, 0.0);
+    // The first part's 4 s, the gap, then the second part's 4 s from 99.93 s.
+    let resumed = after_the_gap(&through);
+    let resumed_at = resumed as f64 / 48_000.0;
+    assert!(
+        (resumed_at - 99.933).abs() < 0.03,
+        "resumed at {resumed_at} s"
+    );
+    let frames = through.len() / 2;
+    assert!(
+        (frames as i64 - (resumed + 4 * 48_000) as i64).abs() <= 2048,
+        "{frames} sample frames"
+    );
+    let times = [
+        0.5, 3.9, 4.02, 4.5, 50.0, 99.0, 99.9, 99.95, 100.0, 100.1, 100.23, 101.5,
+    ];
+    for t in times {
+        if late {
+            decoder.pretend_seek_lands_late();
+        }
+        decoder.seek(t).unwrap();
+        let (start, samples) = decode_all(&mut decoder);
+        assert_eq!(start, t, "the sound after a seek to {t} s");
+        let at = (t * 48_000.0).round() as usize;
+        assert_eq!(
+            samples.len(),
+            through.len() - at * 2,
+            "the sound after a seek to {t} s runs to the end"
+        );
+        // Compared from 2048 samples on, over 2048, with up to 1100 either way: inside the
+        // first part's 4 s.
+        if at + 5200 < 4 * 48_000 {
+            let (lag, error) = alignment(&samples, &through, at);
+            assert!(
+                lag == 0 && error < 0.01,
+                "a seek to {t} s is {lag} samples off (error {error})"
+            );
+        }
+        if at < resumed {
+            // Silent from the end of the first part to the jump, then the second part.
+            let silent_from = at.max(4 * 48_000 + 2048) - at;
+            assert!(
+                samples[silent_from * 2..(resumed - at) * 2]
+                    .iter()
+                    .all(|&s| s == 0.0),
+                "the gap is silent after a seek to {t} s"
+            );
+            let (lag, error) = alignment(&samples[(resumed - at) * 2..], &through, resumed);
+            assert!(
+                lag == 0 && error < 0.01,
+                "after a seek to {t} s, the sound after the gap is {lag} samples off (error {error})"
+            );
+        } else {
+            let (lag, error) = alignment(&samples, &through, at);
+            assert!(
+                lag == 0 && error < 0.01,
+                "a seek to {t} s is {lag} samples off (error {error})"
+            );
+        }
+    }
+}
+
+/// A gap in the timestamps of an MPEG-TS file is silence, and seeks around it land on the
+/// sample (#94).
+#[test]
+fn audio_seeks_around_a_timestamp_gap_land_on_the_sample() {
+    seeks_around_a_gap(false);
+}
+
+/// The same with each seek landing late, after the jump for a target just after it.
+#[test]
+fn an_audio_seek_around_a_timestamp_gap_that_lands_late_steps_back() {
+    seeks_around_a_gap(true);
+}
+
 /// Resident memory of this process in kilobytes, as `ps` reports it on macOS and Linux.
 fn rss_kb() -> u64 {
     let out = Command::new("ps")
