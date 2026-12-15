@@ -245,7 +245,13 @@ fn a_job_ends_its_record_with_the_commands_result() {
         "{job}"
     );
     assert!(job["ended_at"].is_string(), "{job}");
-    assert_eq!(job["project"], dir.join("p.tandem.json").to_str().unwrap());
+    // The record holds the absolute path the command resolved; on macOS the temp folder is
+    // behind a link (/var is /private/var), so compare the two after resolving links.
+    assert_eq!(
+        std::fs::canonicalize(job["project"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(dir.join("p.tandem.json")).unwrap(),
+        "{job}"
+    );
 
     let models = dir.join("cache").join("models");
     std::fs::create_dir_all(&models).unwrap();
