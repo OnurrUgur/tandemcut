@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tandemcut_core::log::{self, Actor};
 use tandemcut_core::ops::{self, Checks, Op};
+use tandemcut_core::session::LOCK_TIMEOUT;
 use tandemcut_core::{
     ActorFilter, ApplyError, Conflict, Project, Selector, Session, read_file, to_canonical_string,
 };
@@ -607,7 +608,7 @@ fn spawn_child(job: &str, path: &Path, extra: &[(&str, String)]) -> std::process
         .env(CHILD_ENV, job)
         .env("TANDEMCUT_TEST_FILE", path)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -647,6 +648,17 @@ fn child() {
             );
             unreachable!("the session ends the process after logging the hand edit");
         }
+        "greedy" => {
+            // Reads the project again and again, keeping the lock 20 ms each time and taking it
+            // again the moment it lets go.
+            let mut s = Session::open(&path, Actor::Cli).unwrap();
+            s.hold_lock_for_tests(Duration::from_millis(20));
+            let stop = path.with_extension("stop");
+            std::fs::write(path.with_extension("ready"), "").unwrap();
+            while !stop.exists() {
+                s.reload().unwrap();
+            }
+        }
         "worker" => {
             let name = std::env::var("TANDEMCUT_TEST_NAME").unwrap();
             let secs: f64 = std::env::var("TANDEMCUT_TEST_SECS")
@@ -666,6 +678,7 @@ fn child() {
 /// `TANDEMCUT_TEST_BROKEN_PRE` names a path to leave out of every `pre`, to break D7 on purpose.
 fn worker(path: &Path, name: &str, time: Duration) {
     let mut s = Session::open(path, Actor::Agent(name.into())).unwrap();
+    both_ready(path, name);
     let broken = std::env::var("TANDEMCUT_TEST_BROKEN_PRE").ok();
     if let Some(broken) = &broken {
         s.drop_pre_for_tests(broken);
@@ -682,8 +695,20 @@ fn worker(path: &Path, name: &str, time: Duration) {
         seed
     };
     let mut reads = String::new();
+    // Past `time`, both go on until the run has an undo and a clash, which a short run under
+    // load can miss by luck, for at most 20 s more. With a broken `pre` nobody undoes, so the
+    // time alone decides. Either worker marks what it saw with a file, as `both_ready` does.
+    let dir = path.parent().unwrap();
+    let (undone, clashed) = (dir.join("seen-undo"), dir.join("seen-clash"));
     let end = Instant::now() + time;
-    while Instant::now() < end {
+    let give_up = end + Duration::from_secs(20);
+    loop {
+        let now = Instant::now();
+        if now >= give_up
+            || (now >= end && (broken.is_some() || (undone.exists() && clashed.exists())))
+        {
+            break;
+        }
         n += 1;
         let base = s.project().rev;
         if rand() % 3 == 0 {
@@ -721,7 +746,12 @@ fn worker(path: &Path, name: &str, time: Duration) {
                 s.redo()
             };
             match result {
-                Ok(_) => undos += 1,
+                Ok(_) => {
+                    undos += 1;
+                    if undos == 1 {
+                        std::fs::write(&undone, "").unwrap();
+                    }
+                }
                 Err(ApplyError::Conflict(_) | ApplyError::NothingToUndo(_)) => {
                     s.reload().unwrap();
                 }
@@ -739,6 +769,9 @@ fn worker(path: &Path, name: &str, time: Duration) {
             }
             Err(ApplyError::Conflict(_)) => {
                 conflicts += 1;
+                if conflicts == 1 {
+                    std::fs::write(&clashed, "").unwrap();
+                }
                 s.reload().unwrap();
             }
             Err(e) => panic!("{name}: {e}"),
@@ -753,6 +786,76 @@ fn worker(path: &Path, name: &str, time: Duration) {
         "applied {applied} conflicts {conflicts} session {} undos {undos}",
         s.id()
     );
+}
+
+/// A writer waiting for the lock gets it soon even while another process takes it again the
+/// moment it lets go, as an editor does that writes and then reads back (#115).
+#[test]
+fn a_waiting_writer_gets_its_turn() {
+    let dir = Scratch::new("turn");
+    let path = dir.example();
+    let mut child = spawn_child("greedy", &path, &[]);
+    let started = Instant::now();
+    while !path.with_extension("ready").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the reader never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let t0 = Instant::now();
+    let mut s = Session::open(&path, Actor::Cli).expect("the lock came free in time");
+    let mut waits = vec![t0.elapsed()];
+    for _ in 0..10 {
+        // Leave the lock to the other process for a while, as an editor between two changes.
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        s.reload().expect("the lock came free in time");
+        waits.push(t0.elapsed());
+    }
+    std::fs::write(path.with_extension("stop"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+    // With the turn file a wait lasts at most one 20 ms read (2 to 25 ms measured); without it
+    // the reader keeps taking the lock back and the waits run to hundreds of ms. A median under
+    // 100 ms, five reads, tells the two apart while a stall in one wait cannot fail the test;
+    // the longest wait only has to stay well inside the 5 s after which a writer gives up.
+    let mut sorted = waits.clone();
+    sorted.sort();
+    let median = sorted[sorted.len() / 2];
+    assert!(
+        median < Duration::from_millis(100),
+        "the median wait for the lock was {median:?}: {waits:?}"
+    );
+    let longest = sorted[sorted.len() - 1];
+    assert!(
+        longest < LOCK_TIMEOUT / 2,
+        "waited {longest:?} for the lock: {waits:?}"
+    );
+}
+
+/// Says this worker is ready and waits for the other one, so the two edit at the same time for
+/// the whole run however long either took to start (#115).
+fn both_ready(path: &Path, name: &str) {
+    let dir = path.parent().unwrap();
+    std::fs::write(dir.join(format!("ready-{name}")), "").unwrap();
+    let started = Instant::now();
+    loop {
+        let ready = std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("ready-"))
+            })
+            .count();
+        if ready == 2 {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the other worker never started"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
@@ -857,10 +960,11 @@ struct Stress {
     stale: Vec<String>,
 }
 
-/// Two worker processes edit one file for `secs` seconds; `extra` goes to both. Checks the log
-/// and the file, then compares each worker's own reading with the state just before its change
-/// was applied. That reading does not come from the session, so a wrong or missing `pre` in an
-/// operation shows up here (#50).
+/// Two worker processes edit one file for `secs` seconds, or longer until one has undone something
+/// and one has clashed (see `worker`); `extra` goes to both. Checks the log and the file, then
+/// compares each worker's own reading with the state just before its change was applied. That
+/// reading does not come from the session, so a wrong or missing `pre` in an operation shows up
+/// here (#50).
 fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
     let dir = Scratch::new(name);
     let path = dir.example();
@@ -878,14 +982,25 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
             if *name == "two" {
                 env.push(("TANDEMCUT_TEST_UNDO", "1".to_owned()));
             }
-            spawn_child("worker", &path, &env)
+            (*name, spawn_child("worker", &path, &env))
         })
         .collect();
     let mut tallies = Vec::new();
     let mut reads: std::collections::HashMap<u64, (String, Value)> = Default::default();
-    for child in children {
+    for (worker, child) in children {
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "a worker failed");
+        // A killed worker prints nothing, so name it and say how it ended.
+        assert!(
+            out.status.success(),
+            "worker {worker} ({}) failed: {}\n{}",
+            if worker == "two" {
+                "the undoer"
+            } else {
+                "the editor"
+            },
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         let text = String::from_utf8(out.stdout).unwrap();
         // libtest may print its own text on the same line, so look for our lines anywhere.
         let mut rest = text.as_str();

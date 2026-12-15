@@ -58,6 +58,15 @@ As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFm
 
 **Why.** One renderer for preview and export, so what you see is what you get. Metal on macOS, Vulkan and DirectX 12 later.
 
+**The CPU reference and its blend rule (#22, 2026-12-15).** The CPU render composes every video track and stays the reference the wgpu path is tested against: same frames to PSNR ≥ 40 dB. The rule both follow, exactly (formulas in `crates/tandemcut-render/src/compose.rs`):
+
+- **Colour.** Blend in gamma-encoded BT.709 Y'CbCr, limited range: the output's own code values, as floats. That is the same as blending in gamma-encoded R'G'B' (one is an affine map of the other), sample by sample: with 4:2:0, chroma blends with the alpha at the block's centre. Not linear light: it is what editors do by default and what libass does for our captions, and it needs no transfer functions or wide intermediates, so two paths can follow it closely. Video comes as NV12 in limited range (FFmpeg turns a full-range source into it when it decodes; the source's matrix is used as it is, as before). Images come as full-range RGBA, keep their alpha, and are turned into Y'CbCr with the BT.709 matrix after sampling.
+- **Where and how.** Luma at each pixel's centre, chroma at the centre of each 2 × 2 block, each from its own bilinear sample, clamped to the edge (images premultiplied before filtering). Placement: framing, then `scale` about the centre, `rotation` clockwise, centre at `x`, `y`. A layer's edge ramps over one sample, centred on the edge.
+- **Chroma siting.** For now chroma is taken as sited at the centre of its 2 × 2 block, in every source and in the output. H.264 and HEVC sources are usually left-sited, so a transformed layer's chroma lands a quarter pixel off; the GPU path must do the same, on purpose. Honouring the source's chroma location can come later, in both paths at once.
+- **Blend.** Premultiplied "over", first video track at the bottom, on the background colour; round to the nearest code value, clamp to 0 to 255. Captions go on top. The CPU path works in `f32` planes, as a GPU does, so a value within about 10⁻⁵ of an exact .5 tie may round either way. An image is made ready once while it shows: premultiplied Y'CbCr as 16-bit fixed point in steps of 1/256 of a code value, and its alpha exactly (8 bytes a texel, 98 MB for a 12-megapixel photo), so where an image shows a value within 1/512 of a tie may round either way. Neither path needs to match the other there.
+- **Memory and speed (2026-12-15, #136 review).** An image made ready is kept only while it shows, once for the same pixels however many tracks show them, and let go on the first frame that composes no layers. A layer that is not turned (or turned a half turn) has its bilinear taps, weights and edge coverage worked out per output column and per row once for its geometry, not at every sample; a frame's rows are split into up to `min(4, cores / 2)` bands (D10), so compose adds up to that many threads less one, on top of the decode and encode stages', each at the render's priority. An image track that no layer shows lets its decoded image go at once; a video track keeps its decoder, which is smaller. Neither changes a bit of the output, which tests check against the rule computed sample by sample.
+- **Fast path.** A frame whose only layer is a video clip with no transform and opacity 1 is scaled in NV12 by swscale and not blended, as before #22, only when swscale puts the picture exactly where the rule does: the frame is already the output's size, or the part shown and where it lands come out whole and even with no rounding (1280 × 720 or 3840 × 2160 on 1920 × 1080). So a single-track render of those is unchanged. Any other lone frame (a phone clip held upright, 4:3 filled into 16:9, an odd size) is composed, because swscale's even-pixel rounding would shift it by up to a few pixels, and the picture would jump when a logo comes in. A frame that switches between the two paths still keeps its place, but its scaling filter changes (bicubic in swscale, bilinear here: about 44 dB apart); at the output's own size both paths give the same picture. Tracks under a `fill` video with no transform and opacity 1 are not decoded there.
+
 ## D4. libass for text and subtitles
 
 **Decision.** libass 0.17.5 (ISC) draws subtitles and text layers. We write our own small `bindgen` bindings: the only Rust crate (`libass` 0.2) was last released in 2020.
@@ -119,14 +128,17 @@ How preview works:
 
 The product rule: **nobody's work is silently overwritten; a conflict is visible.** The first draft ("if `rev` moved, re-read and re-apply") breaks that rule: it replays an edit that was computed against a clip the other side just changed.
 
-**Decision.** Three files next to each other:
+**Decision.** These files next to each other:
 
 | File | What it is |
 |---|---|
 | `film.tandem.json` | Current state. People and agents read it. Holds `rev` and a content hash of the last logged state. |
 | `film.tandem.log.jsonl` | Append-only history, one operation per line. Written in the same step as the JSON. |
-| `.film.tandem.lock` | OS lock held during one read-check-write. |
+| `.film.tandem.lock` | OS lock held during one read-check-write. A writer gives up after waiting 5 s. |
+| `.film.tandem.turn` | OS lock held by the writer waiting for `.film.tandem.lock`, until it has it. A writer takes it before the lock, so one that just let go of the lock cannot take it straight back while another waits (#115). |
 | `.film.tandem.last` | Copy of the last logged state, written with every change. A direct edit is diffed against it (#25). |
+
+A writer suspended while it waits for the lock (Ctrl-Z, a debugger) keeps holding the turn, so until it resumes every other current editor gives up after 5 s with `LOCK_TIMEOUT` (an older binary, which takes no turn, still gets through). This is narrow, and accepted.
 
 One operation in the log:
 
@@ -173,6 +185,7 @@ Rules:
 
 - Bounded queues of a few frames at every stage. Nothing holds the whole video.
 - Render threads run at a low priority (macOS QoS "utility") with a capped thread count.
+  - Compositing layers (#22) splits a frame's rows over up to `min(4, cores / 2)` bands: the composing thread takes one, and helper threads, at the same priority, take the rest. A frame under 65,536 pixels is not split.
 - Hardware encoder (VideoToolbox) so the CPU stays free.
 - A benchmark in CI records peak memory (RSS) for a 10-minute 1080p project. Target: **under 500 MB**, about the same for 60 minutes.
 

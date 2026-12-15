@@ -12,7 +12,7 @@ use rmcp::model::{CallToolResult, ContentBlock, ProgressNotificationParam, Progr
 use rmcp::service::{Peer, RoleServer};
 use rmcp::task_manager::{TaskContext, TaskExit};
 use serde_json::{Map, Value, json};
-use tandemcut_render::jobs::{self, Job, Jobs, State as JobState};
+use tandemcut_render::jobs::{self, Found, Job, Jobs, State as JobState};
 
 use crate::{Args, Failure, Outcome, Reply, State, project_folder};
 
@@ -22,13 +22,6 @@ pub(crate) const POLL: Duration = Duration::from_millis(500);
 /// How long a render task is kept: past any render, and a task is only a view of the job,
 /// which goes on without it.
 pub(crate) const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// How long `tandemcut render --detach` waits for its job to start before it answers `queued`.
-const START_WAIT: Duration = Duration::from_secs(15);
-
-/// How long a render task waits for its job's record, past the CLI's own wait for it, before
-/// it takes the job as never started.
-const NEVER_STARTED: Duration = Duration::from_secs(30);
 
 /// How long `render_cancel` waits for the job to stop before saying it was asked to.
 const CANCEL_WAIT: Duration = Duration::from_secs(3);
@@ -120,23 +113,23 @@ impl State {
     /// Where a render job is.
     pub(crate) fn render_status(&mut self, args: &Args) -> Outcome {
         let jobs = self.render_jobs()?;
-        let job = match args.string("job")? {
-            Some(id) => match jobs.read(&id) {
-                Ok(job) => job,
-                // `render_start` can return a job that is still starting (#30).
-                Err(_) if let Some(waited) = jobs.starting_for(&id) => {
-                    return starting_reply(&id, waited);
-                }
-                Err(e) => return Err(Failure::new("NOT_FOUND", e.to_string())),
-            },
-            None => jobs.list().pop().ok_or_else(|| {
+        // `render_start` can return a job that is still starting (#30).
+        let found = match args.string("job")? {
+            Some(id) => jobs
+                .find(&id)
+                .map_err(|e| Failure::new("NOT_FOUND", e.to_string()))?,
+            None => jobs.newest().ok_or_else(|| {
                 Failure::new(
                     "NOT_FOUND",
                     "this project has no render jobs; start one with render_start",
                 )
             })?,
         };
-        status_reply(&job, None)
+        match found {
+            Found::Record(job) => status_reply(&job, None),
+            Found::Starting(id) => starting_reply(&id),
+            Found::NeverStarted(id) => Err(never_started(&id)),
+        }
     }
 
     /// Asks a render job to stop and waits a moment for it to.
@@ -145,10 +138,11 @@ impl State {
             .string("job")?
             .ok_or_else(|| Failure::bad_input("job is required: the ID render_start returned"))?;
         let jobs = self.render_jobs()?;
-        let before = match jobs.read(&id) {
-            Ok(job) => job,
-            // A job still starting is asked to stop as it starts: it renders nothing.
-            Err(_) if jobs.starting(&id) => {
+        let before = match jobs.find(&id) {
+            Ok(Found::Record(job)) => *job,
+            // A job still starting is asked to stop as it starts: it renders nothing. One that
+            // never started is asked too, in case it starts after all.
+            Ok(found) => {
                 if let Err(e) = jobs.cancel(&id)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -156,6 +150,9 @@ impl State {
                         "ERROR",
                         format!("cannot cancel job {id}: {e}"),
                     ));
+                }
+                if let Found::NeverStarted(_) = found {
+                    return Err(never_started(&id));
                 }
                 return Ok(Reply::new(format!(
                     "Asked render job {id} to stop: it has not started yet, and it stops as it \
@@ -215,30 +212,31 @@ impl State {
     }
 }
 
-/// The reply for job `id`, which has been starting for `waited` with no record yet: still
-/// starting, or, past the CLI's wait for it and [`NEVER_STARTED`] more, a job whose process
-/// ended before it began, as a render task takes it.
-fn starting_reply(id: &str, waited: Duration) -> Outcome {
-    if waited >= START_WAIT + NEVER_STARTED {
-        let mut failure = Failure::new(
-            "RENDER_FAILED",
-            format!(
-                "render job {id} never started: its process ended before it wrote its record. \
-                 Nothing was rendered."
-            ),
-        );
-        if let Value::Object(error) = &mut failure.error {
-            error.insert("job".into(), json!(id));
-            error.insert("state".into(), json!(JobState::Failed));
-        }
-        return Err(failure);
-    }
+/// The reply for job `id`, which is still starting: its process has not written its record.
+fn starting_reply(id: &str) -> Outcome {
     Ok(Reply::new(format!(
         "Render job {id} is starting: its process has not begun the render yet. Follow it with \
          render_status {{\"job\": \"{id}\"}}; stop it with render_cancel."
     ))
     .with("job", json!(id))
     .with("state", json!(JobState::Queued)))
+}
+
+/// The error for job `id`, which never started ([`Found::NeverStarted`]), as a render task
+/// takes it.
+fn never_started(id: &str) -> Failure {
+    let mut failure = Failure::new(
+        "RENDER_FAILED",
+        format!(
+            "render job {id} {}. Nothing was rendered.",
+            jobs::NEVER_STARTED_ERROR
+        ),
+    );
+    if let Value::Object(error) = &mut failure.error {
+        error.insert("job".into(), json!(id));
+        error.insert("state".into(), json!(JobState::Failed));
+    }
+    failure
 }
 
 /// The reply for a render job as it stands: where it is while it runs, what it wrote when done,
@@ -401,10 +399,10 @@ pub(crate) async fn follow(
         match read(&jobs, &id).await {
             Ok(job) => last = job,
             // The CLI gave up waiting for the job's process to write its record (#30): if it
-            // still has not, that process died before it began.
+            // still has not by the cutoff, that process died before it began.
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    && started.elapsed() >= NEVER_STARTED =>
+                    && started.elapsed() >= jobs::NEVER_STARTED - jobs::START_WAIT =>
             {
                 let _ = jobs.cancel(&id);
                 if cancelled {
@@ -414,8 +412,8 @@ pub(crate) async fn follow(
                 return Ok(tool_result(Err(Failure::new(
                     "RENDER_FAILED",
                     format!(
-                        "render job {id} never started: its process ended before it wrote its \
-                         record. Nothing was written to {}.",
+                        "render job {id} {}. Nothing was written to {}.",
+                        jobs::NEVER_STARTED_ERROR,
                         last.output.display()
                     ),
                 ))));
