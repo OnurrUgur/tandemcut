@@ -7,12 +7,19 @@
 //! [`LONGEST_SIDE`] pixels on its long side. Previews (`frame`, `contact_sheet`, the MCP picture
 //! tools) read it once it is ready; a render always reads the source.
 //!
-//! Copies live in `<cache>/preview/`, named like probe results by the source's path, size and
-//! modification time. Each source has a note there (`<key>.json`) saying whether it needs a copy
-//! and, once one is made, what it is. The copy is written under another name and renamed, and the
-//! note is written last, so nothing half-made is ever read.
+//! Copies live in `<cache>/preview/`, named like probe results by the source's path (`..` and
+//! links resolved), size and modification time. Each source has a note there (`<key>.json`)
+//! saying whether it needs a copy, whether making it failed, and, once one is made, what it is.
+//! The copy is written under another name and renamed, and the note is written last, so nothing
+//! half-made is ever read. One process makes a source's copy at a time: it holds an OS lock on
+//! `<key>.lock`, which goes with the process however it ends.
+//!
+//! The folder is kept in check each time a copy is made ([`prune_previews_in`]): notes and
+//! copies of sources that changed or are gone are deleted, and past [`MOST_BYTES`] the copies
+//! used longest ago go too.
 
-use std::fs::File;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -35,8 +42,12 @@ pub const KEY_INTERVAL: f64 = 0.5;
 /// The copy's longest side, in pixels: a 1080p source keeps its size, larger ones shrink.
 pub const LONGEST_SIDE: u32 = 1920;
 
+/// The copies of all sources together are kept under this many bytes; past it, the copies used
+/// longest ago are deleted. A 1080p copy is about 1.6 times its source.
+pub const MOST_BYTES: u64 = 10 << 30;
+
 /// Bumped when how copies are made changes, so old ones are not used.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The H.264 encoder of the release build (D2), as for renders.
 const H264: &str = "h264_videotoolbox";
@@ -48,8 +59,8 @@ const MJPEG: &str = "mjpeg";
 /// The copy's clock: 1/90000 s, which holds the usual frame rates' times closely.
 const CLOCK: i32 = 90_000;
 
-/// A lock older than this is from a process that died: it is taken over.
-const STALE_LOCK: Duration = Duration::from_secs(30 * 60);
+/// A ready copy's note is touched when it is read at most this often, to mark it used.
+const TOUCH_EVERY: Duration = Duration::from_secs(60);
 
 /// A ready copy of a source.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +86,9 @@ pub enum Preview {
     NotNeeded,
     /// Nobody has looked yet, or a copy is being made.
     Missing,
+    /// Making the copy failed, for this reason. It is not tried again until the source changes;
+    /// previews read the source.
+    Failed(String),
 }
 
 /// The note next to a copy.
@@ -94,6 +108,28 @@ struct Note {
     shift: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codec: Option<String>,
+    /// The source, canonical, so pruning can tell whether it changed or is gone.
+    source: PathBuf,
+    /// Why making the copy failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<String>,
+}
+
+impl Note {
+    fn new(source: &Path) -> Note {
+        Note {
+            version: VERSION,
+            needed: false,
+            file: None,
+            width: 0,
+            height: 0,
+            scaled: false,
+            shift: 0.0,
+            codec: None,
+            source: source.to_owned(),
+            failed: None,
+        }
+    }
 }
 
 /// The folder of the copies: `<cache dir>/tandemcut/preview/` (see [`crate::cache_dir`]).
@@ -120,10 +156,15 @@ pub fn preview_in(source: &Path, dir: Option<&Path>) -> Preview {
 /// Makes the copy of `source` if it needs one and has none, in [`preview_dir`], and says where
 /// it stands then. Another process making the same copy is left to it ([`Preview::Missing`]).
 /// It decodes and encodes the whole source, so call it away from anyone waiting:
-/// [`start_previews`] runs it in a process of its own.
+/// [`start_previews`] runs it in a process of its own. Afterwards it prunes the folder
+/// ([`prune_previews_in`] with [`MOST_BYTES`]).
 pub fn make_preview(source: &Path) -> Result<Preview, Error> {
     let dir = preview_dir().ok_or_else(|| Error::Media("there is no cache folder".into()))?;
-    make_preview_in(source, &dir, MOST_GAP_WORK)
+    let made = make_preview_in(source, &dir, MOST_GAP_WORK);
+    if let Err(e) = prune_previews_in(&dir, MOST_BYTES) {
+        tracing::debug!("cannot prune the preview copies: {e}");
+    }
+    made
 }
 
 /// Starts `program preview-copy <files>` in the background, in a process of its own, for the
@@ -154,12 +195,21 @@ pub fn start_previews(program: &Path, files: &[PathBuf]) {
     // A process group of its own, so closing the terminal or Ctrl-C does not stop it halfway.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    // The child is not waited for; on Unix it is reaped when this process ends.
-    drop(command.spawn());
+    // A thread of its own waits for the child, so a long-running MCP server collects no
+    // finished children; the thread does not keep a short command from exiting.
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// [`make_preview`] with the copies in `dir`, for a source whose longest gap holds more than
-/// `most_work` pixels of decoding ([`MOST_GAP_WORK`]).
+/// `most_work` pixels of decoding ([`MOST_GAP_WORK`]). Does not prune.
+///
+/// When it fails after it took the lock (the source cannot be read, the copy cannot be
+/// written), the note says so, and later calls give [`Preview::Failed`] at once instead of
+/// decoding the whole source again: a source is tried again only once it changes.
 pub fn make_preview_in(source: &Path, dir: &Path, most_work: f64) -> Result<Preview, Error> {
     let key = key(source)?;
     match read_note(dir, &key) {
@@ -167,23 +217,39 @@ pub fn make_preview_in(source: &Path, dir: &Path, most_work: f64) -> Result<Prev
         known => return Ok(known),
     }
     std::fs::create_dir_all(dir)?;
-    let Some(_lock) = Lock::take(&dir.join(format!("{key}.lock")))? else {
+    let Some(_lock) = Lock::take(&lock_file(dir, &key))? else {
         return Ok(Preview::Missing);
     };
     // Another process may have finished between the look and the lock.
-    if let known @ (Preview::Ready(_) | Preview::NotNeeded) = read_note(dir, &key) {
-        return Ok(known);
+    match read_note(dir, &key) {
+        Preview::Missing => {}
+        known => return Ok(known),
     }
-    let not_needed = Note {
-        version: VERSION,
-        needed: false,
-        file: None,
-        width: 0,
-        height: 0,
-        scaled: false,
-        shift: 0.0,
-        codec: None,
-    };
+    // With the lock held no one else writes for this key, so part files left here are from a
+    // process that was killed.
+    remove_parts(dir, &key);
+    let canonical = std::fs::canonicalize(source)?;
+    match make_copy(source, &canonical, dir, &key, most_work) {
+        Ok(preview) => Ok(preview),
+        Err(e) => {
+            let mut failed = Note::new(&canonical);
+            failed.needed = true;
+            failed.failed = Some(e.to_string());
+            write_note(dir, &key, &failed)?;
+            Err(e)
+        }
+    }
+}
+
+/// The work of [`make_preview_in`] once it holds the lock.
+fn make_copy(
+    source: &Path,
+    canonical: &Path,
+    dir: &Path,
+    key: &str,
+    most_work: f64,
+) -> Result<Preview, Error> {
+    let not_needed = Note::new(canonical);
     // The probe cache sits next to the copies, as in the cache folder.
     let probes = dir.parent().map(|root| root.join("probe"));
     let info = crate::probe_cached_in(source, probes.as_deref())?.info;
@@ -198,7 +264,7 @@ pub fn make_preview_in(source: &Path, dir: &Path, most_work: f64) -> Result<Prev
         .unwrap_or(30.0);
     let pixels = f64::from(info.width.unwrap_or(0)) * f64::from(info.height.unwrap_or(0));
     if !gap.is_some_and(|gap| gap * fps * pixels > most_work) {
-        write_note(dir, &key, &not_needed)?;
+        write_note(dir, key, &not_needed)?;
         return Ok(Preview::NotNeeded);
     }
     let Some(codec) = Codec::here() else {
@@ -206,7 +272,7 @@ pub fn make_preview_in(source: &Path, dir: &Path, most_work: f64) -> Result<Prev
             "no encoder for a preview copy of {}: neither {H264} nor {MJPEG}",
             source.display()
         );
-        write_note(dir, &key, &not_needed)?;
+        write_note(dir, key, &not_needed)?;
         return Ok(Preview::NotNeeded);
     };
     let file = format!("{key}.mov");
@@ -223,7 +289,6 @@ pub fn make_preview_in(source: &Path, dir: &Path, most_work: f64) -> Result<Prev
     std::fs::rename(&part, &path)?;
     let shift = first - first_time(&path)?;
     let note = Note {
-        version: VERSION,
         needed: true,
         file: Some(file),
         width,
@@ -231,9 +296,10 @@ pub fn make_preview_in(source: &Path, dir: &Path, most_work: f64) -> Result<Prev
         scaled,
         shift,
         codec: Some(codec.name().to_owned()),
+        ..Note::new(canonical)
     };
-    write_note(dir, &key, &note)?;
-    Ok(read_note(dir, &key))
+    write_note(dir, key, &note)?;
+    Ok(read_note(dir, key))
 }
 
 /// The longest time between two keyframes of the first video stream of `path`, or from the last
@@ -292,27 +358,44 @@ fn key(source: &Path) -> Result<String, Error> {
     crate::probe::source_key(source, &format!("preview v{VERSION}"))
 }
 
+fn lock_file(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.lock"))
+}
+
+fn note_file(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.json"))
+}
+
+fn load_note(dir: &Path, key: &str) -> Option<Note> {
+    let text = std::fs::read_to_string(note_file(dir, key)).ok()?;
+    serde_json::from_str::<Note>(&text)
+        .ok()
+        .filter(|note| note.version == VERSION)
+}
+
+/// Where the source of `key` stands, by its note. Reading a ready copy marks it used, for
+/// [`prune_previews_in`].
 fn read_note(dir: &Path, key: &str) -> Preview {
-    let Ok(text) = std::fs::read_to_string(dir.join(format!("{key}.json"))) else {
+    let Some(note) = load_note(dir, key) else {
         return Preview::Missing;
     };
-    let Ok(note) = serde_json::from_str::<Note>(&text) else {
-        return Preview::Missing;
-    };
-    if note.version != VERSION {
-        return Preview::Missing;
+    if let Some(why) = note.failed {
+        return Preview::Failed(why);
     }
     if !note.needed {
         return Preview::NotNeeded;
     }
     match note.file {
-        Some(file) if dir.join(&file).is_file() => Preview::Ready(PreviewCopy {
-            path: dir.join(file),
-            width: note.width,
-            height: note.height,
-            scaled: note.scaled,
-            shift: note.shift,
-        }),
+        Some(file) if dir.join(&file).is_file() => {
+            touch(&note_file(dir, key));
+            Preview::Ready(PreviewCopy {
+                path: dir.join(file),
+                width: note.width,
+                height: note.height,
+                scaled: note.scaled,
+                shift: note.shift,
+            })
+        }
         // The copy was deleted, as by someone emptying the cache: make it again.
         _ => Preview::Missing,
     }
@@ -327,37 +410,138 @@ fn write_note(dir: &Path, key: &str, note: &Note) -> Result<(), Error> {
     Ok(())
 }
 
-/// A lock file, held while a copy is made and removed when dropped.
-struct Lock(PathBuf);
-
-impl Lock {
-    /// `None` when another process holds it.
-    fn take(path: &Path) -> Result<Option<Lock>, Error> {
-        for _ in 0..2 {
-            match File::create_new(path) {
-                Ok(_) => return Ok(Some(Lock(path.to_path_buf()))),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let age = std::fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| SystemTime::now().duration_since(t).ok());
-                    if age.is_some_and(|age| age > STALE_LOCK) {
-                        let _ = std::fs::remove_file(path);
-                        continue;
-                    }
-                    return Ok(None);
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(None)
+/// Sets a file's modification time to now, when it is older than [`TOUCH_EVERY`].
+fn touch(path: &Path) {
+    let now = SystemTime::now();
+    let old = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| now.duration_since(t).ok())
+        .is_none_or(|age| age > TOUCH_EVERY);
+    if old && let Ok(file) = OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(now);
     }
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// Deletes the part files and half-written notes of `key`. Only for the holder of its lock.
+fn remove_parts(dir: &Path, key: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(rest) = name.strip_prefix(&format!("{key}."))
+            && (rest.ends_with(".part") || rest.ends_with(".tmp"))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
+}
+
+/// An OS lock on a source's lock file, held while its copy is made. It goes when dropped, and
+/// with the process however that ends, so a killed process never blocks the next. The file
+/// stays.
+struct Lock(#[allow(dead_code)] File);
+
+impl Lock {
+    /// `None` when another process (or another open of the file here) holds it.
+    fn take(path: &Path) -> Result<Option<Lock>, Error> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Lock(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+
+/// What [`prune_previews_in`] deleted.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pruned {
+    /// Sources whose files were deleted because the source changed or is gone, or the note was
+    /// from another version or unreadable.
+    pub stale: usize,
+    /// Copies deleted to keep the folder under its size, the ones used longest ago first.
+    pub evicted: usize,
+    /// Bytes freed.
+    pub bytes: u64,
+}
+
+/// Keeps the folder of copies in check: deletes every file of a source whose note is unreadable
+/// or from another version, whose source changed or is gone, or that has no note at all; then,
+/// while the copies add up to more than `most_bytes`, the copy whose note was read longest ago.
+/// A source whose lock another process holds (its copy is being made) is left alone.
+pub fn prune_previews_in(dir: &Path, most_bytes: u64) -> Result<Pruned, Error> {
+    let mut pruned = Pruned::default();
+    let mut by_key: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let key = name.split('.').next().unwrap_or_default().to_owned();
+        by_key.entry(key).or_default().push(entry.path());
+    }
+    // The copies kept: when their note was last read, their size, their key.
+    let mut kept: Vec<(SystemTime, u64, String)> = Vec::new();
+    for (key, files) in &by_key {
+        let note = load_note(dir, key);
+        let fresh = note.as_ref().is_some_and(|note| {
+            crate::probe::source_key(&note.source, &format!("preview v{VERSION}"))
+                .is_ok_and(|now| now == *key)
+        });
+        if fresh {
+            let copy = note
+                .and_then(|note| note.file)
+                .map(|file| dir.join(file))
+                .and_then(|copy| std::fs::metadata(copy).ok());
+            if let Some(copy) = copy {
+                let used = std::fs::metadata(note_file(dir, key))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                kept.push((used, copy.len(), key.clone()));
+            }
+            continue;
+        }
+        if let Some(bytes) = delete_key(dir, key, files)? {
+            pruned.stale += 1;
+            pruned.bytes += bytes;
+        }
+    }
+    let mut total: u64 = kept.iter().map(|(_, size, _)| size).sum();
+    kept.sort();
+    for (_, size, key) in kept {
+        if total <= most_bytes {
+            break;
+        }
+        if let Some(bytes) = delete_key(dir, &key, &by_key[&key])? {
+            pruned.evicted += 1;
+            pruned.bytes += bytes;
+            total -= size;
+        }
+    }
+    Ok(pruned)
+}
+
+/// Deletes `files`, all of one key, under its lock, the lock file last; `None` when another
+/// process holds the lock. Gives the bytes freed.
+fn delete_key(dir: &Path, key: &str, files: &[PathBuf]) -> Result<Option<u64>, Error> {
+    let lock = lock_file(dir, key);
+    let Some(_held) = Lock::take(&lock)? else {
+        return Ok(None);
+    };
+    let mut bytes = 0;
+    for file in files.iter().filter(|file| **file != lock) {
+        let size = std::fs::metadata(file).map_or(0, |m| m.len());
+        if std::fs::remove_file(file).is_ok() {
+            bytes += size;
+        }
+    }
+    let _ = std::fs::remove_file(&lock);
+    Ok(Some(bytes))
 }
 
 #[derive(Debug, Clone, Copy)]

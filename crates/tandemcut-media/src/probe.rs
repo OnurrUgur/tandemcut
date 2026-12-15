@@ -350,11 +350,12 @@ fn cache_entry(path: &Path, dir: Option<&Path>) -> Result<Option<PathBuf>, Error
     Ok(dir.map(|dir| dir.join(format!("{key}.json"))))
 }
 
-/// A name for what `path` holds now: a hash of `salt`, its absolute path, its size and its
-/// modification time. A changed or replaced file gets a new name.
+/// A name for what `path` holds now: a hash of `salt`, its canonical path (`..` and links
+/// resolved, so two names for one file are one source), its size and its modification time. A
+/// changed or replaced file gets a new name.
 pub(crate) fn source_key(path: &Path, salt: &str) -> Result<String, Error> {
     let meta = std::fs::metadata(path)?;
-    let absolute = std::path::absolute(path)?;
+    let absolute = std::fs::canonicalize(path)?;
     let modified = meta
         .modified()
         .ok()

@@ -75,7 +75,9 @@ enum Command {
     )]
     Summary(summary::SummaryArgs),
     /// Write one frame of the edit, or a contact sheet of frames across it, as a JPEG: what the
-    /// render would show there, captions included, without rendering. Changes nothing.
+    /// render would show there, captions included, without rendering. Changes nothing. A video
+    /// with keyframes far apart is read from its preview copy once that is ready: close to the
+    /// render's frame, but not bit for bit the same.
     #[command(
         after_help = "Examples:\n  tandemcut frame --at 0:12.5 -o frame.jpg\n  tandemcut frame --at 3 --width 480 -o small.jpg\n  tandemcut frame --sheet 12 -o sheet.jpg\n\nA time shows the frame of the timeline it falls on (at 30 fps, 0:12.51 is the frame at 0:12.500). A sheet takes each frame from the middle of its share of the edit and labels it with its time."
     )]
@@ -272,8 +274,10 @@ fn run(command: Command) -> Result<ExitCode> {
     }
 }
 
-/// `tandemcut preview-copy`: makes each file's copy, if it needs one and has none.
+/// `tandemcut preview-copy`: makes each file's copy, if it needs one and has none, at a low
+/// priority, since nobody waits for it.
 fn preview_copy(files: &[PathBuf]) -> ExitCode {
+    tandemcut_render::lower_process_priority();
     let mut code = ExitCode::SUCCESS;
     for file in files {
         if let Err(e) = tandemcut_media::make_preview(file) {

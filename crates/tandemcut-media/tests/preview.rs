@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use common::fixtures;
 use tandemcut_media::{
-    LONGEST_SIDE, MOST_GAP_WORK, Preview, VideoDecoder, VideoFrame, VideoOptions,
-    longest_keyframe_gap, make_preview_in, preview_in,
+    LONGEST_SIDE, MOST_GAP_WORK, Preview, Pruned, VideoDecoder, VideoFrame, VideoOptions,
+    longest_keyframe_gap, make_preview_in, preview_in, prune_previews_in,
 };
 
 /// A gap of any length gets a copy: the fixtures are too small to need one.
@@ -208,15 +208,173 @@ fn a_copy_another_process_is_making_is_left_to_it() {
     let key = copy.path.file_stem().unwrap().to_str().unwrap().to_owned();
     std::fs::remove_file(&copy.path).unwrap();
     let lock = cache.join(format!("{key}.lock"));
-    std::fs::write(&lock, "").unwrap();
+    let held = std::fs::File::open(&lock).unwrap();
+    held.try_lock().unwrap();
     assert_eq!(
         make_preview_in(&source, &cache, ANY).unwrap(),
         Preview::Missing
     );
+    // Nor does pruning touch it.
+    assert_eq!(prune_previews_in(&cache, 0).unwrap().stale, 0);
     assert!(lock.exists(), "the other process's lock stays");
-    std::fs::remove_file(&lock).unwrap();
+    drop(held);
     assert!(matches!(
         make_preview_in(&source, &cache, ANY).unwrap(),
         Preview::Ready(_)
     ));
+}
+
+#[test]
+fn a_killed_process_leaves_no_lock_and_its_part_file_goes() {
+    let Some(dir) = fixtures() else { return };
+    let cache = cache("killed");
+    let source = dir.join("index-long-gop.mp4");
+    let Preview::Ready(copy) = make_preview_in(&source, &cache, ANY).unwrap() else {
+        panic!("a copy is made");
+    };
+    let key = copy.path.file_stem().unwrap().to_str().unwrap().to_owned();
+    // What a process killed halfway leaves: the lock file, no one holding it, a part file and
+    // no note.
+    std::fs::remove_file(&copy.path).unwrap();
+    std::fs::remove_file(cache.join(format!("{key}.json"))).unwrap();
+    let part = cache.join(format!("{key}.999999.part"));
+    std::fs::write(&part, vec![0u8; 4096]).unwrap();
+    assert!(cache.join(format!("{key}.lock")).exists());
+    assert!(matches!(
+        make_preview_in(&source, &cache, ANY).unwrap(),
+        Preview::Ready(_)
+    ));
+    assert!(!part.exists(), "the dead process's part file is deleted");
+}
+
+#[test]
+fn two_names_for_one_file_are_one_source() {
+    let Some(dir) = fixtures() else { return };
+    let cache = cache("names");
+    let work = cache.parent().unwrap().join("files");
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    let source = work.join("long.mp4");
+    std::fs::copy(dir.join("index-long-gop.mp4"), &source).unwrap();
+    let Preview::Ready(copy) = make_preview_in(&source, &cache, ANY).unwrap() else {
+        panic!("a copy is made");
+    };
+    let dotted = work.join("sub/../long.mp4");
+    assert_eq!(
+        preview_in(&dotted, Some(&cache)),
+        Preview::Ready(copy.clone())
+    );
+    #[cfg(unix)]
+    {
+        let link = work.join("link.mp4");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        assert_eq!(preview_in(&link, Some(&cache)), Preview::Ready(copy));
+    }
+    let copies = std::fs::read_dir(&cache)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "mov")
+        })
+        .count();
+    assert_eq!(copies, 1);
+}
+
+#[test]
+fn a_copy_that_failed_is_not_tried_again_until_the_source_changes() {
+    let Some(dir) = fixtures() else { return };
+    let cache = cache("failed");
+    let work = cache.parent().unwrap().join("files");
+    std::fs::create_dir_all(&work).unwrap();
+    let source = work.join("cut.mp4");
+    let whole = std::fs::read(dir.join("index-long-gop.mp4")).unwrap();
+    std::fs::write(&source, &whole[..whole.len() / 2]).unwrap();
+
+    assert!(make_preview_in(&source, &cache, ANY).is_err());
+    let Preview::Failed(why) = preview_in(&source, Some(&cache)) else {
+        panic!("the failure is noted");
+    };
+    assert!(!why.is_empty());
+    // The next call gives the failure without reading the source again.
+    assert_eq!(
+        make_preview_in(&source, &cache, ANY).unwrap(),
+        Preview::Failed(why)
+    );
+    // A pruning keeps the note: the source is still there, unchanged.
+    assert_eq!(prune_previews_in(&cache, 0).unwrap(), Pruned::default());
+
+    // The whole file is another source: it gets its copy.
+    std::fs::write(&source, &whole).unwrap();
+    assert!(matches!(
+        make_preview_in(&source, &cache, ANY).unwrap(),
+        Preview::Ready(_)
+    ));
+}
+
+#[test]
+fn pruning_deletes_copies_of_changed_and_gone_sources_and_the_oldest_past_the_size() {
+    let Some(dir) = fixtures() else { return };
+    let cache = cache("prune");
+    let work = cache.parent().unwrap().join("files");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut copies = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let source = work.join(format!("{name}.mp4"));
+        std::fs::copy(dir.join("index-long-gop.mp4"), &source).unwrap();
+        let Preview::Ready(copy) = make_preview_in(&source, &cache, ANY).unwrap() else {
+            panic!("a copy is made");
+        };
+        copies.push((source, copy));
+    }
+    let size = std::fs::metadata(&copies[0].1.path).unwrap().len();
+    assert_eq!(
+        prune_previews_in(&cache, u64::MAX).unwrap(),
+        Pruned::default()
+    );
+
+    // `a` is gone, `b` was replaced by another file.
+    std::fs::remove_file(&copies[0].0).unwrap();
+    std::fs::copy(dir.join("index.mp4"), &copies[1].0).unwrap();
+    // `d` was read long ago, `c` just now.
+    let note = |copy: &tandemcut_media::PreviewCopy| copy.path.with_extension("json");
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(note(&copies[3].1))
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+
+    // Room for one copy: the stale two go, then `d`, used longest ago.
+    let pruned = prune_previews_in(&cache, size).unwrap();
+    assert_eq!((pruned.stale, pruned.evicted), (2, 1), "{pruned:?}");
+    assert!(pruned.bytes >= 3 * size);
+    for (source, copy) in &copies[..2] {
+        assert!(
+            !copy.path.exists() && !note(copy).exists(),
+            "{}",
+            source.display()
+        );
+    }
+    assert!(!copies[3].1.path.exists() && !note(&copies[3].1).exists());
+    assert_eq!(
+        preview_in(&copies[2].0, Some(&cache)),
+        Preview::Ready(copies[2].1.clone())
+    );
+    let left: Vec<String> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let key = copies[2]
+        .1
+        .path
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // Only `c`'s files are left, its lock file among them.
+    assert!(left.iter().all(|f| f.starts_with(&key)), "{left:?}");
 }

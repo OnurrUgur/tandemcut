@@ -37,6 +37,39 @@ pub fn lower_priority() -> bool {
     }
 }
 
+/// Lowers this process's priority for work nobody waits for, such as a preview copy (D10):
+/// `nice` 10, and on macOS the background policy, which runs every thread of the process after
+/// the work a person waits for, on the efficiency cores, with its disk access held back. On
+/// Linux `nice` holds for the calling thread and the threads it starts afterwards, so call it
+/// before starting any. False where neither could be set.
+pub fn lower_process_priority() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, priority: i32) -> i32;
+        }
+        const PRIO_PROCESS: i32 = 0;
+        // SAFETY: changes only this process's (on Linux, this thread's) priority; no pointers.
+        let nice = unsafe { setpriority(PRIO_PROCESS, 0, 10) } == 0;
+        #[cfg(target_os = "macos")]
+        {
+            const PRIO_DARWIN_PROCESS: i32 = 4;
+            const PRIO_DARWIN_BG: i32 = 0x1000;
+            // SAFETY: as above; `PRIO_DARWIN_BG` is documented in macOS's setpriority(2).
+            let background = unsafe { setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG) } == 0;
+            nice || background
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            nice
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Whether a process with this id runs, asked with `kill(pid, 0)`, which sends nothing. Where
 /// that cannot be asked, the process counts as running.
 pub fn process_alive(pid: u32) -> bool {
@@ -128,6 +161,33 @@ mod mac {
     pub(super) fn lower_priority() -> bool {
         // SAFETY: changes only the calling thread's QoS class; no pointers.
         unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0 }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn background_work_runs_at_nice_10() {
+        unsafe extern "C" {
+            fn getpriority(which: i32, who: u32) -> i32;
+        }
+        // On Linux the priority is the calling thread's, so the test's own thread keeps its own.
+        std::thread::spawn(|| {
+            assert!(lower_process_priority());
+            // SAFETY: reads the calling thread's priority.
+            assert_eq!(unsafe { getpriority(0, 0) }, 10);
+            // A thread started afterwards gets it too.
+            std::thread::spawn(|| {
+                // SAFETY: as above.
+                assert_eq!(unsafe { getpriority(0, 0) }, 10);
+            })
+            .join()
+            .unwrap();
+        })
+        .join()
+        .unwrap();
     }
 }
 

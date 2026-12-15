@@ -13,4 +13,4 @@ pub use render::{Progress, RenderOptions, Rendered, STOPPED, render, render_unti
 pub use still::{
     MOST_ON_A_SHEET, Sheet, Still, contact_sheet, size_for_width, still, video_files, write_jpeg,
 };
-pub use system::Memory;
+pub use system::{Memory, lower_process_priority};
