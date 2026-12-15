@@ -1818,14 +1818,16 @@ mod tests {
     }
 
     /// The reviewer's case on #119: folders so deep that resolving the path fails with a name too
-    /// long, while the short path through a link still opens. The link must not be trusted.
-    #[cfg(unix)]
+    /// long, while the short path through a link still opens. The link must not be trusted. Linux
+    /// only: macOS limits the path a link expands to as well, so it cannot build this tree; the
+    /// test below covers the same hole there.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_link_too_deep_to_resolve_is_not_trusted() {
         let dir = scratch("deep");
         let outside = scratch("deep-target");
         // Each level is made through a link to the one before, so no path given to the system is
-        // long; the whole is past PATH_MAX on Linux (4096) and macOS (1024).
+        // long; the whole is past Linux's PATH_MAX (4096).
         let mut through = PathBuf::from(".");
         for level in 0..18 {
             let name = char::from(b'a' + level).to_string().repeat(240);
