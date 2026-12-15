@@ -873,8 +873,10 @@ impl State {
     /// `BAD_INPUT` whether or not the file exists, so it says nothing about the rest of the disk.
     fn fenced(&self, from: &Path, given: &str, named: &str) -> Result<PathBuf, Failure> {
         let roots = self.media_roots()?;
-        let path = resolved(&from.join(given));
-        if roots.iter().any(|root| path.starts_with(root)) {
+        // A path that cannot be resolved is refused as outside: its links cannot be checked.
+        if let Some(path) = resolved(&from.join(given))
+            && roots.iter().any(|root| path.starts_with(root))
+        {
             return Ok(path);
         }
         Err(Failure::bad_input(format!(
@@ -1489,30 +1491,26 @@ fn outcome_failure(id: &str, outcome: &Value) -> Failure {
 /// `path` with `.`, `..` and links resolved, one name at a time from the start: each part that
 /// exists is resolved on disk, through links, and `..` steps back from what the path reached so
 /// far. So `missing/../link/x` follows `link` wherever it points, as the agent's later reads would
-/// (#117).
-fn resolved(path: &Path) -> PathBuf {
+/// (#117). `None` when a part exists but cannot be resolved (a dangling link, a link loop, a path
+/// too long to resolve): only a part that does not exist goes on by its name alone.
+fn resolved(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
             Component::ParentDir => {
                 out.pop();
+                continue;
             }
-            Component::CurDir => {}
-            Component::Normal(name) => {
-                out.push(name);
-                if let Ok(real) = out.canonicalize() {
-                    out = real;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                out.push(part);
-                if let Ok(real) = out.canonicalize() {
-                    out = real;
-                }
-            }
+            Component::CurDir => continue,
+            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => out.push(part),
+        }
+        match out.canonicalize() {
+            Ok(real) => out = real,
+            Err(_) if out.symlink_metadata().is_err() => {}
+            Err(_) => return None,
         }
     }
-    out
+    Some(out)
 }
 
 fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {
@@ -1783,13 +1781,13 @@ mod tests {
         fs::create_dir(dir.join("media")).unwrap();
         assert_eq!(
             resolved(&dir.join("media/gone/../clip.mp4")),
-            dir.join("media/clip.mp4")
+            Some(dir.join("media/clip.mp4"))
         );
         assert_eq!(
             resolved(&dir.join("media/gone/../../../x.mp4")),
-            dir.parent().unwrap().join("x.mp4")
+            Some(dir.parent().unwrap().join("x.mp4"))
         );
-        assert_eq!(resolved(&dir.join("./media/.")), dir.join("media"));
+        assert_eq!(resolved(&dir.join("./media/.")), Some(dir.join("media")));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1801,8 +1799,42 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("away")).unwrap();
         assert_eq!(
             resolved(&dir.join("away/none.mp4")),
-            outside.join("none.mp4")
+            Some(outside.join("none.mp4"))
         );
+        // A part that exists but cannot be resolved: a dangling link, a loop, a path too long.
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
+        assert_eq!(resolved(&dir.join("dangling/x.mp4")), None);
+        assert_eq!(resolved(&dir.join("loop/x.mp4")), None);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// The reviewer's case on #119: folders so deep that resolving the path fails with a name too
+    /// long, while the short path through a link still opens. The link must not be trusted.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_too_deep_to_resolve_is_not_trusted() {
+        let dir = scratch("deep");
+        let outside = scratch("deep-target");
+        // Each level is made through a link to the one before, so no path given to the system is
+        // long; the whole is past PATH_MAX on Linux (4096) and macOS (1024).
+        let mut through = PathBuf::from(".");
+        for level in 0..18 {
+            let name = char::from(b'a' + level).to_string().repeat(240);
+            fs::create_dir(dir.join(&through).join(&name)).unwrap();
+            let link = format!("j{level}");
+            std::os::unix::fs::symlink(through.join(&name), dir.join(&link)).unwrap();
+            through = PathBuf::from(link);
+        }
+        std::os::unix::fs::symlink(&outside, dir.join(&through).join("linkout")).unwrap();
+        std::os::unix::fs::symlink(&through, dir.join("s")).unwrap();
+        assert!(dir.join("s/linkout").exists(), "the short path opens");
+        assert!(
+            dir.join("s/linkout").canonicalize().is_err(),
+            "this system resolves the whole path, so it tests nothing"
+        );
+        assert_eq!(resolved(&dir.join("s/linkout/secret.mp4")), None);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
     }
