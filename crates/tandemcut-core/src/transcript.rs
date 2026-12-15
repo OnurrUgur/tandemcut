@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::caption::{uppercase, wrap};
+use crate::caption::{default_max_chars, uppercase, wrap};
 use crate::model::{Caption, Clip, Extra, Project, Settings, Track, Word};
 use crate::ops::{Op, OpError};
 
@@ -41,10 +41,10 @@ impl Rules {
     /// square), 42 when it is; 1 to 3.5 seconds; a new caption after 300 ms of silence. A
     /// track's own `max_chars` wins, so the lines the renderer breaks match the ones made here.
     pub fn for_track(track: &Track, settings: &Settings) -> Rules {
-        let wide = settings.width > settings.height;
         let style_chars = track.style.as_ref().and_then(|s| s.max_chars);
         Rules {
-            max_chars: style_chars.map_or(if wide { 42 } else { 32 }, |n| n.max(1) as usize),
+            max_chars: style_chars
+                .map_or_else(|| default_max_chars(settings), |n| n.max(1) as usize),
             max_lines: 2,
             min_duration: 1.0,
             max_duration: 3.5,
