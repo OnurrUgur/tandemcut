@@ -668,7 +668,7 @@ impl GpuCompositor {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::compose::{Compositor, Layer};
+    use crate::compose::{Compositor, Layer, framer_places_exactly};
     use tandemcut_media::Framing;
 
     /// The PSNR the GPU's frames must reach against the CPU's, on every plane (D3).
@@ -907,14 +907,28 @@ pub(crate) mod tests {
     fn gpu_golden_frames_match_the_cpu_reference() {
         let (w, h) = (320, 180);
         let background = Yuv::from_rgb(0x33, 0x44, 0x55);
-        let Some(mut gpu) = gpu_or_skip(w, h, background) else {
-            return;
-        };
         let video = Arc::new(nv12(w, h, 1));
         let wide = Arc::new(nv12(213, 97, 2));
         let tall = Arc::new(nv12(90, 161, 3));
         let image = Arc::new(rgba(120, 75));
         let tiny = Arc::new(rgba(3, 2));
+        // Lone plain frames the framer would move (D3, "Fast path"), so the render composes them
+        // on either engine: a phone clip held upright, a 4:3 clip filled, an odd size.
+        let portrait = Arc::new(nv12(180, 320, 4));
+        let four_three = Arc::new(nv12(240, 180, 5));
+        let odd = Arc::new(nv12(179, 99, 6));
+        for (source, framing) in [
+            (&portrait, Framing::Fill),
+            (&portrait, Framing::Fit),
+            (&four_three, Framing::Fill),
+            (&odd, Framing::Fill),
+        ] {
+            let size = (source.width, source.height);
+            assert!(!framer_places_exactly(size, (w, h), framing), "{size:?}");
+        }
+        let Some(mut gpu) = gpu_or_skip(w, h, background) else {
+            return;
+        };
         let cases: Vec<(&str, Layers)> = vec![
             ("background alone", vec![]),
             (
@@ -928,6 +942,31 @@ pub(crate) mod tests {
             (
                 "odd-sized video fitted",
                 vec![(Arc::clone(&tall), look(Framing::Fit))],
+            ),
+            (
+                "a portrait video filled",
+                vec![(Arc::clone(&portrait), look(Framing::Fill))],
+            ),
+            (
+                "a portrait video fitted",
+                vec![(Arc::clone(&portrait), look(Framing::Fit))],
+            ),
+            (
+                "a 4:3 video filled",
+                vec![(Arc::clone(&four_three), look(Framing::Fill))],
+            ),
+            (
+                "an odd-sized video filled, and fitted over it at half opacity",
+                vec![
+                    (Arc::clone(&odd), look(Framing::Fill)),
+                    (
+                        Arc::clone(&odd),
+                        Look {
+                            opacity: 0.5,
+                            ..look(Framing::Fit)
+                        },
+                    ),
+                ],
             ),
             (
                 "half opacity over a video",

@@ -2,6 +2,9 @@
 // Values are BT.709 limited-range Y'CbCr code values (0 to 255); luma is composed at each pixel's
 // centre, chroma at the centre of each 2 × 2 block. One invocation of `clear` and `layer` works one
 // 2 × 2 block: its four luma samples and its chroma sample, so no two invocations share a value.
+// Each sample is blended on its own: chroma takes the coverage and the image alpha at the block's
+// centre, not an average of the four luma samples' (D3: "sample by sample"). Rounding is from
+// `f32`, as on the CPU, so a value within about 1e-5 of an exact .5 tie may round either way.
 
 struct Frame {
     // Output width and height, both even.
@@ -191,7 +194,10 @@ fn compose_layer(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    // Chroma, at the centre of the 2 × 2 block.
+    // Chroma, at the centre of the 2 × 2 block. The source's half-size chroma plane is sampled at
+    // half the source point, so its samples are taken as sited at the centre of their 2 × 2 block,
+    // on purpose and for every source (H.264 and HEVC are usually left-sited): it is what
+    // `compose.rs` does, and both paths must place chroma the same way (D3, "Chroma siting").
     let half = frame.size / 2u;
     if (block.x >= half.x || block.y >= half.y) {
         return;
