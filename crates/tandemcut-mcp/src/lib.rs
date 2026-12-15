@@ -136,6 +136,10 @@ pub struct Options {
     /// The `tandemcut` program, which `transcribe` runs in the background. Without it the
     /// server offers no transcriptions; `tandemcut mcp` passes itself.
     pub program: Option<PathBuf>,
+    /// Folders outside `dir` whose media the agent may use too, such as a shared music folder:
+    /// `tandemcut mcp --allow-media <folder>` (#117), each with everything under it. Every other
+    /// file outside `dir` is refused, a project's own folder included when it is outside `dir`.
+    pub allow_media: Vec<PathBuf>,
 }
 
 /// Serves the tools on stdin and stdout until the client disconnects.
@@ -205,6 +209,7 @@ impl Server {
                     path: options.project,
                     actor: options.actor,
                     program: options.program,
+                    allow_media: options.allow_media,
                     session: None,
                     seen_rev: None,
                 }),
@@ -331,6 +336,7 @@ struct State {
     path: Option<PathBuf>,
     actor: Option<Actor>,
     program: Option<PathBuf>,
+    allow_media: Vec<PathBuf>,
     session: Option<Session>,
     /// The revision the agent last saw: read with `summary`, `get_project` or `open_project`, or
     /// reached by its own write when nothing else changed in between. The default `base`, so an
@@ -483,6 +489,20 @@ impl State {
     }
 
     fn apply(&mut self, ops: Vec<Op>, base: Option<u64>, client: Option<&str>) -> Outcome {
+        // An asset's file is the one way an edit reaches media, and the agent reaches only the
+        // media the server lets it (#117).
+        let folder = project_folder(&self.path()?)?;
+        for asset in added_assets(&ops) {
+            let given = asset
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let named = match asset.get("id").and_then(Value::as_str) {
+                Some(id) => format!("asset {id} ({given:?})"),
+                None => format!("{given:?}"),
+            };
+            self.fenced(&folder, given, &named)?;
+        }
         let seen = self.seen_rev;
         let session = self.session(client)?;
         let base = base
@@ -762,6 +782,8 @@ impl State {
                 ));
             }
         };
+        let (project, _, _) = self.project_on_disk()?;
+        self.check_assets(&project, &project_folder(&self.path()?)?)?;
         let Some(program) = self.program.clone() else {
             return Err(Failure::new(
                 "UNAVAILABLE",
@@ -828,32 +850,76 @@ impl State {
         job_reply(job)
     }
 
-    /// A media file inside the server's folder, as `open_project` allows: the agent reaches no
-    /// other files through the server. Checked with links resolved.
-    fn media_in_dir(&self, given: &str) -> Result<PathBuf, Failure> {
+    /// The folders whose media the agent may use, links resolved: the server's own and each
+    /// `--allow-media` folder.
+    fn media_roots(&self) -> Result<Vec<PathBuf>, Failure> {
         let dir = self
             .dir
             .canonicalize()
             .map_err(|e| Failure::new("ERROR", format!("cannot read the server's folder: {e}")))?;
-        // Whether the path is inside the folder is settled before whether it exists, so the
-        // answer for a path outside is the same either way and says nothing about the disk.
-        let path = resolved(&dir.join(given));
-        if !path.starts_with(&dir) {
-            return Err(Failure::bad_input(format!(
-                "{given:?} is not inside the folder the server runs in ({})",
-                self.dir.display()
-            )));
+        let mut roots = vec![dir];
+        // A folder that has gone since the server started allows nothing.
+        roots.extend(
+            self.allow_media
+                .iter()
+                .filter_map(|d| d.canonicalize().ok()),
+        );
+        Ok(roots)
+    }
+
+    /// `given`, relative to `from` or absolute, with `.`, `..` and links resolved, when it is
+    /// inside a folder of [`media_roots`](Self::media_roots). Every path to media the agent gives
+    /// or the project names goes through here (#117). The answer for a path outside is
+    /// `BAD_INPUT` whether or not the file exists, so it says nothing about the rest of the disk.
+    fn fenced(&self, from: &Path, given: &str, named: &str) -> Result<PathBuf, Failure> {
+        let roots = self.media_roots()?;
+        // A path that cannot be resolved is refused as outside: its links cannot be checked.
+        if let Some(path) = resolved(&from.join(given))
+            && roots.iter().any(|root| path.starts_with(root))
+        {
+            return Ok(path);
         }
+        Err(Failure::bad_input(format!(
+            "{named} is not inside the folder the server runs in ({}) or a folder allowed with \
+             --allow-media: the agent reaches no other files. A person can let it use another \
+             folder by starting the server with `tandemcut mcp --allow-media <folder>`",
+            self.dir.display()
+        )))
+    }
+
+    /// Every asset of `project`, whose paths start at `folder`, is media the agent may use:
+    /// checked before a tool reads media for a picture, a transcription or a render (#117).
+    fn check_assets(&self, project: &Project, folder: &Path) -> Result<(), Failure> {
+        for asset in &project.assets {
+            self.fenced(
+                folder,
+                &asset.path,
+                &format!("asset {} ({:?})", asset.id, asset.path),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A media file the agent names for `add_media`: relative paths start at the server's
+    /// folder, and the file must be inside it or an allowed folder.
+    fn media_in_dir(&self, given: &str) -> Result<PathBuf, Failure> {
+        let path = self.fenced(&self.dir, given, &format!("{given:?}"))?;
+        // Whether the path is inside is settled before whether it exists (above), so the
+        // answer for a path outside says nothing about the disk.
         if !path.exists() {
             return Err(Failure::new("NOT_FOUND", format!("{given} does not exist")));
         }
         if !path.is_file() {
             return Err(Failure::bad_input(format!("{given:?} is not a file")));
         }
-        // The folder as the person sees it, not resolved through links, so the asset's path is
-        // relative to the project folder as they know it (a temporary folder on macOS is a link).
-        let inside = path.strip_prefix(&dir).unwrap_or(&path);
-        Ok(self.dir.join(inside))
+        // Inside the server's folder, the folder as the person sees it, not resolved through
+        // links, so the asset's path is relative to the project folder as they know it (a
+        // temporary folder on macOS is a link).
+        let dir = self.media_roots()?.swap_remove(0);
+        Ok(match path.strip_prefix(&dir) {
+            Ok(inside) => self.dir.join(inside),
+            Err(_) => path,
+        })
     }
 
     /// The project file as it is now, the folder its media paths start from, and which state it
@@ -896,6 +962,7 @@ impl State {
         }
         let width = args.picture_width()?;
         let (project, base, shown) = self.project_on_disk()?;
+        self.check_assets(&project, &project_folder(&self.path()?)?)?;
         let size = size_for_width(&project, width);
         let frame = still(&project, &base, at, Some(size)).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&frame.picture).map_err(picture_failure)?;
@@ -924,6 +991,7 @@ impl State {
             })?;
         let width = args.picture_width()?;
         let (project, base, shown) = self.project_on_disk()?;
+        self.check_assets(&project, &project_folder(&self.path()?)?)?;
         let sheet = contact_sheet(&project, &base, count, width).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&sheet.picture).map_err(picture_failure)?;
         let (w, h) = (sheet.picture.width, sheet.picture.height);
@@ -1246,6 +1314,26 @@ fn client_actor(client: Option<&str>) -> Actor {
     })
 }
 
+/// The folder a project's asset paths start at: the project file's own, as an absolute path.
+fn project_folder(project_file: &Path) -> Result<PathBuf, Failure> {
+    let file = std::path::absolute(project_file)
+        .map_err(|e| Failure::new("ERROR", format!("cannot find the project file: {e}")))?;
+    Ok(file.parent().unwrap_or(Path::new("/")).to_owned())
+}
+
+/// The assets that `ops` add, batches included.
+fn added_assets(ops: &[Op]) -> Vec<&Map<String, Value>> {
+    let mut out = Vec::new();
+    for op in ops {
+        match op {
+            Op::AddAsset { asset, .. } => out.push(asset),
+            Op::Batch { ops } => out.extend(added_assets(ops)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// How many new IDs a done transcription lists.
 const CREATED_IDS_SHOWN: usize = 10;
 
@@ -1400,26 +1488,36 @@ fn outcome_failure(id: &str, outcome: &Value) -> Failure {
     }
 }
 
-/// `path` with `.`, `..` and links resolved: the nearest part of it that exists is resolved on
-/// disk, through links, and the rest, which cannot be a link, by its names alone.
-fn resolved(path: &Path) -> PathBuf {
-    let parts: Vec<Component> = path.components().collect();
-    for known in (0..=parts.len()).rev() {
-        let Ok(mut out) = parts[..known].iter().collect::<PathBuf>().canonicalize() else {
-            continue;
-        };
-        for part in &parts[known..] {
-            match part {
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::Normal(name) => out.push(name),
-                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+/// `path` with `.`, `..` and links resolved, one name at a time from the start: each part that
+/// exists is resolved on disk, through links, and `..` steps back from what the path reached so
+/// far. So `missing/../link/x` follows `link` wherever it points, as the agent's later reads would
+/// (#117). `None` when a part cannot be resolved for any reason but not existing (a dangling link,
+/// a link loop, a name past the system's path length, a file in the middle of the path): only a
+/// part that is truly missing goes on by its name alone.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+                continue;
             }
+            Component::CurDir => continue,
+            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => out.push(part),
         }
-        return out;
+        match out.canonicalize() {
+            Ok(real) => out = real,
+            // Only a name that is truly missing goes on by its name. A name too long to look up,
+            // a loop, a folder that cannot be read or a file in the middle of the path cannot be
+            // checked, so they count as unresolved.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && matches!(out.symlink_metadata(),
+                        Err(m) if m.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(_) => return None,
+        }
     }
-    path.to_path_buf()
+    Some(out)
 }
 
 fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {
@@ -1690,13 +1788,13 @@ mod tests {
         fs::create_dir(dir.join("media")).unwrap();
         assert_eq!(
             resolved(&dir.join("media/gone/../clip.mp4")),
-            dir.join("media/clip.mp4")
+            Some(dir.join("media/clip.mp4"))
         );
         assert_eq!(
             resolved(&dir.join("media/gone/../../../x.mp4")),
-            dir.parent().unwrap().join("x.mp4")
+            Some(dir.parent().unwrap().join("x.mp4"))
         );
-        assert_eq!(resolved(&dir.join("./media/.")), dir.join("media"));
+        assert_eq!(resolved(&dir.join("./media/.")), Some(dir.join("media")));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1708,8 +1806,85 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("away")).unwrap();
         assert_eq!(
             resolved(&dir.join("away/none.mp4")),
-            outside.join("none.mp4")
+            Some(outside.join("none.mp4"))
         );
+        // A part that exists but cannot be resolved: a dangling link, a loop, a path too long.
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
+        assert_eq!(resolved(&dir.join("dangling/x.mp4")), None);
+        assert_eq!(resolved(&dir.join("loop/x.mp4")), None);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// The reviewer's case on #119: folders so deep that resolving the path fails with a name too
+    /// long, while the short path through a link still opens. The link must not be trusted. Linux
+    /// only: macOS limits the path a link expands to as well, so it cannot build this tree; the
+    /// test below covers the same hole there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_too_deep_to_resolve_is_not_trusted() {
+        let dir = scratch("deep");
+        let outside = scratch("deep-target");
+        // Each level is made through a link to the one before, so no path given to the system is
+        // long; the whole is past Linux's PATH_MAX (4096).
+        let mut through = PathBuf::from(".");
+        for level in 0..18 {
+            let name = char::from(b'a' + level).to_string().repeat(240);
+            fs::create_dir(dir.join(&through).join(&name)).unwrap();
+            let link = format!("j{level}");
+            std::os::unix::fs::symlink(through.join(&name), dir.join(&link)).unwrap();
+            through = PathBuf::from(link);
+        }
+        std::os::unix::fs::symlink(&outside, dir.join(&through).join("linkout")).unwrap();
+        std::os::unix::fs::symlink(&through, dir.join("s")).unwrap();
+        assert!(dir.join("s/linkout").exists(), "the short path opens");
+        assert!(
+            dir.join("s/linkout").canonicalize().is_err(),
+            "this system resolves the whole path, so it tests nothing"
+        );
+        assert_eq!(resolved(&dir.join("s/linkout/secret.mp4")), None);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// The reviewer's exact shape on #119: the link to the deep folder resolves, to a path just
+    /// under the system's limit, and only the next name, a link outside, crosses it. Looking that
+    /// name up fails with a name too long, not with "not found", so it must not be trusted.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_link_whose_name_crosses_the_path_limit_is_not_trusted() {
+        const PATH_MAX: usize = if cfg!(target_os = "macos") {
+            1024
+        } else {
+            4096
+        };
+        let dir = scratch("limit");
+        let outside = scratch("limit-target");
+        // The deep folder's whole path: short enough to resolve, too short to add "/linkout".
+        let wanted = PATH_MAX - 4;
+        let mut left = wanted - dir.as_os_str().len();
+        let mut deep = PathBuf::new();
+        let mut letter = b'a';
+        while left > 0 {
+            let mut step = left.min(241);
+            if left - step == 1 {
+                step -= 1;
+            }
+            deep.push(char::from(letter).to_string().repeat(step - 1));
+            letter += 1;
+            left -= step;
+        }
+        fs::create_dir_all(dir.join(&deep)).unwrap();
+        assert_eq!(dir.join(&deep).as_os_str().len(), wanted);
+        std::os::unix::fs::symlink(&deep, dir.join("s")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("s/linkout")).unwrap();
+        assert!(dir.join("s").canonicalize().is_ok(), "s must resolve");
+        assert!(dir.join("s/linkout").exists(), "the short path opens");
+        assert_eq!(resolved(&dir.join("s/linkout/secret.mp4")), None);
+        // A file in the middle of a path cannot be opened either.
+        fs::write(dir.join("file"), "").unwrap();
+        assert_eq!(resolved(&dir.join("file/x.mp4")), None);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
     }
