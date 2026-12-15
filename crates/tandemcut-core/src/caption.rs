@@ -12,6 +12,18 @@ const SIZE: f64 = 1.0 / 30.0;
 /// Where captions sit by default: the center of the caption, from 0 (top) to 1 (bottom).
 const Y: f64 = 0.8;
 
+/// Characters a caption line holds when its track sets no `max_chars`: 32 when the output is not
+/// wider than it is tall (vertical and square), 42 when it is. `transcribe` breaks lines the same
+/// way, and the renderer breaks each caption again with it, so captions made for one shape stay
+/// on screen after the project changes to another (#29).
+pub fn default_max_chars(settings: &Settings) -> usize {
+    if settings.width > settings.height {
+        42
+    } else {
+        32
+    }
+}
+
 /// The presets, by name.
 pub const PRESETS: [&str; 3] = ["clean", "bold-highlight", "boxed"];
 
@@ -79,7 +91,8 @@ pub struct Look {
     pub y: f64,
     pub caption_box: Option<(String, f64)>,
     pub uppercase: bool,
-    pub max_chars: Option<usize>,
+    /// Characters a line holds, at most; a longer word gets a line of its own.
+    pub max_chars: usize,
     /// The track's language, for capital letters.
     pub language: Option<String>,
 }
@@ -123,7 +136,9 @@ impl Look {
                 .as_ref()
                 .map(|b| (b.color.clone(), b.padding.unwrap_or(0.0))),
             uppercase: s.uppercase.unwrap_or(false),
-            max_chars: s.max_chars.map(|n| n.max(1) as usize),
+            max_chars: s
+                .max_chars
+                .map_or_else(|| default_max_chars(settings), |n| n.max(1) as usize),
             language: None,
         }
     }
@@ -201,13 +216,10 @@ pub fn layout(caption: &Caption, look: &Look) -> Layout {
             .map(|p| p.iter().map(|w| shown(w.text.trim())).collect())
             .collect()
     };
-    let mut lines = Vec::new();
-    for paragraph in paragraphs {
-        match look.max_chars {
-            None => lines.push(paragraph),
-            Some(max) => lines.extend(wrap(paragraph, max)),
-        }
-    }
+    let lines = paragraphs
+        .into_iter()
+        .flat_map(|paragraph| wrap(paragraph, look.max_chars))
+        .collect();
 
     let spans = if words.is_empty() || look.highlight.is_none() {
         vec![Span {
@@ -461,7 +473,7 @@ mod tests {
         }
     }
 
-    fn look(max_chars: Option<usize>, highlight: bool) -> Look {
+    fn look(max_chars: usize, highlight: bool) -> Look {
         Look {
             font: None,
             family: None,
@@ -497,7 +509,7 @@ mod tests {
     #[test]
     fn lines_break_between_words() {
         let c = caption("one two three four five", None);
-        let l = layout(&c, &look(Some(9), true));
+        let l = layout(&c, &look(9, true));
         assert_eq!(
             l.lines,
             [vec!["one", "two"], vec!["three"], vec!["four", "five"]]
@@ -514,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn a_generated_two_line_caption_keeps_its_line_break_without_max_chars() {
+    fn a_generated_two_line_caption_keeps_its_line_break() {
         let c = caption(
             "Here we\ngo again",
             Some(vec![
@@ -524,7 +536,7 @@ mod tests {
                 ("again", 1.6, 2.0),
             ]),
         );
-        let l = layout(&c, &look(None, true));
+        let l = layout(&c, &look(32, true));
         assert_eq!(l.lines, [vec!["Here", "we"], vec!["go", "again"]]);
         // The spans still count words over all lines.
         assert_eq!(l.spans.iter().filter_map(|s| s.word).max(), Some(3));
@@ -539,12 +551,12 @@ mod tests {
         ]);
         let one_line = caption("Hi there you", words.clone());
         assert_eq!(
-            layout(&one_line, &look(None, true)).lines,
+            layout(&one_line, &look(32, true)).lines,
             [vec!["Hi", "there", "you"]]
         );
         let edited = caption("Hello\nthere you", words);
         assert_eq!(
-            layout(&edited, &look(None, true)).lines,
+            layout(&edited, &look(32, true)).lines,
             [vec!["Hi", "there", "you"]]
         );
     }
@@ -559,7 +571,7 @@ mod tests {
                 ("you", 2.1, 2.4),
             ]),
         );
-        let l = layout(&c, &look(None, true));
+        let l = layout(&c, &look(32, true));
         let spans: Vec<(f64, f64, Option<usize>)> =
             l.spans.iter().map(|s| (s.start, s.end, s.word)).collect();
         assert_eq!(

@@ -429,7 +429,7 @@
           ]
         },
         "framing": {
-          "description": "Video and image clips whose picture has another shape than the project: `fill` covers\nthe frame and crops the edges (default for video), `fit` shows the whole picture with\nbars in the background color (default for images). A `transform` still applies on top.",
+          "description": "Video and image clips whose picture has another shape than the project: `fill` covers\nthe frame and crops the edges (default for video), `fit` shows the whole picture with\nbars where the tracks below, or the background color, show through (default for images).\nA `transform` still applies on top.",
           "type": [
             "string",
             "null"

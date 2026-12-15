@@ -451,7 +451,8 @@ fn transition_arg(s: &str) -> Result<TransitionArg, String> {
 pub enum FramingArg {
     /// Cover the frame and crop the edges (default for video).
     Fill,
-    /// Show the whole picture, with bars in the background color (default for images).
+    /// Show the whole picture, with bars where the tracks below or the background show through
+    /// (default for images).
     Fit,
 }
 

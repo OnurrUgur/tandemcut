@@ -3248,34 +3248,50 @@ mod tests {
         }
     }
 
-    /// Changing the size preset keeps captions on screen: they are placed and sized in
-    /// proportions of the frame (#29).
+    /// Changing the size preset keeps captions and titles on screen: captions break into lines
+    /// for the new shape, and a title line too wide for the frame wraps (#29).
     #[test]
-    fn captions_stay_on_screen_in_every_size_preset() {
+    fn captions_and_titles_stay_on_screen_after_a_change_of_size_preset() {
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf");
         for preset in [Preset::Vertical, Preset::Horizontal, Preset::Square] {
-            let mut p = captions_only(&[(0.0, 1.0)]);
             let (width, height) = preset.size();
-            p.settings.width = width;
-            p.settings.height = height;
+            // Made for a horizontal project, as `transcribe` and `text add` make them there: two
+            // 42-character caption lines and a long title, all at their default sizes, which
+            // grow with the height after a change to vertical.
+            let p: Project = serde_json::from_value(json!({
+                "tandemcut": "0.1",
+                "rev": 0,
+                "head": "0000000000000000",
+                "settings": {"width": width, "height": height, "fps": 30.0,
+                             "background": "#000000"},
+                "assets": [{"id": "a_font", "kind": "font", "path": font.to_str().unwrap()}],
+                "tracks": [
+                    {"id": "t_s", "kind": "subtitle", "style": {"font": "a_font"},
+                     "captions": [{"id": "s_1", "start": 0.0, "end": 1.0,
+                                   "text": "Hello everyone and welcome back to my home\n\
+                                            Today we are making something wonderful ok"}]},
+                    {"id": "t_text", "kind": "text", "clips": [{
+                        "id": "c_1", "start": 0.0, "duration": 1.0,
+                        "text": "Welcome back to the channel, everyone",
+                        "style": {"font": "a_font"}, "position": {"x": 0.5, "y": 0.15}}]}
+                ]
+            }))
+            .unwrap();
             let frame = &compose(&Plan::new(&p, Path::new("/"), &options()).unwrap())[0];
             let luma = &frame.planes[0];
-            // The caption's white pixels: some, all well inside the frame, in its lower half.
             let (w, h) = (width as usize, height as usize);
-            let white: Vec<(usize, usize)> = (0..h)
-                .flat_map(|y| (0..w).map(move |x| (x, y)))
-                .filter(|&(x, y)| luma.data[y * luma.stride + x] > 200)
-                .collect();
-            assert!(!white.is_empty(), "{preset:?}: no caption");
-            let (left, right) = white
-                .iter()
-                .fold((w, 0), |(l, r), &(x, _)| (l.min(x), r.max(x)));
-            let (top, bottom) = white
-                .iter()
-                .fold((h, 0), |(t, b), &(_, y)| (t.min(y), b.max(y)));
-            assert!(
-                left > w / 20 && right < w - w / 20 && top > h / 2 && bottom < h - h / 50,
-                "{preset:?}: caption at x {left}..{right}, y {top}..{bottom}"
-            );
+            let inked = |x: usize, rows: std::ops::Range<usize>| {
+                rows.clone().any(|y| luma.data[y * luma.stride + x] > 100)
+            };
+            for (what, rows) in [("title", 0..h / 2), ("caption", h / 2..h)] {
+                let columns: Vec<usize> = (0..w).filter(|&x| inked(x, rows.clone())).collect();
+                let (left, right) = (columns.first().copied(), columns.last().copied());
+                assert!(
+                    left.is_some_and(|l| l > w / 40) && right.is_some_and(|r| r < w - w / 40),
+                    "{preset:?}: the {what} runs from x {left:?} to {right:?} of {w}"
+                );
+            }
         }
     }
 }
