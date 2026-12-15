@@ -180,8 +180,6 @@ Tools: `history`, `summary`, `undo`.
 
 ## What the agent can't do yet
 
-- **Fades in the picture.** Fades and cross-fades work on the sound; the picture still cuts:
-  [#28](https://github.com/OnurrUgur/tandemcut/issues/28).
 - **Rendering off macOS.** The render encodes with VideoToolbox, so it works on a Mac only;
   elsewhere a render fails with `RENDER_FAILED`:
   [#41](https://github.com/OnurrUgur/tandemcut/issues/41).

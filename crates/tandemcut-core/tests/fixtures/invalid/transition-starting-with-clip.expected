@@ -1,0 +1,1 @@
+$.tracks[0].clips[1].start: clip c_2 starts with clip c_1, so its transition_in has no clip before it to fade from; start it later or remove the transition

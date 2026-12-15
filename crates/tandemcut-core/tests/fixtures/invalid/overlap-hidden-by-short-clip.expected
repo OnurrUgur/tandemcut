@@ -1,1 +1,2 @@
-$.tracks[0].clips[2].start: clip c_3 overlaps clip c_1 by 0.15 s on track t_main; clips on one track must not overlap (use transition_in for a fade)
+$.tracks[0].clips[1].transition_in.duration: the transition into clip c_2 lasts 0.3 s, longer than clip c_2 (0.1 s); make it at most 0.1 s
+$.tracks[0].clips[2].start: clip c_3 overlaps clip c_1 by 0.15 s on track t_main; a clip may overlap only the clip right before it (clip c_2), by its transition_in

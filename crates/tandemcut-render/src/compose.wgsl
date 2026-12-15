@@ -221,6 +221,67 @@ fn compose_layer(@builtin(global_invocation_id) id: vec3<u32>) {
     chroma[at] = vec2<f32>(over(out.x, value.x, f, alpha), over(out.y, value.y, f, alpha));
 }
 
+// A cross-fade (#28): the two clips of a transition each change the planes below them, and
+// both changes are added, as on the CPU. `keep_below` saves the planes before the outgoing
+// layer; after it `swap_change` puts them back and keeps its change instead; after the incoming
+// layer `add_change` adds that change. Each works one 2 × 2 block of the whole frame, as `clear`.
+@group(2) @binding(0) var<storage, read_write> luma_kept: array<f32>;
+@group(2) @binding(1) var<storage, read_write> chroma_kept: array<vec2<f32>>;
+
+fn block_of(id: vec3<u32>) -> bool {
+    let blocks = frame.size / 2u;
+    return id.x < blocks.x && id.y < blocks.y;
+}
+
+@compute @workgroup_size(8, 8)
+fn keep_below(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!block_of(id)) {
+        return;
+    }
+    for (var dy = 0u; dy < 2u; dy++) {
+        for (var dx = 0u; dx < 2u; dx++) {
+            let at = (2u * id.y + dy) * frame.size.x + 2u * id.x + dx;
+            luma_kept[at] = luma[at];
+        }
+    }
+    let at = id.y * (frame.size.x / 2u) + id.x;
+    chroma_kept[at] = chroma[at];
+}
+
+@compute @workgroup_size(8, 8)
+fn swap_change(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!block_of(id)) {
+        return;
+    }
+    for (var dy = 0u; dy < 2u; dy++) {
+        for (var dx = 0u; dx < 2u; dx++) {
+            let at = (2u * id.y + dy) * frame.size.x + 2u * id.x + dx;
+            let below = luma_kept[at];
+            luma_kept[at] = luma[at] - below;
+            luma[at] = below;
+        }
+    }
+    let at = id.y * (frame.size.x / 2u) + id.x;
+    let below = chroma_kept[at];
+    chroma_kept[at] = chroma[at] - below;
+    chroma[at] = below;
+}
+
+@compute @workgroup_size(8, 8)
+fn add_change(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (!block_of(id)) {
+        return;
+    }
+    for (var dy = 0u; dy < 2u; dy++) {
+        for (var dx = 0u; dx < 2u; dx++) {
+            let at = (2u * id.y + dy) * frame.size.x + 2u * id.x + dx;
+            luma[at] = luma[at] + luma_kept[at];
+        }
+    }
+    let at = id.y * (frame.size.x / 2u) + id.x;
+    chroma[at] = chroma[at] + chroma_kept[at];
+}
+
 // A code value rounded to the nearest and clamped to 0 to 255, as the CPU's saturating cast does.
 fn byte(v: f32) -> u32 {
     return u32(clamp(floor(v + 0.5), 0.0, 255.0));

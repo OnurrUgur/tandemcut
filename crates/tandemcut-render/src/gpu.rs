@@ -52,6 +52,11 @@ pub(crate) struct Gpu {
     clear: wgpu::ComputePipeline,
     layer: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
+    /// The planes below a cross-fade, kept between its two layers (#28).
+    kept_layout: wgpu::BindGroupLayout,
+    keep_below: wgpu::ComputePipeline,
+    swap_change: wgpu::ComputePipeline,
+    add_change: wgpu::ComputePipeline,
     /// A 1 × 1 texture bound as an image's second plane, which it does not have.
     blank: wgpu::TextureView,
 }
@@ -222,6 +227,14 @@ impl Gpu {
         let clear = pipeline("clear", &[Some(&frame_layout)]);
         let layer = pipeline("compose_layer", &[Some(&frame_layout), Some(&layer_layout)]);
         let pack = pipeline("pack", &[Some(&frame_layout)]);
+        let kept_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kept"),
+            entries: &[entry(0, storage), entry(1, storage)],
+        });
+        let kept = [Some(&frame_layout), None, Some(&kept_layout)];
+        let keep_below = pipeline("keep_below", &kept);
+        let swap_change = pipeline("swap_change", &kept);
+        let add_change = pipeline("add_change", &kept);
         let blank = device
             .create_texture(&texture_descriptor(wgpu::TextureFormat::Rg8Uint, 1, 1))
             .create_view(&Default::default());
@@ -236,6 +249,10 @@ impl Gpu {
             clear,
             layer,
             pack,
+            kept_layout,
+            keep_below,
+            swap_change,
+            add_change,
             blank,
         }
     }
@@ -298,6 +315,9 @@ pub(crate) struct GpuCompositor {
     ring: Vec<wgpu::Buffer>,
     next_buffer: usize,
     in_flight: VecDeque<InFlight>,
+    /// The planes below a cross-fade and their bind group, made at the first one (#28): most
+    /// renders have none, and they take 6 bytes a pixel.
+    kept: Option<wgpu::BindGroup>,
 }
 
 impl GpuCompositor {
@@ -397,6 +417,7 @@ impl GpuCompositor {
             ring,
             next_buffer: 0,
             in_flight: VecDeque::new(),
+            kept: None,
         })
     }
 
@@ -438,13 +459,18 @@ impl GpuCompositor {
         let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
-        // Each layer that shows: its slot, and its blocks to dispatch.
-        let mut drawn: Vec<(usize, (u32, u32))> = Vec::with_capacity(layers.len());
+        // Each layer that shows: its slot, its blocks to dispatch, and whether it is blended
+        // with the one drawn before it (only while that one shows, as on the CPU).
+        let mut drawn: Vec<(usize, (u32, u32), bool)> = Vec::with_capacity(layers.len());
+        let mut previous_shows = false;
         for (frame, look) in layers {
             let map = Mapping::new((frame.width, frame.height), (self.width, self.height), look);
             let Some((left, top, right, bottom)) = map.bounds((self.width, self.height)) else {
+                previous_shows = false;
                 continue;
             };
+            let with_previous = look.with_previous && previous_shows;
+            previous_shows = true;
             let first = ((left / 2) as u32, (top / 2) as u32);
             let blocks = (
                 (right.div_ceil(2) - left / 2) as u32,
@@ -469,7 +495,36 @@ impl GpuCompositor {
                 values.extend(v.to_le_bytes());
             }
             gpu.queue.write_buffer(&self.slots[slot].params, 0, &values);
-            drawn.push((slot, blocks));
+            drawn.push((slot, blocks, with_previous));
+        }
+        if drawn.iter().any(|d| d.2) && self.kept.is_none() {
+            let pixels = u64::from(self.width) * u64::from(self.height);
+            let storage = |label: &str, size: u64| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            };
+            let (luma, chroma) = (
+                storage("luma kept", pixels * 4),
+                storage("chroma kept", pixels * 2),
+            );
+            self.kept = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kept"),
+                layout: &gpu.kept_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: luma.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: chroma.as_entire_binding(),
+                    },
+                ],
+            }));
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -487,10 +542,30 @@ impl GpuCompositor {
                 (self.height / 2).div_ceil(8),
                 1,
             );
-            pass.set_pipeline(&gpu.layer);
-            for &(slot, (across, down)) in &drawn {
+            let whole = ((self.width / 2).div_ceil(8), (self.height / 2).div_ceil(8));
+            for (i, &(slot, (across, down), with_previous)) in drawn.iter().enumerate() {
+                // A cross-fade adds what each of its two layers changes against the same planes
+                // below them, as `paint` in `compose.rs` does.
+                let pairs = drawn.get(i + 1).is_some_and(|next| next.2);
+                let kept = self.kept.as_ref();
+                if pairs && let Some(kept) = kept {
+                    pass.set_bind_group(2, kept, &[]);
+                    pass.set_pipeline(&gpu.keep_below);
+                    pass.dispatch_workgroups(whole.0, whole.1, 1);
+                }
+                pass.set_pipeline(&gpu.layer);
                 pass.set_bind_group(1, &self.slots[slot].group, &[]);
                 pass.dispatch_workgroups(across.div_ceil(8), down.div_ceil(8), 1);
+                if pairs && let Some(kept) = kept {
+                    pass.set_bind_group(2, kept, &[]);
+                    pass.set_pipeline(&gpu.swap_change);
+                    pass.dispatch_workgroups(whole.0, whole.1, 1);
+                }
+                if with_previous && let Some(kept) = kept {
+                    pass.set_bind_group(2, kept, &[]);
+                    pass.set_pipeline(&gpu.add_change);
+                    pass.dispatch_workgroups(whole.0, whole.1, 1);
+                }
             }
             pass.set_pipeline(&gpu.pack);
             pass.dispatch_workgroups(self.pack_groups.0, self.pack_groups.1, 1);
@@ -919,7 +994,17 @@ pub(crate) mod tests {
             .iter()
             .map(|e| e.name.as_str())
             .collect();
-        assert_eq!(entries, ["clear", "compose_layer", "pack"]);
+        assert_eq!(
+            entries,
+            [
+                "clear",
+                "compose_layer",
+                "keep_below",
+                "swap_change",
+                "add_change",
+                "pack"
+            ]
+        );
     }
 
     #[test]
@@ -978,6 +1063,21 @@ pub(crate) mod tests {
             assert_eq!((frame.width, frame.height), (w, h));
             assert_eq!(frame.planes[0].data.len(), (w * h) as usize);
             assert_eq!(frame.planes[1].data.len(), (w * h / 2) as usize);
+        }
+        // A cross-fade: its planes kept between the two layers, made at the first one.
+        let fading = |opacity: f64, with_previous: bool| Look {
+            opacity,
+            with_previous,
+            ..look(Framing::Fill)
+        };
+        for _ in 0..2 {
+            let frame = compositor
+                .compose(&[
+                    (Arc::clone(&video), fading(0.4, false)),
+                    (Arc::clone(&image), fading(0.6, true)),
+                ])
+                .unwrap();
+            assert_eq!(frame.planes[0].data.len(), (w * h) as usize);
         }
         // Too large for a texture of the device: refused, not a panic.
         let limits = gpu.device.limits();
@@ -1064,6 +1164,51 @@ pub(crate) mod tests {
                         Arc::clone(&wide),
                         Look {
                             opacity: 0.5,
+                            ..look(Framing::Fit)
+                        },
+                    ),
+                ],
+            ),
+            (
+                "a cross-fade of a fitted video into an image, over a video below both",
+                vec![
+                    (Arc::clone(&video), look(Framing::Fill)),
+                    (
+                        Arc::clone(&tall),
+                        Look {
+                            opacity: 0.6,
+                            ..look(Framing::Fit)
+                        },
+                    ),
+                    (
+                        Arc::clone(&image),
+                        Look {
+                            opacity: 0.4,
+                            with_previous: true,
+                            scale: 0.8,
+                            rotation: 12.0,
+                            ..look(Framing::Fit)
+                        },
+                    ),
+                ],
+            ),
+            (
+                "a cross-fade from a video outside the frame: a fade-in over the video below",
+                vec![
+                    (Arc::clone(&video), look(Framing::Fill)),
+                    (
+                        Arc::clone(&wide),
+                        Look {
+                            x: 5.0,
+                            opacity: 0.5,
+                            ..look(Framing::Fill)
+                        },
+                    ),
+                    (
+                        Arc::clone(&tall),
+                        Look {
+                            opacity: 0.5,
+                            with_previous: true,
                             ..look(Framing::Fit)
                         },
                     ),

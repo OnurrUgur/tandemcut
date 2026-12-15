@@ -187,11 +187,11 @@ Clips on the same track must not overlap, except during a transition (see below)
 | `start`, `in`, `out` | video, audio | See Time. Not on image clips. |
 | `start`, `duration` | text, image clips | See Time. |
 | `volume` | video, audio | 0 to 2, default 1. |
-| `fade_in`, `fade_out` | video, audio | Seconds, default 0. |
+| `fade_in`, `fade_out` | video, image, audio | Seconds, default 0. A fade weighs the sound on the equal-power curve and the picture's opacity on a straight line, from 0 at the clip's start and to 0 at its end, at each frame's time, lasting at most the clip; the tracks below, or the background color, show through a fading picture ([D19](decisions.md#d19-fades-and-cross-fades-in-the-picture)). |
 | `transform` | video, image, text | `{ "scale", "x", "y", "rotation" }`, applied after `framing`: `scale` sizes the framed picture about its center (default 1), `rotation` turns it clockwise, in degrees (default 0), and `x` and `y` put its center, from 0 (left/top) to 1 (right/bottom) of the frame (default 0.5). Outside the picture the layer is transparent. Default: full frame, centered. |
 | `framing` | video, image | When the picture has another shape than the project: `fill` covers the frame and crops the edges (default for video), `fit` shows the whole picture, with bars where the tracks below, or the background color, show through (default for images). `transform` still applies on top, so changing the project's size keeps every clip on screen. |
 | `opacity` | video, image, text | 0 to 1, default 1. An image's own alpha applies too. |
-| `transition_in` | video | `{ "type", "duration" }`, type `fade` in v1. The clip starts `duration` seconds before the previous clip on the same track ends, and the two are blended. |
+| `transition_in` | video | `{ "type", "duration" }`, type `fade` in v1. The clip starts `duration` seconds before the previous clip on the same track ends, and the two cross-fade over what they share: the previous clip fades out and this one in, sound and picture, so the tracks below do not show through. `duration` is more than 0 and no longer than either clip, the previous clip starts first, and a clip overlaps no clip but the one right before it. `tandemcut clip set <id> --transition fade:<seconds>` sets it and moves the clip to overlap the previous one by that much; `--transition none` removes it and moves the clip to start where the previous one ends. The `set_clip` operation does not move the clip: send `move_clip` first, then `set_clip`, in one batch. |
 | `text`, `style`, `position`, `animation` | text | See Text clips below. `animation.in` / `animation.out`: `none` or `fade` in v1. |
 
 ### Text clips

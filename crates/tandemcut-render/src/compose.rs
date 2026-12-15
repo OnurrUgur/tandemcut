@@ -58,8 +58,11 @@ pub(crate) struct Look {
     pub(crate) y: f64,
     /// Degrees, clockwise.
     pub(crate) rotation: f64,
-    /// 0 to 1.
+    /// 0 to 1: the clip's opacity times its fade at this frame.
     pub(crate) opacity: f64,
+    /// Blended with the layer just below it against what is below both, as one cross-fade:
+    /// the incoming clip of a transition, over the outgoing one on the same track (#28).
+    pub(crate) with_previous: bool,
 }
 
 impl Look {
@@ -73,6 +76,7 @@ impl Look {
             y: 0.5,
             rotation: 0.0,
             opacity: 1.0,
+            with_previous: false,
         }
     }
 
@@ -86,6 +90,7 @@ impl Look {
             y: t.and_then(|t| t.y).unwrap_or(0.5),
             rotation: t.and_then(|t| t.rotation).unwrap_or(0.0),
             opacity: clip.opacity(),
+            with_previous: false,
         }
     }
 
@@ -102,6 +107,16 @@ impl Look {
     /// size: plain and `fill`. What is below it then never shows.
     pub(crate) fn covers(&self) -> bool {
         self.is_plain() && self.framing == Framing::Fill
+    }
+
+    /// The look with its opacity and blend left out: what places the picture, which a layout
+    /// is kept for while a fade changes only the opacity.
+    pub(crate) fn geometry(&self) -> Look {
+        Look {
+            opacity: 1.0,
+            with_previous: false,
+            ..*self
+        }
     }
 
     /// Whether it can show at all.
@@ -477,7 +492,7 @@ impl Layout {
             .filter(|_| map.is_upright())
             .map(|bounds| Taps::new(&map, bounds, frame, size));
         Layout {
-            key: (frame.width, frame.height, frame.format, look),
+            key: (frame.width, frame.height, frame.format, look.geometry()),
             map,
             bounds,
             taps,
@@ -561,6 +576,8 @@ struct Drawn<'a> {
     /// Source size, in pixels.
     size: (usize, usize),
     opacity: f64,
+    /// Blended with the layer drawn just before it against what was below both (#28).
+    with_previous: bool,
 }
 
 /// Rows of the working planes for one thread: luma rows `rows`, held in `luma`, and chroma rows
@@ -817,7 +834,7 @@ impl Compositor {
                     layer.frame.width,
                     layer.frame.height,
                     layer.frame.format,
-                    layer.look,
+                    layer.look.geometry(),
                 );
                 match last.iter().position(|l| l.key == key) {
                     Some(i) => last.swap_remove(i),
@@ -826,11 +843,21 @@ impl Compositor {
             })
             .collect();
         drop(last);
-        let drawn: Vec<Drawn<'_>> = layers
-            .iter()
-            .zip(&layouts)
-            .filter(|(_, layout)| layout.bounds.is_some())
-            .map(|(layer, layout)| {
+        // A layer blended with the one below it stays so only while that one is drawn: one that
+        // lands outside the frame adds nothing, so blending against what was below it is the
+        // same as drawing over it.
+        let mut kept = Vec::with_capacity(layers.len());
+        let mut previous_kept = false;
+        for (layer, layout) in layers.iter().zip(&layouts) {
+            let shows = layout.bounds.is_some();
+            if shows {
+                kept.push((layer, layout, layer.look.with_previous && previous_kept));
+            }
+            previous_kept = shows;
+        }
+        let drawn: Vec<Drawn<'_>> = kept
+            .into_iter()
+            .map(|(layer, layout, with_previous)| {
                 let frame = layer.frame;
                 let samples = match frame.format {
                     PixelFormat::Rgba => Samples::Image {
@@ -852,6 +879,7 @@ impl Compositor {
                     samples,
                     size: (frame.width as usize, frame.height as usize),
                     opacity: layer.look.opacity.clamp(0.0, 1.0),
+                    with_previous,
                 }
             })
             .collect();
@@ -950,8 +978,32 @@ fn paint(
         for pair in band.chroma.chunks_exact_mut(2) {
             pair.copy_from_slice(&[f32::from(u), f32::from(v)]);
         }
-        for layer in layers {
+        // A cross-fade adds what each of its two layers changes against the same planes below
+        // them: `below` is kept before the first, the first's change moves into `change`, the
+        // planes go back to `below` for the second, then the first's change is added.
+        let mut below: Option<(Vec<f32>, Vec<f32>)> = None;
+        for (i, layer) in layers.iter().enumerate() {
+            let pairs = layers.get(i + 1).is_some_and(|next| next.with_previous);
+            if pairs {
+                below = Some((band.luma.to_vec(), band.chroma.to_vec()));
+            }
             layer.draw(&mut band, per_sample);
+            if pairs && let Some((luma, chroma)) = &mut below {
+                for (planes, kept) in [(&mut *band.luma, luma), (&mut *band.chroma, chroma)] {
+                    for (value, kept) in planes.iter_mut().zip(kept.iter_mut()) {
+                        (*value, *kept) = (*kept, *value - *kept);
+                    }
+                }
+            }
+            if layer.with_previous
+                && let Some((luma, chroma)) = below.take()
+            {
+                for (planes, change) in [(&mut *band.luma, luma), (&mut *band.chroma, chroma)] {
+                    for (value, change) in planes.iter_mut().zip(change) {
+                        *value += change;
+                    }
+                }
+            }
         }
         // Rounded half up, as `round` rounds a positive number, and clamped to 0 to 255 by the
         // saturating cast.
@@ -1265,6 +1317,111 @@ mod tests {
         // (235 + 16) / 2 = 125.5, rounded up; chroma stays grey.
         assert_eq!(luma(&frame, 3, 3), 126);
         assert_eq!(chroma(&frame, 3, 3), (128, 128));
+    }
+
+    #[test]
+    fn a_cross_fade_mixes_both_clips_over_what_is_below_them() {
+        // Two clips of one track fitted into a square frame over a green video below them:
+        // a wide red one (bars above and below) fading out, a tall blue one (bars at the sides)
+        // fading in. Each shows at its weight over the green, wherever the other shows or not.
+        let black = Yuv::from_rgb(0, 0, 0);
+        let (green, red, blue) = (
+            Yuv::from_rgb(0, 200, 0),
+            Yuv::from_rgb(220, 0, 0),
+            Yuv::from_rgb(0, 0, 230),
+        );
+        let below = Arc::new(nv12(40, 40, green));
+        let wide = Arc::new(nv12(40, 20, red));
+        let tall = Arc::new(nv12(20, 40, blue));
+        let fit = |opacity: f64, with_previous: bool| Look {
+            opacity,
+            with_previous,
+            ..look(Framing::Fit)
+        };
+        let mix = |a: u8, b: u8, x: f64| f64::from(a) * (1.0 - x) + f64::from(b) * x;
+        for x in [0.0, 0.25, 0.5, 1.0] {
+            let mut compositor = Compositor::new(40, 40, black);
+            let frame = compositor.compose(&[
+                Layer {
+                    frame: &below,
+                    look: look(Framing::Fill),
+                },
+                Layer {
+                    frame: &wide,
+                    look: fit(1.0 - x, false),
+                },
+                Layer {
+                    frame: &tall,
+                    look: fit(x, true),
+                },
+            ]);
+            let near = |got: u8, want: f64, at: &str| {
+                assert!(
+                    (f64::from(got) - want).abs() <= 0.5 + 1e-9,
+                    "at {x} {at}: got {got}, want {want}"
+                );
+            };
+            // Both clips: their mix, with nothing of the green.
+            near(luma(&frame, 20, 20), mix(red.y, blue.y, x), "the middle");
+            // The red alone (in the blue's side bars): red and green.
+            near(luma(&frame, 2, 20), mix(green.y, red.y, 1.0 - x), "a side");
+            // The blue alone (in the red's bars): blue and green.
+            near(luma(&frame, 20, 2), mix(green.y, blue.y, x), "the top");
+            // Neither: the green.
+            near(luma(&frame, 2, 2), f64::from(green.y), "a corner");
+            let (cb, _) = chroma(&frame, 10, 10);
+            let want = f64::from(red.u) * (1.0 - x) + f64::from(blue.u) * x;
+            near(cb, want, "the middle's Cb");
+        }
+        // Drawn over each other instead, the red would show under the blue halfway through.
+        let mut compositor = Compositor::new(40, 40, black);
+        let over = compositor.compose(&[
+            Layer {
+                frame: &below,
+                look: look(Framing::Fill),
+            },
+            Layer {
+                frame: &wide,
+                look: fit(0.5, false),
+            },
+            Layer {
+                frame: &tall,
+                look: fit(0.5, false),
+            },
+        ]);
+        assert_ne!(
+            f64::from(luma(&over, 20, 20)),
+            mix(red.y, blue.y, 0.5).round()
+        );
+    }
+
+    #[test]
+    fn a_cross_fade_from_a_clip_that_does_not_show_is_a_fade_in() {
+        // The outgoing clip lands outside the frame: the incoming one fades in over the
+        // background, as it would with nothing before it.
+        let black = Yuv::from_rgb(0, 0, 0);
+        let white = Arc::new(nv12(8, 8, Yuv::from_rgb(255, 255, 255)));
+        let away = Look {
+            x: 5.0,
+            opacity: 0.5,
+            ..look(Framing::Fill)
+        };
+        let incoming = Look {
+            opacity: 0.5,
+            with_previous: true,
+            ..look(Framing::Fill)
+        };
+        let frame = Compositor::new(8, 8, black).compose(&[
+            Layer {
+                frame: &white,
+                look: away,
+            },
+            Layer {
+                frame: &white,
+                look: incoming,
+            },
+        ]);
+        assert_eq!(luma(&frame, 3, 3), 126);
     }
 
     #[test]
