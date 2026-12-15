@@ -1246,7 +1246,9 @@ fn client_actor(client: Option<&str>) -> Actor {
     })
 }
 
-/// The probe's kind as the project's.
+/// How many new IDs a done transcription lists.
+const CREATED_IDS_SHOWN: usize = 10;
+
 /// How long `transcribe` waits for its job to get past its checks: long enough that a wrong clip
 /// or language comes back as the tool's own error.
 const TRANSCRIBE_START_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1348,10 +1350,25 @@ fn job_reply(job: TranscribeJob) -> Outcome {
             ))
             .with("job", json!(id))
             .with("state", json!("done"));
-            for key in ["rev", "changed", "created_ids", "summary", "warnings"] {
+            for key in ["rev", "changed", "summary", "warnings"] {
                 if let Some(value) = outcome.get(key) {
                     reply = reply.with(key, value.clone());
                 }
+            }
+            // A long clip makes hundreds of captions: give the count and the first few, and
+            // leave the rest to `get_project`, so the reply stays small (#26).
+            if let Some(Value::Array(ids)) = outcome.get("created_ids") {
+                if ids.len() > CREATED_IDS_SHOWN {
+                    reply.text.push_str(&format!(
+                        " It created {} items; created_ids holds the first {CREATED_IDS_SHOWN}, \
+                         and get_project shows the rest.",
+                        ids.len()
+                    ));
+                }
+                reply = reply.with("created_count", json!(ids.len())).with(
+                    "created_ids",
+                    json!(&ids[..ids.len().min(CREATED_IDS_SHOWN)]),
+                );
             }
             Ok(reply)
         }

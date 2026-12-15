@@ -416,6 +416,12 @@ fn transcribe(
     opts: &EditOpts,
 ) -> Result<ExitCode, Failure> {
     let Some(id) = cmd.job.clone() else {
+        // A dry run recognizes nothing, so it does not wait for another transcription.
+        let _running = if opts.dry_run {
+            None
+        } else {
+            Some(crate::transcribe_job::take(path, "")?)
+        };
         let progress = Progress::Terminal;
         return transcribe_with(path, opts, &progress, |project| {
             crate::transcribe::plan(cmd, project, path, &progress)
@@ -1270,6 +1276,8 @@ pub(crate) enum Failure {
     Input(anyhow::Error),
     /// A speech model that could not be downloaded, or that changed on disk (#15).
     Model(crate::transcribe::ModelFailure),
+    /// Another transcription of the project is running: one at a time, as renders (#118).
+    TranscribeBusy(String),
     Apply(ApplyError),
     /// An undo or redo found that a later change touched the same things.
     UndoConflict(tandemcut_core::Conflict),
@@ -1305,6 +1313,11 @@ impl Failure {
                 EXIT_INVALID_INPUT,
                 json!({"code": "BAD_INPUT", "message": format!("{e:#}")}),
                 vec![format!("{e:#}")],
+            ),
+            Failure::TranscribeBusy(message) => (
+                EXIT_CONFLICT,
+                json!({"code": "TRANSCRIBE_BUSY", "message": message}),
+                vec![message],
             ),
             Failure::Model(e) => (
                 e.exit,

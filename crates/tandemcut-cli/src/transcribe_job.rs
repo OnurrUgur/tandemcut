@@ -157,6 +157,18 @@ impl JobRun {
     }
 }
 
+/// Takes the project's one transcription for `holder` (a job ID, or empty from a terminal),
+/// refused with `TRANSCRIBE_BUSY` while another runs.
+pub(crate) fn take(path: &Path, holder: &str) -> Result<Hold, Failure> {
+    TranscribeJobs::of(path).take(holder).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Failure::TranscribeBusy(e.to_string())
+        } else {
+            Failure::input(anyhow!("cannot start the transcription: {e}"))
+        }
+    })
+}
+
 /// Runs `transcribe` as job `id` of the project at `path`: takes the job's lock, writes the
 /// record, and when `transcribe` returns, ends the record with the result it printed.
 pub(crate) fn run(
@@ -186,7 +198,7 @@ pub(crate) fn run(
         _hold: hold,
     });
     let progress = Progress::Job(Rc::clone(&run));
-    let code = match transcribe(&progress) {
+    let code = match take(&absolute, id).and_then(|_running| transcribe(&progress)) {
         Ok(code) => code,
         Err(failure) => failure.report(true),
     };

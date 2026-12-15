@@ -14,10 +14,15 @@
 //!   it runs. A job whose record has not ended while no process holds its lock was killed:
 //!   [`TranscribeJobs::read`] reports it failed with [`KILLED`].
 //!
+//! - `transcribe.lock`: the project's one transcription (#118), held with an OS lock by the
+//!   process that transcribes, a job or a `tandemcut transcribe` run from a terminal, which
+//!   writes its job ID there. Each transcription loads its own speech model, so they run one at
+//!   a time, as renders do: [`TranscribeJobs::take`] refuses while another holds it.
+//!
 //! Only the newest [`KEEP`] ended jobs are kept; older ones go when a job starts.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,8 +34,7 @@ pub const KEEP: usize = 20;
 
 /// The error code and message of a job whose process ended without saying how it went.
 pub const KILLED_CODE: &str = "KILLED";
-pub const KILLED: &str =
-    "the transcribe process ended before it finished (killed or crashed); nothing was changed";
+pub const KILLED: &str = "the transcribe process ended before it finished (killed or crashed)";
 
 /// The step a job is on before its checks have passed.
 pub const CHECKING: &str = "checking the clips and their media";
@@ -184,6 +188,48 @@ impl TranscribeJobs {
         Ok(Hold { _file: file })
     }
 
+    /// Takes the project's one transcription for `holder`, the job ID, or empty for a
+    /// transcription run from a terminal. While another process holds it, this is refused with
+    /// [`ErrorKind::WouldBlock`] and a message that names the job running, when it is one.
+    pub fn take(&self, holder: &str) -> io::Result<Hold> {
+        fs::create_dir_all(&self.dir)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("transcribe.lock"))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let mut running = String::new();
+                let _ = file.read_to_string(&mut running);
+                return Err(io::Error::new(
+                    ErrorKind::WouldBlock,
+                    self.busy_message(running.trim()),
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(holder.as_bytes())?;
+        Ok(Hold { _file: file })
+    }
+
+    fn busy_message(&self, running: &str) -> String {
+        const ONE: &str = "one transcription per project at a time";
+        match self.read(running) {
+            Ok(job) if !job.ended() => format!(
+                "job {} is already transcribing this project ({}): {ONE}; wait for it to end, and follow it with transcribe_status",
+                job.id, job.step
+            ),
+            _ => format!(
+                "another transcription of this project is running: {ONE}; wait for it to end"
+            ),
+        }
+    }
+
     /// Whether a process holds the lock of job `id`.
     fn held(&self, id: &str) -> bool {
         let Ok(file) = OpenOptions::new().write(true).open(self.lock_file(id)) else {
@@ -306,6 +352,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Temp(dir)
+    }
+
+    #[test]
+    fn one_transcription_runs_per_project_at_a_time() {
+        let t = temp("one");
+        let jobs = TranscribeJobs::of(&t.0.join("film.tandem.json"));
+        let _job = jobs.hold("x1").unwrap();
+        jobs.write(&TranscribeJob::started("x1", &t.0.join("film.tandem.json")))
+            .unwrap();
+        let running = jobs.take("x1").unwrap();
+        let e = jobs.take("x2").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::WouldBlock);
+        assert!(
+            e.to_string().starts_with(&format!(
+                "job x1 is already transcribing this project ({CHECKING})"
+            )),
+            "{e}"
+        );
+        drop(running);
+        let terminal = jobs.take("").unwrap();
+        let e = jobs.take("x3").unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("another transcription of this project is running"),
+            "{e}"
+        );
+        drop(terminal);
+        jobs.take("x3").unwrap();
     }
 
     #[test]

@@ -362,7 +362,9 @@ pub fn all() -> Vec<Tool> {
              transcribe_status, which shows the step (the first run downloads the models, about \
              190 MB) and, when it ends, the result. Only the captions inside each clip's time \
              range are replaced, as one change (one undo step), checked against base like any \
-             edit. Example: {\"clip\": \"c_2\", \"language\": \"tr\"}",
+             edit. One transcription runs per project at a time (TRANSCRIBE_BUSY otherwise): give \
+             track to do several clips. The job goes on if this connection closes, and still \
+             writes its captions. Example: {\"clip\": \"c_2\", \"language\": \"tr\"}",
             Schema::new()
                 .prop(
                     "clip",

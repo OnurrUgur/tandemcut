@@ -1326,6 +1326,27 @@ async fn transcribe_status_shows_a_job_running_done_or_failed() {
         text(&result)
     );
     assert_eq!(data(&result)["created_ids"], json!(["t_subs"]));
+    assert_eq!(data(&result)["created_count"], 1);
+
+    // Hundreds of new captions: the count, and only the first few IDs.
+    let mut many = TranscribeJob::started("x0", &project);
+    let ids: Vec<String> = std::iter::once("t_subs".to_owned())
+        .chain((1..=390).map(|n| format!("s_{n}")))
+        .collect();
+    many.end(
+        json!({"ok": true, "rev": 10, "changed": true, "created_ids": ids,
+        "warnings": [], "summary": "Transcribed c_1"}),
+    );
+    jobs.write(&many).unwrap();
+    let result = call(&client, "transcribe_status", json!({"job": "x0"})).await;
+    assert_eq!(data(&result)["created_count"], 391);
+    assert_eq!(data(&result)["created_ids"].as_array().unwrap().len(), 10);
+    assert_eq!(data(&result)["created_ids"][0], "t_subs");
+    assert!(
+        text(&result).contains("It created 391 items"),
+        "{}",
+        text(&result)
+    );
 
     let mut failed = TranscribeJob::started("x2", &project);
     failed.end(json!({"ok": false, "error": {"code": "MODEL_CHANGED", "message": "the downloaded file changed"}}));
@@ -1344,4 +1365,10 @@ async fn transcribe_status_shows_a_job_running_done_or_failed() {
     jobs.write(&TranscribeJob::started("x3", &project)).unwrap();
     let result = call(&client, "transcribe_status", json!({"job": "x3"})).await;
     assert_eq!(data(&result)["error"]["code"], "KILLED");
+    assert_eq!(
+        text(&result).matches("nothing was changed").count(),
+        1,
+        "{}",
+        text(&result)
+    );
 }

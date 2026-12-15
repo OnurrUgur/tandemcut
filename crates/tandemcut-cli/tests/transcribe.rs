@@ -272,6 +272,38 @@ fn nothing_changed(dir: &std::path::Path) -> bool {
 }
 
 #[test]
+fn one_transcription_runs_per_project_at_a_time() {
+    let Some(dir) = project_folder("busy", true) else {
+        return;
+    };
+    let jobs = tandemcut_core::transcribe_job::TranscribeJobs::of(&dir.join("p.tandem.json"));
+    let running = jobs.take("").unwrap();
+    // A job: refused before it checks anything, ended with the reason.
+    let (code, job) = run_job(&dir, "x1", &["--clip", "c_1"]);
+    assert_eq!(code, Some(3));
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["outcome"]["error"]["code"], "TRANSCRIBE_BUSY", "{job}");
+    assert!(
+        job["outcome"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("one transcription per project at a time"),
+        "{job}"
+    );
+    // From a terminal too; a dry run does not wait.
+    let out = transcribe_in(&dir, &["--clip", "c_9"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("is running"), "{}", stderr(&out));
+    let out = transcribe_in(&dir, &["--clip", "c_9", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    drop(running);
+    let out = transcribe_in(&dir, &["--clip", "c_9"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(nothing_changed(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_job_needs_json_output() {
     let Some(dir) = project_folder("job-json", false) else {
         return;
