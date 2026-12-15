@@ -232,3 +232,13 @@ fn mcp_serves_tools_over_stdio_and_logs_the_env_actor() {
     let log = stdout(&tandemcut(&dir.0, &["log"]));
     assert!(log.contains("agent:stdio-test added track t_1"), "{log}");
 }
+
+#[test]
+fn mcp_refuses_an_allowed_media_folder_that_does_not_exist() {
+    let dir = Scratch::new("mcp-allow");
+    let out = tandemcut(&dir.0, &["mcp", "--allow-media", "music"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = stderr(&out);
+    assert!(said.contains("--allow-media"), "{said}");
+    assert!(said.contains("no such folder"), "{said}");
+}

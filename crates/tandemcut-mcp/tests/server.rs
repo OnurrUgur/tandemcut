@@ -37,13 +37,25 @@ type Client = RunningService<RoleClient, ClientConfig>;
 
 /// A client named `test-agent` connected to a server running in `dir`.
 async fn connect(dir: &Path) -> Client {
-    let (server_io, client_io) = tokio::io::duplex(1 << 16);
-    let server = Server::new(Options {
+    connect_with(dir, Vec::new()).await
+}
+
+/// [`connect`], with the server allowed the media in `allow_media` too.
+async fn connect_with(dir: &Path, allow_media: Vec<PathBuf>) -> Client {
+    connect_to(Options {
         dir: dir.to_owned(),
         project: None,
         actor: None,
         program: None,
-    });
+        allow_media,
+    })
+    .await
+}
+
+/// A client named `test-agent` connected to a server made with `options`.
+async fn connect_to(options: Options) -> Client {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = Server::new(options);
     tokio::spawn(async move {
         if let Ok(running) = server.serve(server_io).await {
             let _ = running.waiting().await;
@@ -1371,4 +1383,218 @@ async fn transcribe_status_shows_a_job_running_done_or_failed() {
         "{}",
         text(&result)
     );
+}
+
+/// Asserts that `result` is a `BAD_INPUT` error saying `named` is outside the folder, with no
+/// picture in it.
+fn fenced_out(result: &CallToolResult, named: &str) {
+    assert_eq!(result.is_error, Some(true), "{}", text(result));
+    assert_eq!(
+        data(result)["error"]["code"],
+        "BAD_INPUT",
+        "{}",
+        text(result)
+    );
+    let message = text(result);
+    assert!(message.contains(named), "{message}");
+    assert!(
+        message.contains("is not inside the folder the server runs in"),
+        "{message}"
+    );
+    assert!(message.contains("--allow-media"), "{message}");
+    assert!(
+        result.content.iter().all(|c| c.as_image().is_none()),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn add_asset_and_apply_batch_refuse_media_outside_the_folder() {
+    let scratch = Scratch::new("fence-add");
+    std::fs::create_dir_all(scratch.path("in")).unwrap();
+    let client = connect(&scratch.path("in")).await;
+    talk(&client).await;
+    let path = scratch.path("in/film.tandem.json");
+    let before = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(scratch.path("outside.mp4"), "").unwrap();
+
+    // A file that exists and one that does not get the same answer.
+    for given in [
+        "../outside.mp4".to_owned(),
+        "../none.mp4".to_owned(),
+        "media/../../outside.mp4".to_owned(),
+        scratch.path("outside.mp4").to_str().unwrap().to_owned(),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").to_owned(),
+    ] {
+        let result = call(
+            &client,
+            "add_asset",
+            json!({"asset": {"id": "a_x", "kind": "video", "path": given}}),
+        )
+        .await;
+        fenced_out(&result, "asset a_x");
+        let result = call(
+            &client,
+            "apply_batch",
+            json!({"ops": [
+                {"op": "add_track", "args": {"track": {"kind": "video", "name": "B"}}},
+                {"op": "add_asset", "args": {"asset": {"id": "a_y", "kind": "video", "path": given}}}
+            ]}),
+        )
+        .await;
+        fenced_out(&result, "asset a_y");
+    }
+    // Nothing was written.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // Inside the folder an asset needs no file yet.
+    ok(
+        &client,
+        "add_asset",
+        json!({"asset": {"id": "a_later", "kind": "image", "path": "media/later.png"}}),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_inside_the_folder_that_points_outside_is_outside() {
+    let scratch = Scratch::new("fence-link");
+    std::fs::create_dir_all(scratch.path("in")).unwrap();
+    std::fs::create_dir_all(scratch.path("elsewhere")).unwrap();
+    std::fs::write(scratch.path("elsewhere/still.png"), "").unwrap();
+    std::os::unix::fs::symlink(scratch.path("elsewhere"), scratch.path("in/media")).unwrap();
+    let client = connect(&scratch.path("in")).await;
+    talk_without_media(&client).await;
+
+    let result = call(
+        &client,
+        "add_asset",
+        json!({"asset": {"id": "a_still", "kind": "image", "path": "media/still.png"}}),
+    )
+    .await;
+    fenced_out(&result, "asset a_still");
+    let result = call(&client, "add_media", json!({"files": ["media/still.png"]})).await;
+    fenced_out(&result, "media/still.png");
+    // A part that does not exist, then `..`, does not hide the link behind it.
+    std::fs::create_dir_all(scratch.path("in/real")).unwrap();
+    std::fs::write(scratch.path("in/real/in.png"), "").unwrap();
+    for given in [
+        "nodir/../media/still.png",
+        "real/in.png/../../media/still.png",
+    ] {
+        let result = call(
+            &client,
+            "add_asset",
+            json!({"asset": {"id": "a_still", "kind": "image", "path": given}}),
+        )
+        .await;
+        fenced_out(&result, "asset a_still");
+    }
+}
+
+/// A new project in the server's folder with no assets.
+async fn talk_without_media(client: &Client) {
+    ok(
+        client,
+        "new_project",
+        json!({"name": "film", "preset": "horizontal"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_pictures_and_transcribe_refuse_a_hand_edited_asset_outside_the_folder() {
+    let scratch = Scratch::new("fence-hand");
+    std::fs::create_dir_all(scratch.path("in")).unwrap();
+    captions_project(&scratch.path("in"));
+    // The person points an asset outside the folder by hand.
+    let path = scratch.path("in/film.tandem.json");
+    let mut project: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    std::fs::create_dir_all(scratch.path("fonts")).unwrap();
+    std::fs::copy(
+        scratch.path("in/fonts/DejaVuSans.ttf"),
+        scratch.path("fonts/DejaVuSans.ttf"),
+    )
+    .unwrap();
+    project["assets"][0]["path"] = json!("../fonts/DejaVuSans.ttf");
+    std::fs::write(&path, serde_json::to_string_pretty(&project).unwrap()).unwrap();
+    let client = connect(&scratch.path("in")).await;
+
+    for (tool, args) in [
+        ("preview_frame", json!({"time": 0.5})),
+        ("contact_sheet", json!({"n": 2})),
+        ("transcribe", json!({"track": "t_s"})),
+    ] {
+        let result = call(&client, tool, args).await;
+        fenced_out(&result, "asset a_font");
+    }
+}
+
+#[tokio::test]
+async fn a_folder_given_with_allow_media_is_inside() {
+    let scratch = Scratch::new("fence-allow");
+    std::fs::create_dir_all(scratch.path("in")).unwrap();
+    captions_project(&scratch.path("music"));
+    std::fs::remove_file(scratch.path("music/film.tandem.json")).unwrap();
+    captions_project(&scratch.path("in"));
+    let path = scratch.path("in/film.tandem.json");
+    let mut project: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    project["assets"][0]["path"] = json!("../music/fonts/DejaVuSans.ttf");
+    std::fs::write(&path, serde_json::to_string_pretty(&project).unwrap()).unwrap();
+
+    let client = connect_with(&scratch.path("in"), vec![scratch.path("music")]).await;
+    let frame = call(&client, "preview_frame", json!({"time": 0.5, "width": 320})).await;
+    assert_ne!(frame.is_error, Some(true), "{}", text(&frame));
+    image(&frame);
+    ok(&client, "get_project", json!({})).await;
+    ok(
+        &client,
+        "add_asset",
+        json!({"asset": {"id": "a_song", "kind": "audio", "path": "../music/song.mp3"}}),
+    )
+    .await;
+    // Another folder next to it is still outside.
+    let result = call(
+        &client,
+        "add_asset",
+        json!({"asset": {"id": "a_other", "kind": "audio", "path": "../other/song.mp3"}}),
+    )
+    .await;
+    fenced_out(&result, "asset a_other");
+}
+
+#[tokio::test]
+async fn a_project_named_outside_the_folder_lets_no_media_in() {
+    let scratch = Scratch::new("fence-project");
+    std::fs::create_dir_all(scratch.path("in")).unwrap();
+    std::fs::create_dir_all(scratch.path("away")).unwrap();
+    std::fs::write(scratch.path("away/b.png"), "").unwrap();
+    std::fs::create_dir_all(scratch.path("film")).unwrap();
+    std::fs::write(scratch.path("film/b.png"), "").unwrap();
+    // The person names a project file that does not exist, in a folder outside the server's.
+    let client = connect_to(Options {
+        dir: scratch.path("in"),
+        project: Some(scratch.path("film/missing.tandem.json")),
+        actor: None,
+        program: None,
+        allow_media: Vec::new(),
+    })
+    .await;
+    talk_without_media(&client).await;
+    for given in [
+        scratch.path("away/b.png").to_str().unwrap().to_owned(),
+        scratch.path("film/b.png").to_str().unwrap().to_owned(),
+        "../away/b.png".to_owned(),
+    ] {
+        let result = call(
+            &client,
+            "add_asset",
+            json!({"asset": {"id": "a_b", "kind": "image", "path": given}}),
+        )
+        .await;
+        fenced_out(&result, "asset a_b");
+    }
 }
