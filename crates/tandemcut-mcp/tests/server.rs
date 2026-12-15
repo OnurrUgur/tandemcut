@@ -1045,3 +1045,47 @@ async fn refuses_a_picture_it_cannot_make_with_the_reason() {
         assert!(result.content.iter().all(|c| c.as_image().is_none()));
     }
 }
+
+#[tokio::test]
+async fn a_picture_of_a_logged_project_with_a_hand_edit_says_so_and_logs_nothing() {
+    let scratch = Scratch::new("pictures-logged");
+    captions_project(&scratch.0);
+    let file = scratch.path("film.tandem.json");
+    let client = connect(&scratch.0).await;
+    ok(&client, "summary", json!({})).await;
+    ok(&client, "set_caption", json!({"id": "s_1", "text": "Bir!"})).await;
+    // The person edits the file by hand; nothing has logged it yet.
+    let mut project: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let rev = project["rev"].as_u64().unwrap();
+    project["tracks"][0]["captions"][1]["text"] = json!("Üç");
+    std::fs::write(&file, serde_json::to_string_pretty(&project).unwrap()).unwrap();
+    let log = tandemcut_core::log::log_path(&file);
+    let last = tandemcut_core::log::last_path(&file);
+    let before: Vec<Vec<u8>> = [&file, &log, &last]
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+
+    let frame = call(&client, "preview_frame", json!({"time": 1.5, "width": 320})).await;
+    assert_eq!(
+        text(&frame),
+        format!("Frame 45 at 0:01.500 (rev {rev} and a hand edit not logged yet), 320x180.")
+    );
+    let sheet = call(&client, "contact_sheet", json!({"n": 1, "width": 320})).await;
+    assert!(
+        text(&sheet).starts_with(&format!(
+            "1 frame of rev {rev} and a hand edit not logged yet,"
+        )),
+        "{}",
+        text(&sheet)
+    );
+
+    let after: Vec<Vec<u8>> = [&file, &log, &last]
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    assert_eq!(
+        before, after,
+        "looking changed the file, the log or the last state"
+    );
+}

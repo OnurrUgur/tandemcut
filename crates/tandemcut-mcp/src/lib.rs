@@ -669,9 +669,10 @@ impl State {
             .with("issues", json!(issues)))
     }
 
-    /// The project file as it is now, and the folder its media paths start from. The picture
-    /// tools read it as the render does, without the session: looking changes nothing.
-    fn project_on_disk(&self) -> Result<(Project, PathBuf), Failure> {
+    /// The project file as it is now, the folder its media paths start from, and which state it
+    /// shows, in words. The picture tools read it as the render does, without the session:
+    /// looking changes nothing.
+    fn project_on_disk(&self) -> Result<(Project, PathBuf, String), Failure> {
         let path = self.path()?;
         let project = match tandemcut_core::read_file(&path) {
             Ok(project) => project,
@@ -690,7 +691,13 @@ impl State {
             }
         };
         let base = path.parent().unwrap_or(Path::new("")).to_owned();
-        Ok((project, base))
+        // A hand edit not logged yet is in the picture, but not in `rev`: say so, as `summary`
+        // does, so the agent does not take the picture for that revision.
+        let shown = match tandemcut_core::unlogged_edit(&path, &project) {
+            Ok(Some(edit)) => format!("rev {} and a hand edit not logged yet", edit.since),
+            _ => format!("rev {}", project.rev),
+        };
+        Ok((project, base, shown))
     }
 
     fn preview_frame(&mut self, args: &Args) -> Outcome {
@@ -701,16 +708,15 @@ impl State {
             return Err(Failure::bad_input("time must be 0 or later"));
         }
         let width = args.picture_width()?;
-        let (project, base) = self.project_on_disk()?;
+        let (project, base, shown) = self.project_on_disk()?;
         let size = size_for_width(&project, width);
         let frame = still(&project, &base, at, Some(size)).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&frame.picture).map_err(picture_failure)?;
         let (w, h) = size;
         let text = format!(
-            "Frame {} at {} (rev {}), {w}x{h}.",
+            "Frame {} at {} ({shown}), {w}x{h}.",
             frame.frame,
             format_time(frame.time),
-            project.rev
         );
         Ok(Reply::new(text)
             .with("rev", json!(project.rev))
@@ -730,16 +736,18 @@ impl State {
                 ))
             })?;
         let width = args.picture_width()?;
-        let (project, base) = self.project_on_disk()?;
+        let (project, base, shown) = self.project_on_disk()?;
         let sheet = contact_sheet(&project, &base, count, width).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&sheet.picture).map_err(picture_failure)?;
         let (w, h) = (sheet.picture.width, sheet.picture.height);
         let times: Vec<String> = sheet.times.iter().map(|t| format_time(*t)).collect();
+        let frames = match times.len() {
+            1 => "1 frame".to_owned(),
+            n => format!("{n} frames"),
+        };
         let text = format!(
-            "{} frames of rev {}, {} across and {} down, {w}x{h}. Times, left to right and top \
+            "{frames} of {shown}, {} across and {} down, {w}x{h}. Times, left to right and top \
              to bottom: {}",
-            times.len(),
-            project.rev,
             sheet.columns,
             sheet.rows,
             times.join(", ")
