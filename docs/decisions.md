@@ -1,6 +1,6 @@
 # Technical decisions
 
-Every important technical choice, with the reason and what would make us change it. Newest changes are noted with a date. Status is **Proposed** until the product owner approves it, then **Accepted**. All decisions below were accepted on 2026-12-12. Facts (versions, licenses) were checked on 2026-12-12; sources are listed at the end.
+Every important technical choice, with the reason and what would make us change it. Newest changes are noted with a date. Status is **Proposed** until the product owner approves it, then **Accepted**. All decisions below were accepted on 2026-12-12, unless the table gives another status or date. Facts (versions, licenses) were checked on 2026-12-12; sources are listed at the end.
 
 Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framework, sync rule, transitions, OpenH264), this file wins. Work items for every decision are GitHub issues, grouped by milestone.
 
@@ -11,7 +11,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D3 | Composition | wgpu; FFmpeg filtergraph render as Demo 1 insurance only | Accepted |
 | D4 | Text and subtitles | libass with our own bindings | Accepted |
 | D5 | Speech to text | whisper.cpp through `whisper-rs` 0.16, behind our own thin crate; `small`, DTW word times, our own VAD step | Accepted; spike passed on synthetic speech, real recordings pending |
-| D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | Accepted, spike in weeks 1–2 |
+| D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | Accepted; spike passed, go (2026-12-15) |
 | D7 | Sync between app and agent | `rev` + content hash + operation log with preconditions | Accepted |
 | D8 | Undo of agent changes | From the operation log, works across processes | Accepted |
 | D9 | Agent interface | CLI + MCP (`rmcp`), preview frame tool, render jobs with progress | Accepted |
@@ -22,6 +22,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D14 | Positioning | Our own editor, not a contribution to OpenCut; see Landscape | Accepted |
 | D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | Accepted |
 | D16 | Canonical file layout | Tools always write the project file in one fixed layout | Proposed (2026-12-12) |
+| D17 | Fast frames from sparse keyframes | Previews read a cached copy with a keyframe every 0.5 s; renders read the source | Accepted (Onur, 2026-12-15) |
 
 ---
 
@@ -105,8 +106,10 @@ How preview works:
 - under 1% dropped frames over 60 seconds at 540p (and try 1080p),
 - audio and video within ±1 frame (33 ms),
 - scrub, click to correct frame on screen: p95 under 120 ms,
-- CPU under 35%, memory under 600 MB,
+- CPU under 35% (the app's own process: see the result below), memory under 600 MB,
 - cold start under 1 second.
+
+**Result (2026-12-15): go with GPUI.** The spike ([docs/spikes/preview.md](spikes/preview.md)) met every target at 540p, and 1080p behaved the same. CPU met its target only when counted for the app alone. The app's own process used 24–30% of one core at every render rate. Adding WindowServer and coreaudiod (macOS's screen and sound) gave about 44% at 30 Hz, 58% at 60 Hz and 73% at 120 Hz. By that count FFmpeg's own player, `ffplay`, used 72% for the same clip, so the all-process count is strict for any player with sound. The CPU target is therefore counted for the app's own process. The preview (#35) draws at the video's own frame rate, at most 60 Hz, not at GPUI's default 120 Hz. WindowServer's share and a zero-copy path stay as goals for #35. Onur left this call to Claude, which made it for him.
 
 **If it fails:** the same spike with **egui** (mature, draws wgpu textures directly through paint callbacks). Tauri stays a last resort.
 
@@ -204,6 +207,18 @@ Rules:
 **Alternatives.** Plain `serde_json` pretty output (simpler, but about three times longer for captions, and `11.0` instead of `11`). Keeping each file's own layout (impossible to do reliably while also guaranteeing a stable hash).
 
 **Would change it.** If people find one-line objects harder to diff than one field per line, drop the one-line rule; the hash changes once.
+
+## D17. Preview copies for sources with sparse keyframes
+
+**Decision (accepted by Onur 2026-12-15, issues #100 and #122).** A video whose longest keyframe gap holds a lot of decoding gets a preview copy: the same frames at the same times, turned upright, at most 1920 pixels on the long side, with a keyframe every 0.5 s and no B-frames. "A lot" is the gap's length × the frame rate × the pixels of a frame, over what 2 s of 1080p at 30 fps holds. The copy is H.264 from VideoToolbox; where there is no VideoToolbox (Linux development builds) it is MJPEG, every frame a keyframe; with neither, no copy is made. Copies and a small note per source live in `<cache>/preview/`, named like probe results by path (canonical, so two names for one file share a copy), size and modification time, so an edited file gets a new copy. `add`, `frame` and the MCP `add_asset` and picture tools start the copy in a background process (`tandemcut preview-copy`) at a low priority, as D10 asks of renders: `nice` 10. Not macOS's background policy, which made a 4K copy about 9 times slower. A copy is written under another name and renamed, the note last; the process that makes it holds an OS lock that goes with it however it ends, so a second process leaves a copy in progress alone and a killed one blocks nothing. A failed copy is noted and not tried again until the source changes. Each new copy prunes the folder: copies of sources that changed or are gone go, and past 10 GB the copies read longest ago, but never one read in the last hour, so a copy in use is not deleted and made again on its next read (copies in use can pass 10 GB). `frame`, `contact_sheet` and the MCP picture tools read the copy once its note says it is ready, and the source until then. The note also keeps where the source is damaged, as decoding it for the copy found, since the copy decodes cleanly and a frame read from it would otherwise hide the damage #106 reports. **A render always reads the source.**
+
+**Why.** Decoding a frame starts at the keyframe before it. Screen recordings and some phone video put keyframes 10 s or more apart, so a frame near the end of a gap took about 2 s in the cloud test (#100), four times the 500 ms target of #18. Skipping non-reference frames while seeking saved about 25%, and only with B-frames; jumping to the nearest keyframe was fast but showed the wrong frame. Only a copy with short gaps met the target: 67 ms at 540p and 124 ms at 1080p in the worst place. Measured in `tandemcut-research/100-ilk-kare-denemesi.md`.
+
+**Cost.** Disk: on the M1 Pro a 30 s H.264 copy was 1.6 times a 1080p source and 0.4 times a 4K one (the copy is at most 1920 wide); a 1080p MJPEG copy of a 10 s test source was 61 MB. Time: the copy decodes and encodes the whole source once, in the background: about 5 s for 30 s of 1080p or 4K on the M1 Pro. A copy is not bit for bit the source, so a preview frame of such a source can differ slightly from the render's (within a few levels of brightness in the tests). The render stays exact.
+
+**Alternatives.** Making the copy on the first `frame` call and waiting for it (the first frame would take as long as the copy). Copies for every video (disk for sources that are already fast). A fixed 2 s gap threshold, as first proposed on #122 (it copies small screen recordings that decode fast anyway, and misses 4K video with 1 s gaps).
+
+**Would change it.** If 10 GB is too much or too little disk, change `MOST_BYTES`. If the threshold copies too much or too little on real footage, change the constant (`MOST_GAP_WORK`).
 
 ## D12. Licenses we accept
 

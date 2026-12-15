@@ -50,6 +50,9 @@ pub fn frame(args: FrameArgs, find: impl Fn() -> Result<PathBuf>) -> ExitCode {
             if json {
                 print_json(&value);
             } else {
+                for warning in value["warnings"].as_array().into_iter().flatten() {
+                    eprintln!("warning: {}", warning.as_str().unwrap_or_default());
+                }
                 print!("{text}");
             }
             ExitCode::SUCCESS
@@ -68,6 +71,9 @@ fn write(args: FrameArgs, find: impl Fn() -> Result<PathBuf>) -> Result<(String,
         e => anyhow::anyhow!("{}", e.to_issue()),
     })?;
     let base = path.parent().unwrap_or(Path::new(""));
+    // A video with no copy yet gets one in the background for the next frame (#122); this
+    // frame reads the source.
+    crate::start_previews(&tandemcut_render::video_files(&project, base));
     let output = &args.output;
     let jpeg = output
         .extension()
@@ -101,7 +107,7 @@ fn write(args: FrameArgs, find: impl Fn() -> Result<PathBuf>) -> Result<(String,
             "rows": sheet.rows,
             "times": sheet.times,
         });
-        return Ok((text, value));
+        return Ok((text, with_warnings(value, sheet.warnings)));
     }
     let at = args.at.context("give --at or --sheet")?;
     let size = size_for_width(&project, args.width.unwrap_or(FRAME_WIDTH));
@@ -120,5 +126,14 @@ fn write(args: FrameArgs, find: impl Fn() -> Result<PathBuf>) -> Result<(String,
         "frame": frame.frame,
         "time": frame.time,
     });
-    Ok((text, value))
+    Ok((text, with_warnings(value, frame.warnings)))
+}
+
+/// `value` with `warnings`, the damaged sources the picture was read from (#106), when there are
+/// any.
+fn with_warnings(mut value: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        value["warnings"] = json!(warnings);
+    }
+    value
 }
