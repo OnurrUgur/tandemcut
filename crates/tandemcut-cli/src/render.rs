@@ -477,7 +477,7 @@ fn status(
                 print_json(&json!({"id": id, "state": State::Queued}));
             } else {
                 println!(
-                    "Job {id}: queued; it has not begun rendering yet.\nFollow it: tandemcut render status {id}"
+                    "Job {id}: queued; it has not begun rendering yet. Ask again in a few seconds."
                 );
             }
             return Ok(ExitCode::SUCCESS);
@@ -531,27 +531,27 @@ fn cancel(
         Found::Record(job) => *job,
         // Asked to stop as it starts, so it renders nothing; one that never started is asked
         // too, in case it starts after all.
-        found => {
-            if let Err(e) = jobs.cancel(id)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
+        found => match jobs.cancel(id) {
+            // It wrote its record in the meantime: cancel it as a job that has one.
+            Ok(job) => job,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            Err(_) => {
+                if let Found::NeverStarted(_) = found {
+                    bail!(
+                        "job {id} {}; there is nothing to cancel",
+                        jobs::NEVER_STARTED_ERROR
+                    );
+                }
+                if json {
+                    print_json(&json!({"id": id, "state": State::Queued}));
+                } else {
+                    println!(
+                        "Asked job {id} to stop: it has not begun rendering yet, and it stops as it starts, without rendering.\nCheck: tandemcut render status {id}"
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
             }
-            if let Found::NeverStarted(_) = found {
-                bail!(
-                    "job {id} {}; there is nothing to cancel",
-                    jobs::NEVER_STARTED_ERROR
-                );
-            }
-            if json {
-                print_json(&json!({"id": id, "state": State::Queued}));
-            } else {
-                println!(
-                    "Asked job {id} to stop: it has not begun rendering yet, and it stops as it starts, without rendering.\nCheck: tandemcut render status {id}"
-                );
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
+        },
     };
     if before.state.ended() && before.error.as_deref() != Some(jobs::KILLED) {
         bail!(
