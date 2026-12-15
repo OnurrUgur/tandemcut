@@ -12,6 +12,19 @@ const SIZE: f64 = 1.0 / 30.0;
 /// Where captions sit by default: the center of the caption, from 0 (top) to 1 (bottom).
 const Y: f64 = 0.8;
 
+/// Characters a line holds in the captions `transcribe` writes for a track that sets no
+/// `max_chars`: 32 when the output is not wider than it is tall (vertical and square), 42 when it
+/// is. The renderer does not count characters for such a track: it lets libass break a line only
+/// where it would be wider than the frame, so captions made for one shape stay on screen after the
+/// project changes to another, and a caption that fits keeps its lines (#29).
+pub fn default_max_chars(settings: &Settings) -> usize {
+    if settings.width > settings.height {
+        42
+    } else {
+        32
+    }
+}
+
 /// The presets, by name.
 pub const PRESETS: [&str; 3] = ["clean", "bold-highlight", "boxed"];
 
@@ -79,6 +92,8 @@ pub struct Look {
     pub y: f64,
     pub caption_box: Option<(String, f64)>,
     pub uppercase: bool,
+    /// Characters a line holds, at most; a longer word gets a line of its own. Without it, lines
+    /// break only where the text has them, and libass breaks a line wider than the frame.
     pub max_chars: Option<usize>,
     /// The track's language, for capital letters.
     pub language: Option<String>,
@@ -303,8 +318,10 @@ pub fn to_ass(project: &Project, track: &Track, font_name: &dyn Fn(&str) -> Stri
     let _ = writeln!(out, "ScriptType: v4.00+");
     let _ = writeln!(out, "PlayResX: {w}");
     let _ = writeln!(out, "PlayResY: {h}");
-    // Lines break where TandemCut breaks them, nowhere else.
-    let _ = writeln!(out, "WrapStyle: 2");
+    // With max_chars, lines break where TandemCut breaks them, nowhere else. Without it, libass
+    // also breaks a line wider than the frame, into lines of even length (#29).
+    let wrap_style = if look.max_chars.is_some() { 2 } else { 0 };
+    let _ = writeln!(out, "WrapStyle: {wrap_style}");
     let _ = writeln!(out, "ScaledBorderAndShadow: yes");
     let _ = writeln!(out);
     let _ = writeln!(out, "[V4+ Styles]");
