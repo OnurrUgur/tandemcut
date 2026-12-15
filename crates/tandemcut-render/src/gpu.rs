@@ -1,11 +1,14 @@
 //! The GPU compositor (#22, D3): the layers of a frame composed on the GPU with wgpu, by the
 //! rule of [`crate::compose`], which stays the reference. The two agree to PSNR ≥ 40 dB on every
-//! plane (the golden-frame tests in `tests/gpu.rs`); they differ only where `f32` on the GPU
-//! rounds a value the CPU's `f64` puts on the other side of a half.
+//! plane (the golden-frame tests below); they differ only where a sample lands near a half and
+//! the GPU's `f32` geometry and 8-bit image texels round it the other way from the CPU's `f64`
+//! geometry and 16-bit images made ready.
 //!
 //! - **Upload.** An NV12 frame becomes two textures (luma, and chroma as two channels at half
-//!   size), an RGBA image one. Each layer has a slot that keeps its textures; a frame that shows
-//!   again (a still image, a held video frame) is not uploaded again.
+//!   size), an RGBA image one, of its own 8-bit texels. Each layer has a slot that keeps its
+//!   textures; a frame that shows again (a still image, a held video frame) is not uploaded
+//!   again. A frame that composes no layers lets every slot go
+//!   ([`GpuCompositor::forget_images`]), as the CPU lets go of its images made ready.
 //! - **Compose.** Compute shaders (`compose.wgsl`) work in BT.709 limited-range Y'CbCr floats, as
 //!   the CPU does: the background, then each layer bottom to top, sampled bilinearly from the raw
 //!   texels and blended with premultiplied "over", then rounded and packed into NV12 bytes. So
@@ -379,6 +382,20 @@ impl GpuCompositor {
     #[cfg(test)]
     pub(crate) fn pending(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// Lets go of every layer's textures and the frame last uploaded to them, for a frame that
+    /// composes no layers, as the CPU lets go of its images made ready: a photo is held, here
+    /// and on the GPU, only while it shows. A frame still on the GPU keeps what it uses (wgpu
+    /// holds a submission's resources until it is done).
+    pub(crate) fn forget_images(&mut self) {
+        self.slots = Vec::new();
+    }
+
+    /// How many layer slots it holds, each with its textures.
+    #[cfg(test)]
+    pub(crate) fn slots_held(&self) -> usize {
+        self.slots.len()
     }
 
     /// Starts composing `layers`, bottom to top, on the background. The frame comes back, in
@@ -885,6 +902,21 @@ pub(crate) mod tests {
             };
             compositor.submit(&layers).unwrap();
         }
+        // Letting the slots go with frames still on the GPU: they keep what they use, and the
+        // image is held nowhere else; the next frame makes its slots anew.
+        assert!(compositor.pending() > 0);
+        assert_eq!(compositor.slots_held(), 2);
+        compositor.forget_images();
+        assert_eq!(compositor.slots_held(), 0);
+        assert_eq!(Arc::strong_count(&image), 1);
+        compositor.take().unwrap();
+        compositor
+            .submit(&[
+                (Arc::clone(&video), look(Framing::Fill)),
+                (Arc::clone(&image), look(Framing::Fit)),
+            ])
+            .unwrap();
+        assert_eq!(compositor.slots_held(), 2);
         while compositor.pending() > 0 {
             let frame = compositor.take().unwrap();
             assert_eq!((frame.width, frame.height), (w, h));
