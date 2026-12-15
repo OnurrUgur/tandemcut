@@ -105,6 +105,13 @@ pub fn lock_path(project: &Path) -> std::path::PathBuf {
     sibling(project, |stem| format!(".{stem}.lock"))
 }
 
+/// The file writers queue at for the lock next to a project: `film.tandem.json` →
+/// `.film.tandem.turn`. Whoever waits for the lock holds it, so the writer that just let go
+/// cannot take the lock again before them (#115).
+pub fn turn_path(project: &Path) -> std::path::PathBuf {
+    sibling(project, |stem| format!(".{stem}.turn"))
+}
+
 /// The copy of the last logged state next to a project: `film.tandem.json` →
 /// `.film.tandem.last`. Written with every logged change, so a direct edit of the JSON can be
 /// diffed against it and logged as an undoable `external_edit` (#25).
@@ -284,5 +291,6 @@ mod tests {
         let p = Path::new("dir/film.tandem.json");
         assert_eq!(log_path(p), Path::new("dir/film.tandem.log.jsonl"));
         assert_eq!(lock_path(p), Path::new("dir/.film.tandem.lock"));
+        assert_eq!(turn_path(p), Path::new("dir/.film.tandem.turn"));
     }
 }

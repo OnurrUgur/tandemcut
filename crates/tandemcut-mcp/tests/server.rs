@@ -518,7 +518,12 @@ async fn open_project_only_opens_project_files_in_the_server_folder() {
         .chain(std::fs::read_dir(&inner).unwrap())
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(!names.iter().any(|n| n.ends_with(".lock")), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.ends_with(".lock") || n.ends_with(".turn")),
+        "{names:?}"
+    );
 
     let opened = ok(&client, "open_project", json!({"path": "film.tandem.json"})).await;
     assert_eq!(opened["rev"], json!(0));
