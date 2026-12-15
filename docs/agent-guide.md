@@ -154,6 +154,15 @@ lengths of the parts and drop the weakest sentences until the total is at most 6
 the sentences in their original order unless the story needs another. Then check that `summary`
 gives a length of at most 1:00.
 
+### Fades and cross-fades
+
+`clip set <id> --fade-in 0.5 --fade-out 0.5` fades a clip's picture and sound in and out; the tracks
+below, or the background color, show through the picture as it fades. `clip set <id> --transition
+fade:0.5` cross-fades it from the clip before it on its track and moves it, if it must, to overlap
+that clip by 0.5 seconds; the line it prints says where it went and any gap that opened after it.
+`--transition none` removes the cross-fade and puts the clip where the one before it ends. A
+transition lasts no longer than either clip.
+
 ## Titles
 
 A title, a lower third or a label is a text clip on a text track. `text add` puts one on the only
@@ -164,13 +173,13 @@ tandemcut text add "3 tips for\nfaster edits" --at 0.5 --duration 2.5 --size 72 
 tandemcut text set c_7 --color "#FFD400" --outline 3     # what you leave out stays as it is
 ```
 
-`\n` starts a new line; lines break nowhere else, and a line wider than the frame is cut at
-its edges. By default the text is centered, white, 1/20 of the output height (96 px on a
-vertical video) and has no outline; `--x` and `--y` put its center,
-from 0 (left/top) to 1 (right/bottom). `--fade` fades it in, out or both over 0.3 seconds.
-`--family` names a font installed on the computer, `--font` a font asset. Over MCP, `add_text` and
-`set_text` take `text`, `style`, `position` and `animation` as the project file has them;
-`set_text` replaces a whole `style`, so send the fields you keep too. Look at a frame in the middle of the title before you render.
+`\n` starts a new line; lines break nowhere else, and a line wider than the frame is cut at its
+edges. By default the text is centered, white, 1/20 of the output height (96 px on a vertical video)
+and has no outline; `--x` and `--y` put its center, from 0 (left/top) to 1 (right/bottom). `--fade`
+fades it in, out or both over 0.3 seconds. `--family` names a font installed on the computer,
+`--font` a font asset. Over MCP, `add_text` and `set_text` take `text`, `style`, `position` and
+`animation` as the project file has them; `set_text` replaces a whole `style`, so send the fields
+you keep too. Look at a frame in the middle of the title before you render.
 
 ## Rules
 

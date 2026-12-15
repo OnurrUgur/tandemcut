@@ -1,0 +1,1 @@
+$.tracks[0].clips[1].transition_in.duration: the transition into clip c_2 lasts 0.6 s, longer than clip c_2 (0.5 s); make it at most 0.5 s

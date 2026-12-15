@@ -451,7 +451,7 @@ impl<'a> Validator<'a> {
             self.push(
                 format!("{path}.text"),
                 "MISSING_FIELD",
-                format!("text clip {} needs a non-empty \"text\"", clip.id),
+                format!("text clip {} needs some text", clip.id),
             );
         }
         if let Some(style) = &clip.style {
@@ -527,6 +527,30 @@ impl<'a> Validator<'a> {
                         round_ms(prev_end - tr.duration)
                     ),
                 );
+            }
+            // A transition blends the end of one clip into the start of the next: neither can be
+            // shorter than the blend.
+            if track.kind == TrackKind::Video
+                && let Some(tr) = &next.transition_in
+            {
+                for (clip, end) in [(next, next_end), (prev, prev_end)] {
+                    let length = end - clip.start;
+                    if tr.duration > length + EPSILON {
+                        self.push(
+                            format!("{path}.clips[{i}].transition_in.duration"),
+                            "BAD_TRANSITION",
+                            format!(
+                                "the transition into clip {} lasts {} s, longer than clip {} \
+                                 ({} s); make it at most {} s",
+                                next.id,
+                                tr.duration,
+                                clip.id,
+                                round_ms(length),
+                                round_ms(length)
+                            ),
+                        );
+                    }
+                }
             }
             let allowed = next
                 .transition_in

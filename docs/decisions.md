@@ -24,6 +24,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D16 | Canonical file layout | Tools always write the project file in one fixed layout | Proposed (2026-12-12) |
 | D17 | Fast frames from sparse keyframes | Previews read a cached copy with a keyframe every 0.5 s; renders read the source | Accepted (Onur, 2026-12-15) |
 | D18 | Text layers | One ASS event per text clip, drawn by libass with the captions; centered, white, 1/20 of the height, 0.3 s fades | Accepted (2026-12-15) |
+| D19 | Fades and cross-fades in the picture | Opacity on a straight line on the frame clock; a transition is one cross-fade over what is below, on both engines | Accepted (2026-12-15) |
 
 ---
 
@@ -243,6 +244,10 @@ Rules:
 ## D18. Text layers
 
 **Decision (#27).** A text clip becomes one ASS event whose override tags carry its whole look (`\pos`, `\fs`, colors, outline, `\fad`), drawn by libass with the captions, so text and captions look the same in preview and render and need no second text engine. Defaults: centered, white, 1/20 of the output height, no outline; a `fade` takes 0.3 seconds, at most half the clip. The outline is black: the style has no field for its color, and a dark edge keeps light text readable on any picture. `style.family` names an installed font for people who have no font file to add. Lines break only where the text has them (WrapStyle 2), so an agent decides the lines; a line wider than the frame is cut at its edges. The renderer times scripts in frames, so the fade length is measured on the same clock. Golden frames for position, size, outline, a fade midway and two lines are rendered by FFmpeg's `ass` filter and compared with ours (`tandemcut-ass/tests/golden.rs`).
+
+## D19. Fades and cross-fades in the picture
+
+**Decision (#28).** A fade multiplies a clip's opacity by its weight at each frame's time `t = n / fps`: `(t − start) / fade_in` rising and `(end − t) / fade_out` falling, on a straight line, held between 0 and 1. The clip's first frame is at 0 and the weight reaches 0 at its end, as the sound's fades do (the sound keeps its equal-power curve, which keeps the loudness of a cross-fade even; the picture is a straight line, which keeps the brightness of a cross-fade even). A transition fades the previous clip out and the next one in over what they share, `max(fade, overlap)` each, as the mixer does. Two clips cross-fade as one step against what is below both: `below + wA·(A − below) + wB·(B − below)`, so where the weights add up to 1 nothing below shows, though both clips are drawn with opacity under 1. The CPU and the GPU take the same steps: keep what is below, draw the outgoing clip, keep its change, draw the incoming one, add the kept change back. Each track has two decoders, taken in turn by its clips, so both clips of a transition decode at once. A clip hides the tracks below it only on frames where its weight is 1. A transition lasts no longer than either clip: past that, the shorter clip would be all fade and the cut would show.
 
 ## D12. Licenses we accept
 

@@ -1,1 +1,1 @@
-$.tracks[1].clips[0].text: text clip c_3 needs a non-empty "text"
+$.tracks[1].clips[0].text: text clip c_3 needs some text

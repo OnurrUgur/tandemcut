@@ -128,7 +128,7 @@ pub enum ClipCmd {
     },
     /// Change a clip's volume, opacity, fades, text or any other field.
     #[command(
-        after_help = "Examples:\n  tandemcut clip set c_5 --volume 0.4 --fade-out 0.5\n  tandemcut clip set c_9 --text \"Day two\"\n  tandemcut clip set c_5 --set 'transform={\"scale\":1.2}'  # null removes a field"
+        after_help = "Examples:\n  tandemcut clip set c_5 --volume 0.4 --fade-out 0.5\n  tandemcut clip set c_6 --transition fade:0.5\n  tandemcut clip set c_9 --text \"Day two\"\n  tandemcut clip set c_5 --set 'transform={\"scale\":1.2}'  # null removes a field"
     )]
     Set {
         /// The clip ID.
@@ -145,6 +145,11 @@ pub enum ClipCmd {
         /// How long the clip takes to fade out before its end; 0 for none.
         #[arg(long, value_parser = time_arg)]
         fade_out: Option<f64>,
+        /// A cross-fade from the clip before it on its track, as fade:SECONDS, or none to remove
+        /// it. The clip moves, if it must, to overlap that clip by those seconds (with none, to
+        /// start where it ends).
+        #[arg(long, value_name = "fade:SECONDS|none", value_parser = transition_arg)]
+        transition: Option<TransitionArg>,
         /// Text clips: the text shown.
         #[arg(long)]
         text: Option<String>,
@@ -417,6 +422,29 @@ pub struct SettingsCmd {
     /// Background color as #RRGGBB, shown where no clip covers the frame.
     #[arg(long)]
     pub background: Option<String>,
+}
+
+/// `clip set --transition`: a cross-fade of this many seconds, or none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransitionArg {
+    Fade(f64),
+    None,
+}
+
+fn transition_arg(s: &str) -> Result<TransitionArg, String> {
+    if s.trim() == "none" {
+        return Ok(TransitionArg::None);
+    }
+    let Some(seconds) = s.trim().strip_prefix("fade:") else {
+        return Err(format!(
+            "{s:?} is not a transition; use fade:SECONDS, for example fade:0.5, or none"
+        ));
+    };
+    let seconds = time_arg(seconds)?;
+    if seconds <= 0.0 {
+        return Err("a transition lasts more than 0 s; use none to remove it".to_owned());
+    }
+    Ok(TransitionArg::Fade(seconds))
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -874,6 +902,7 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             opacity,
             fade_in,
             fade_out,
+            transition,
             text,
             framing,
             fields: extra,
@@ -897,10 +926,28 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             for (k, v) in extra {
                 all.insert(k, v);
             }
+            let mut moved = None;
+            match transition {
+                Some(TransitionArg::Fade(seconds)) => {
+                    all.insert(
+                        "transition_in".into(),
+                        json!({"type": "fade", "duration": seconds}),
+                    );
+                    moved = overlap_for(project, &id, seconds)?;
+                }
+                Some(TransitionArg::None) => {
+                    all.insert("transition_in".into(), Value::Null);
+                    moved = overlap_for(project, &id, 0.0)?;
+                }
+                None => {}
+            }
             if all.is_empty() {
                 bail!("nothing to change; give a field such as --volume or --set key=value");
             }
-            let summary = summarize(&all);
+            let mut summary = summarize(&all);
+            if let Some(moved) = &moved {
+                summary.push_str(&moved.note);
+            }
             // Text fields go through set_text, the rest through set_clip, in one batch.
             let is_text = is_text_clip(project, &id);
             let (text_fields, clip_fields): (Map<String, Value>, Map<String, Value>) =
@@ -910,6 +957,15 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
                         && !CLIP_FIELDS.contains(&k.as_str())
                 });
             let mut ops = Vec::new();
+            if let Some(moved) = moved {
+                ops.push(Op::MoveClip {
+                    id: id.clone(),
+                    start: Some(moved.start),
+                    track: None,
+                    index: None,
+                    prune: false,
+                });
+            }
             if !clip_fields.is_empty() {
                 ops.push(Op::SetClip(SetArgs {
                     id: id.clone(),
@@ -1495,6 +1551,78 @@ pub(crate) fn track_end(project: &Project, track: &str) -> Result<f64> {
         .ok_or_else(|| anyhow!("no track with ID {track}"))
 }
 
+/// Where clip `id` moves so the clip before it on its track overlaps it by `seconds`, the length
+/// of its transition (0 for none: then it starts where that clip ends), and what that says.
+/// `None` when it overlaps by that much already, or with no transition, not at all.
+fn overlap_for(project: &Project, id: &str, seconds: f64) -> Result<Option<Moved>> {
+    let Some(track) = project
+        .tracks
+        .iter()
+        .find(|t| t.clips().iter().any(|c| c.id == id))
+    else {
+        bail!("no clip {id}");
+    };
+    let mut clips: Vec<&tandemcut_core::Clip> = track.clips().iter().collect();
+    clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let at = clips.iter().position(|c| c.id == id).expect("found above");
+    let before = match at.checked_sub(1).map(|i| clips[i]) {
+        Some(before) => before,
+        None if seconds == 0.0 => return Ok(None),
+        None => bail!(
+            "clip {id} is the first on track {}; a transition fades from the clip before it",
+            track.id
+        ),
+    };
+    let clip = clips[at];
+    let (Some(before_end), Some(end)) = (before.end(), clip.end()) else {
+        return Ok(None);
+    };
+    let overlap = before_end - clip.start;
+    if (overlap - seconds).abs() <= 1e-9 || (seconds == 0.0 && overlap <= 0.0) {
+        return Ok(None);
+    }
+    let start = before_end - seconds;
+    if start < before.start + 1e-9 {
+        bail!(
+            "clip {} lasts {}, so a transition from it lasts less than that",
+            before.id,
+            format_time(before_end - before.start)
+        );
+    }
+    let mut note = if seconds == 0.0 {
+        format!(
+            "; moved it to {}, where clip {} ends",
+            format_time(start),
+            before.id
+        )
+    } else {
+        format!(
+            "; moved it to {} to overlap clip {} by {}",
+            format_time(start),
+            before.id,
+            format_time(seconds)
+        )
+    };
+    let new_end = end - (clip.start - start);
+    if new_end < end
+        && let Some(after) = clips.get(at + 1)
+        && after.start - new_end > 1e-6
+    {
+        note.push_str(&format!(
+            ", which leaves {} empty before clip {}",
+            format_time(after.start - new_end),
+            after.id
+        ));
+    }
+    Ok(Some(Moved { start, note }))
+}
+
+/// A clip moved for its transition: its new start, and the words that say so.
+struct Moved {
+    start: f64,
+    note: String,
+}
+
 fn is_text_clip(project: &Project, id: &str) -> bool {
     project
         .tracks
@@ -1519,6 +1647,10 @@ fn summarize(fields: &Map<String, Value>) -> String {
                 ("start" | "in" | "out" | "duration" | "fade_in" | "fade_out", Some(s)) => {
                     format_time(s)
                 }
+                ("transition_in", None) => match v["duration"].as_f64() {
+                    Some(s) => format!("fade {}", format_time(s)),
+                    None => "none".to_owned(),
+                },
                 _ => v.to_string(),
             };
             format!("{k} {shown}")

@@ -6,8 +6,9 @@
 //!
 //! 1. **Decode**: for output frame `n` at time `t`, the clip showing there on each video track,
 //!    and its frame showing at source time `in + (t − start)`. Each clip decodes straight through
-//!    ([`Hardware::Ranges`]: on VideoToolbox where it can), with a decoder of its own per track,
-//!    so several clips decode at once; only a cut seeks. Video decodes to NV12, images to RGBA,
+//!    ([`Hardware::Ranges`]: on VideoToolbox where it can), with two decoders of its own per
+//!    track, taken in turn by its clips, so several clips decode at once, the two of a
+//!    transition too; only a cut seeks. Video decodes to NV12, images to RGBA,
 //!    which keeps their alpha.
 //! 2. **Compose**: the layers, bottom track first, on the background colour ([`crate::compose`], #22):
 //!    each placed by its framing ([`Framing`]: `fill` crops the edges, `fit` shows bars) and its
@@ -30,8 +31,11 @@
 //!
 //! Clips and captions start and end on the output's frame grid ([`frame_of`]): each covers
 //! frames `round(start × fps)` up to, not including, `round(end × fps)`. Where clips on one track
-//! overlap, the later one shows from its start. A video clip with no transform, opacity 1 and
-//! `fill` covers the whole frame, so the tracks below it are neither decoded nor drawn there.
+//! overlap, the later one shows from its start; with a transition into it, both show while they
+//! overlap and cross-fade (#28, D19). A fade weighs a clip's opacity on a straight line on the
+//! frame clock, from 0 at its start and to 0 at its end, so a fade shows what is below it. A
+//! video clip with no transform, opacity 1 and `fill`, and no fade at that frame, covers the
+//! whole frame, so the tracks below it are neither decoded nor drawn there.
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -393,8 +397,9 @@ pub(crate) struct Plan {
     pub(crate) frames: u64,
     /// Runs of output frames with the same layers showing, in order; they cover every frame.
     runs: Vec<Run>,
-    /// Video tracks: layers name theirs by its place among them, 0 at the bottom.
-    tracks: usize,
+    /// Decoder slots: two for each video track, so a clip and the next one decode at once
+    /// while a transition shows both ([`Shown::slot`]).
+    slots: usize,
     /// What the compose stage draws over every frame.
     subtitles: Subtitles,
 }
@@ -412,6 +417,9 @@ struct Run {
 struct Shown {
     /// Its video track's place among the video tracks, 0 at the bottom.
     track: usize,
+    /// The decoder it reads from: two to a track, taken in turn by its clips, so the two clips of
+    /// a transition read at once.
+    slot: usize,
     path: PathBuf,
     /// Timeline time of the clip's start and end, and the source time shown at its start.
     start: f64,
@@ -421,6 +429,16 @@ struct Shown {
     /// A still picture: it decodes to one frame, so none is an error. It decodes to RGBA, with
     /// its alpha; video decodes to NV12.
     image: bool,
+    /// Seconds its picture fades in and out over, linearly, with a transition's overlap counted
+    /// in as the sound counts it: the incoming clip fades in over it, the outgoing one out (#28).
+    fade_in: f64,
+    fade_out: f64,
+    /// Seconds of the transition into it: while the clip before it on the track shows too, both
+    /// are drawn, the earlier one first.
+    transition: f64,
+    /// Its fade is 1 at every frame of the run that holds it: only then can it hide what is
+    /// below it. Set for each run.
+    steady: bool,
 }
 
 impl Shown {
@@ -487,7 +505,52 @@ impl Shown {
 
     /// Whether it hides everything below it, wherever it is.
     fn covers(&self) -> bool {
-        !self.image && self.look.covers()
+        !self.image && self.steady && self.look.covers()
+    }
+
+    /// How much of its picture shows at timeline time `t` from its fades: 0 to 1, rising from 0
+    /// at its start over `fade_in` and falling to 0 at its end over `fade_out`, as its sound
+    /// does but on a straight line.
+    fn weight(&self, t: f64) -> f64 {
+        let mut weight: f64 = 1.0;
+        if self.fade_in > 0.0 {
+            weight = weight.min((t - self.start) / self.fade_in);
+        }
+        if self.fade_out > 0.0 {
+            weight = weight.min((self.end - t) / self.fade_out);
+        }
+        if weight >= 1.0 - 1e-9 {
+            1.0
+        } else {
+            weight.max(0.0)
+        }
+    }
+
+    /// Its look at timeline time `t`: the opacity times its fade there, blended as the incoming
+    /// clip of a transition when `follows` (the layer just below it is the clip before it on
+    /// its track).
+    fn look_at(&self, t: f64, follows: bool) -> Look {
+        let opacity = if self.steady {
+            self.look.opacity
+        } else {
+            self.look.opacity * self.weight(t)
+        };
+        Look {
+            opacity,
+            with_previous: follows,
+            ..self.look
+        }
+    }
+
+    /// Whether `other` is the same clip, whatever the run says of it: a decoder reads on from
+    /// one into the other.
+    fn same_clip(&self, other: &Shown) -> bool {
+        self.slot == other.slot
+            && self.path == other.path
+            && self.image == other.image
+            && self.start == other.start
+            && self.end == other.end
+            && self.source_in == other.source_in
     }
 }
 
@@ -559,19 +622,38 @@ impl Plan {
         }
         let frames = (last - first) as u64;
 
-        // Each track's runs of one clip, or none: the clip showing at each output frame is the
-        // last one, by start, covering it.
-        let showing: Vec<Vec<(u64, u64, Option<usize>)>> = tracks
+        let time = |n: u64| (first + n as i64) as f64 / fps;
+        // Each track's runs of the clips showing, as (the clip before, the clip): the clip
+        // showing at each output frame is the last one, by start, covering it, and with a
+        // transition into it, the clip before it too while that covers the frame.
+        type Showing = (Option<usize>, Option<usize>);
+        let showing: Vec<Vec<(u64, u64, Showing)>> = tracks
             .iter()
             .map(|clips| {
-                let mut showing: Vec<Option<usize>> = vec![None; frames as usize];
-                for (i, (start, end, _)) in clips.iter().enumerate() {
-                    let (a, b) = (grid(*start).max(first), grid(*end).min(last));
+                let mut showing: Vec<Showing> = vec![(None, None); frames as usize];
+                let covered = |i: usize| {
+                    let (start, end, _) = &clips[i];
+                    (grid(*start).max(first), grid(*end).min(last))
+                };
+                for i in 0..clips.len() {
+                    let (a, b) = covered(i);
                     for n in a..b {
-                        showing[(n - first) as usize] = Some(i);
+                        showing[(n - first) as usize] = (None, Some(i));
                     }
                 }
-                let mut runs: Vec<(u64, u64, Option<usize>)> = Vec::new();
+                for (n, shows) in showing.iter_mut().enumerate() {
+                    let n = first + n as i64;
+                    if let (None, Some(i)) = *shows
+                        && i > 0
+                        && clips[i].2.transition > 0.0
+                    {
+                        let (a, b) = covered(i - 1);
+                        if a <= n && n < b {
+                            shows.0 = Some(i - 1);
+                        }
+                    }
+                }
+                let mut runs: Vec<(u64, u64, Showing)> = Vec::new();
                 for (n, clip) in showing.into_iter().enumerate() {
                     let n = n as u64;
                     match runs.last_mut() {
@@ -583,8 +665,26 @@ impl Plan {
             })
             .collect();
 
-        // Where any track changes, the layers do.
+        // Where any track changes, the layers do; and where a clip's fade starts or ends, as
+        // what is steady can hide what is below it.
         let mut cuts: Vec<u64> = showing.iter().flatten().map(|run| run.0).collect();
+        for (_, _, clip) in tracks.iter().flatten() {
+            if clip.fade_in <= 0.0 && clip.fade_out <= 0.0 {
+                continue;
+            }
+            let (a, b) = (
+                (grid(clip.start).max(first) - first) as u64,
+                (grid(clip.end).min(last) - first).max(0) as u64,
+            );
+            let mut was = None;
+            for n in a..b {
+                let steady = clip.weight(time(n)) >= 1.0;
+                if was.is_some_and(|was| was != steady) {
+                    cuts.push(n);
+                }
+                was = Some(steady);
+            }
+        }
         cuts.extend([0, frames]);
         cuts.sort_unstable();
         cuts.dedup();
@@ -597,8 +697,11 @@ impl Plan {
                 while track_runs[at[track]].1 <= a {
                     at[track] += 1;
                 }
-                if let Some(i) = track_runs[at[track]].2 {
-                    layers.push(tracks[track][i].2.clone());
+                let (before, clip) = track_runs[at[track]].2;
+                for i in [before, clip].into_iter().flatten() {
+                    let mut shown = tracks[track][i].2.clone();
+                    shown.steady = shown.weight(time(a)) >= 1.0 && shown.weight(time(b - 1)) >= 1.0;
+                    layers.push(shown);
                 }
             }
             // What a covering layer hides is never decoded; what cannot show is left out.
@@ -625,7 +728,7 @@ impl Plan {
             first,
             frames,
             runs,
-            tracks: tracks.len(),
+            slots: 2 * tracks.len(),
             subtitles,
         })
     }
@@ -658,6 +761,10 @@ pub(crate) fn frame_of(seconds: f64, fps: f64) -> i64 {
 /// The clips of `track`, the video track at place `index` among them, that show a picture
 /// (video and images), sorted by start, as `(start, end, what shows)`. Text clips are left out:
 /// text comes later.
+///
+/// A transition into a clip that overlaps the one before it fades the one before out and this
+/// one in over what they share, as [`Mixer`] does their sound, so the two pictures cross-fade
+/// (#28, D19).
 fn picture_clips(
     project: &Project,
     base: &Path,
@@ -686,18 +793,39 @@ fn picture_clips(
                 end,
                 Shown {
                     track: index,
+                    slot: 2 * index,
                     path: base.join(&asset.path),
                     start: clip.start,
                     end,
                     source_in: clip.source_in.unwrap_or(0.0),
                     look: Look::of(clip, framing),
                     image,
+                    fade_in: clip.fade_in.unwrap_or(0.0).max(0.0),
+                    fade_out: clip.fade_out.unwrap_or(0.0).max(0.0),
+                    transition: clip
+                        .transition_in
+                        .as_ref()
+                        .map_or(0.0, |t| t.duration.max(0.0)),
+                    steady: true,
                 },
             ))
         })
         .filter(|c| c.1 > c.0)
         .collect();
     clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in 0..clips.len() {
+        clips[i].2.slot = 2 * index + i % 2;
+        if i == 0 || clips[i].2.transition <= 0.0 {
+            continue;
+        }
+        let cross = clips[i].2.transition.min(clips[i - 1].1 - clips[i].0);
+        if cross > 0.0 {
+            clips[i].2.fade_in = clips[i].2.fade_in.max(cross);
+            clips[i - 1].2.fade_out = clips[i - 1].2.fade_out.max(cross);
+        } else {
+            clips[i].2.transition = 0.0;
+        }
+    }
     clips
 }
 
@@ -875,7 +1003,7 @@ fn decode(
     damage: &Damage,
     sink: &mut dyn FnMut(Picture) -> bool,
 ) -> Result<(), Error> {
-    let mut slots: Vec<Option<Slot>> = (0..plan.tracks).map(|_| None).collect();
+    let mut slots: Vec<Option<Slot>> = (0..plan.slots).map(|_| None).collect();
     let result = decode_with(plan, &mut slots, damage, sink);
     // The last files' damage: each earlier one's was noted when the next file on its track opened.
     for slot in slots.iter().flatten() {
@@ -974,28 +1102,31 @@ fn decode_with(
         // An image track with no layer in this run lets its decoded image go now, not when the
         // render ends: a photo is tens of megabytes. A video track keeps its decoder, which is
         // smaller, so a track that comes back from under a cover reads on without a reopen.
-        for (track, slot) in slots.iter_mut().enumerate() {
-            let image_gone = slot.as_ref().is_some_and(|s| s.image)
-                && !run.layers.iter().any(|l| l.track == track);
+        for (at, slot) in slots.iter_mut().enumerate() {
+            let image_gone =
+                slot.as_ref().is_some_and(|s| s.image) && !run.layers.iter().any(|l| l.slot == at);
             if image_gone && let Some(old) = slot.take() {
                 damage.note(&old.path, &old.decoder);
             }
         }
         for layer in &run.layers {
-            let slot = &mut slots[layer.track];
+            let slot = &mut slots[layer.slot];
             let goes_on = slot
                 .as_ref()
-                .is_some_and(|s| s.clip == *layer && s.upto == run.from);
+                .is_some_and(|s| s.clip.same_clip(layer) && s.upto == run.from);
             if !goes_on {
                 Slot::start(slot, layer, plan, run.from, damage)?;
             }
         }
         for n in run.from..run.to {
             let mut shown = Vec::with_capacity(run.layers.len());
+            let mut below = None;
             for layer in &run.layers {
-                let slot = slots[layer.track].as_mut().expect("started above");
+                let slot = slots[layer.slot].as_mut().expect("started above");
                 if let Some(frame) = slot.at(plan, n)? {
-                    shown.push((frame, layer.look));
+                    let follows = below == Some(layer.track);
+                    shown.push((frame, layer.look_at(plan.time(n), follows)));
+                    below = Some(layer.track);
                 }
             }
             if !sink(Picture(shown)) {
@@ -1034,13 +1165,14 @@ pub(crate) fn compose_at(
     let library = plan.subtitles.library()?;
     let mut composer = Composer::new(plan, library.as_ref())?;
     // What each track's last clip's file is read from.
-    let mut open: Vec<Option<Reading>> = (0..plan.tracks).map(|_| None).collect();
+    let mut open: Vec<Option<Reading>> = (0..plan.slots).map(|_| None).collect();
     let mut composed = Vec::with_capacity(wanted.len());
     for &n in wanted {
         let run = plan.run(n)?;
         let mut layers = Vec::with_capacity(run.layers.len());
+        let mut below = None;
         for shown in &run.layers {
-            let slot = &mut open[shown.track];
+            let slot = &mut open[shown.slot];
             if slot
                 .as_ref()
                 .is_none_or(|reading| reading.path != shown.path || reading.image != shown.image)
@@ -1065,7 +1197,9 @@ pub(crate) fn compose_at(
                 .transpose()
                 .map_err(|e| shown.in_file(e))?;
             if let Some(frame) = shown.check_some(frame, reading.decoder.damaged())? {
-                layers.push((Arc::new(frame), shown.look));
+                let follows = below == Some(shown.track);
+                layers.push((Arc::new(frame), shown.look_at(plan.time(n), follows)));
+                below = Some(shown.track);
             }
         }
         composed.push(composer.frame_at(n, Picture(layers))?);
@@ -2642,7 +2776,7 @@ mod tests {
             .unwrap()
             .from;
         assert!(without > 0);
-        let mut slots: Vec<Option<Slot>> = (0..plan.tracks).map(|_| None).collect();
+        let mut slots: Vec<Option<Slot>> = (0..plan.slots).map(|_| None).collect();
         let (mut n, mut layers) = (0, Vec::new());
         // Stops on the first frame without the image, where the cover hides the first video.
         decode_with(&plan, &mut slots, &Damage::default(), &mut |picture| {
@@ -2654,10 +2788,10 @@ mod tests {
         assert_eq!(layers.len() as u64, without + 1);
         assert_eq!(layers.last(), Some(&1));
         assert!(layers[..without as usize].iter().all(|&l| l == 2));
-        assert!(slots[1].is_none(), "the image track still holds its image");
+        assert!(slots[2].is_none(), "the image track still holds its image");
         // The covered video keeps its decoder, though no layer of the run shows it.
         assert!(slots[0].as_ref().is_some_and(|s| !s.image));
-        assert!(slots[2].as_ref().is_some_and(|s| !s.image));
+        assert!(slots[4].as_ref().is_some_and(|s| !s.image));
     }
 
     /// Videos and an image with alpha in three tracks, each placed its own way, with captions
@@ -2823,5 +2957,157 @@ mod tests {
                 Some("no GPU found; composing the layers on the CPU".to_string())
             )
         );
+    }
+
+    /// A video of one `colour` (as FFmpeg names colours), `seconds` long at 30 fps and 64 × 36,
+    /// made with the `ffmpeg` command in a folder of this test run. `None` without the command.
+    fn solid(name: &str, colour: &str, seconds: u32) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("tandemcut-fades-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("color=c={colour}:s=64x36:r=30:d={seconds}"))
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .output();
+        match made {
+            Ok(out) if out.status.success() => Some(path),
+            Ok(out) => panic!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr)),
+            Err(_) => {
+                eprintln!("skipped: the ffmpeg command is not installed");
+                None
+            }
+        }
+    }
+
+    /// `a` and `b` mixed `x` of `b`, rounded, in each component.
+    fn mixed(a: Yuv, b: Yuv, x: f64) -> Yuv {
+        let mix = |a: u8, b: u8| (f64::from(a) * (1.0 - x) + f64::from(b) * x).round() as u8;
+        Yuv {
+            y: mix(a.y, b.y),
+            u: mix(a.u, b.u),
+            v: mix(a.v, b.v),
+        }
+    }
+
+    /// Every frame of `plan` as the render shows it, checked to be what a frame on its own shows.
+    fn rendered_and_alone(plan: &Plan) -> Vec<Arc<VideoFrame>> {
+        let all = rendered(plan);
+        let wanted: Vec<u64> = (0..plan.frames).collect();
+        let alone = compose_at(plan, &wanted, None, &Damage::default()).unwrap();
+        for (n, (a, b)) in all.iter().zip(&alone).enumerate() {
+            assert!(a.planes == b.planes, "frame {n} differs on its own");
+        }
+        all
+    }
+
+    #[test]
+    fn a_fade_shows_what_is_below_on_a_straight_line_on_the_frame_clock() {
+        let Some(red) = solid("red.mp4", "red", 3) else {
+            return;
+        };
+        let p = layered(
+            "#000000",
+            &[],
+            &[("a_red", "video", red.as_path())],
+            &[
+                json!([{"id": "c_1", "asset": "a_red", "start": 0, "in": 0, "out": 2,
+                "fade_in": 1.0, "fade_out": 0.5}]),
+            ],
+        );
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
+        // Steady from 1 s up to 1.5 s, where the fades end and start: only there does the video
+        // hide what is below it.
+        let runs: Vec<(u64, u64, bool)> = plan
+            .runs
+            .iter()
+            .map(|r| (r.from, r.to, r.layers[0].steady))
+            .collect();
+        assert_eq!(runs, [(0, 30, false), (30, 46, true), (46, 60, false)]);
+
+        let frames = rendered_and_alone(&plan);
+        let black = rgb(0, 0, 0);
+        let full = colour(&frames[35], 32, 18);
+        let at = |n: usize| colour(&frames[n], 32, 18);
+        // 0 at the clip's first frame, half way at 0.5 s, all of it from 1 s.
+        assert!(near(at(0), black, 1), "{:?}", at(0));
+        assert!(near(at(15), mixed(black, full, 0.5), 1), "{:?}", at(15));
+        assert!(near(at(30), full, 0), "{:?}", at(30));
+        // Out over the last 0.5 s, to 0 at the clip's end: at 1.7333 s, 8/15 of it shows.
+        assert!(near(at(45), full, 0), "{:?}", at(45));
+        assert!(
+            near(at(52), mixed(black, full, 8.0 / 15.0), 1),
+            "{:?}",
+            at(52)
+        );
+        assert!(
+            near(at(59), mixed(black, full, 1.0 / 15.0), 1),
+            "{:?}",
+            at(59)
+        );
+    }
+
+    #[test]
+    fn a_transition_cross_fades_two_clips_of_a_track_without_showing_what_is_below() {
+        let (Some(red), Some(blue)) = (solid("red.mp4", "red", 3), solid("blue.mp4", "blue", 3))
+        else {
+            return;
+        };
+        // Red to 2 s; blue from 1.5 s with a 0.5 s transition, over a green background.
+        let p = layered(
+            "#00FF00",
+            &[],
+            &[
+                ("a_red", "video", red.as_path()),
+                ("a_blue", "video", blue.as_path()),
+            ],
+            &[json!([
+                {"id": "c_1", "asset": "a_red", "start": 0, "in": 0, "out": 2},
+                {"id": "c_2", "asset": "a_blue", "start": 1.5, "in": 0, "out": 2,
+                 "transition_in": {"type": "fade", "duration": 0.5}}
+            ])],
+        );
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
+        // Both clips of the track show while they overlap, each from a decoder of its own. At
+        // 1.5 s red still shows whole, so that frame is a run of its own.
+        let slots: Vec<(u64, u64, Vec<usize>)> = plan
+            .runs
+            .iter()
+            .map(|r| (r.from, r.to, r.layers.iter().map(|l| l.slot).collect()))
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                (0, 45, vec![0]),
+                (45, 46, vec![0, 1]),
+                (46, 60, vec![0, 1]),
+                (60, 105, vec![1])
+            ]
+        );
+
+        let frames = rendered_and_alone(&plan);
+        let at = |n: usize| colour(&frames[n], 32, 18);
+        let (red, blue) = (at(30), at(80));
+        // 0 % at 1.5 s, 50 % at 1.75 s (between frames 52 and 53), 100 % from 2 s.
+        assert!(near(at(45), red, 1), "{:?}", at(45));
+        for n in 46..60 {
+            let x = (n as f64 / 30.0 - 1.5) / 0.5;
+            assert!(
+                near(at(n), mixed(red, blue, x), 1),
+                "frame {n}: {:?}",
+                at(n)
+            );
+        }
+        assert!(near(at(60), blue, 0), "{:?}", at(60));
     }
 }

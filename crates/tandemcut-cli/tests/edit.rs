@@ -1171,4 +1171,109 @@ fn text_set_keeps_the_axis_it_is_not_given() {
         project["tracks"][1]["clips"][0]["position"],
         json!({"x": 0.6, "y": 0.1})
     );
+    // With no position yet, --y keeps the x its transform gives.
+    ok(
+        &dir.0,
+        &["text", "add", "Moved", "--at", "3", "--duration", "2"],
+    );
+    ok(
+        &dir.0,
+        &[
+            "clip",
+            "set",
+            "c_2",
+            "--set",
+            r#"transform={"x":0.3,"y":0.7}"#,
+        ],
+    );
+    ok(&dir.0, &["text", "set", "c_2", "--y", "0.4"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["clips"][1]["position"],
+        json!({"x": 0.3, "y": 0.4})
+    );
+}
+
+/// The clips of track `t_1` as (id, start, transition seconds), from the project file.
+fn starts_and_transitions(dir: &Path) -> Vec<(String, f64, Option<f64>)> {
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("film.tandem.json")).unwrap())
+            .unwrap();
+    project["tracks"][0]["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_owned(),
+                c["start"].as_f64().unwrap(),
+                c["transition_in"]["duration"].as_f64(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_transition_moves_the_clip_to_overlap_the_one_before_it() {
+    let dir = Scratch::project("transition");
+    for args in [
+        &["--out", "4"][..],
+        &["--in", "4", "--out", "8", "--start", "4"],
+        &["--in", "8", "--out", "10", "--start", "8"],
+    ] {
+        let mut add = vec!["clip", "add", "--track", "t_1", "--asset", "a_talk"];
+        add.extend(args);
+        ok(&dir.0, &add);
+    }
+    // What `clip set` says, without the revision.
+    let set = |transition: &str| {
+        let said = ok(&dir.0, &["clip", "set", "c_2", "--transition", transition]);
+        said.split(" (rev ").next().unwrap().to_owned()
+    };
+    assert_eq!(
+        set("fade:0.5"),
+        "Updated clip c_2: transition_in fade 0:00.500; moved it to 0:03.500 to overlap clip c_1 \
+         by 0:00.500, which leaves 0:00.500 empty before clip c_3"
+    );
+    let s = |id: &str| id.to_owned();
+    assert_eq!(
+        starts_and_transitions(&dir.0),
+        [
+            (s("c_1"), 0.0, None),
+            (s("c_2"), 3.5, Some(0.5)),
+            (s("c_3"), 8.0, None)
+        ]
+    );
+    // One undo takes the move and the transition back together.
+    ok(&dir.0, &["undo"]);
+    assert_eq!(starts_and_transitions(&dir.0)[1], (s("c_2"), 4.0, None));
+    set("fade:0.5");
+    // Shorter: the clip moves later; none: it starts where the clip before it ends.
+    assert_eq!(
+        set("fade:0.25"),
+        "Updated clip c_2: transition_in fade 0:00.250; moved it to 0:03.750 to overlap clip c_1 \
+         by 0:00.250"
+    );
+    assert_eq!(
+        set("none"),
+        "Updated clip c_2: transition_in none; moved it to 0:04.000, where clip c_1 ends"
+    );
+    assert_eq!(starts_and_transitions(&dir.0)[1], (s("c_2"), 4.0, None));
+
+    let refused = |id: &str, transition: &str| {
+        let out = tandemcut(&dir.0, &["clip", "set", id, "--transition", transition]);
+        assert!(!out.status.success());
+        stderr(&out)
+    };
+    assert_eq!(
+        refused("c_1", "fade:1"),
+        "error: clip c_1 is the first on track t_1; a transition fades from the clip before it\n"
+    );
+    assert_eq!(
+        refused("c_2", "fade:9"),
+        "error: clip c_1 lasts 0:04.000, so a transition from it lasts less than that\n"
+    );
+    assert!(refused("c_2", "wipe:1").contains("use fade:SECONDS, for example fade:0.5, or none"));
 }
