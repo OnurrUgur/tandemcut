@@ -238,11 +238,18 @@
       ]
     },
     "Style": {
-      "description": "Text and caption style.",
+      "description": "Text and caption style. On a text clip, `y`, `box`, `uppercase`, `highlight` and `max_chars`\ndo nothing: `position` places the text and its lines break where the text has them.",
       "type": "object",
       "properties": {
         "font": {
           "description": "ID of a font asset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "family": {
+          "description": "A font installed on the computer, by family name (`Helvetica`), used when `font` is not\nset. A family the computer does not have falls back to its default font.",
           "type": [
             "string",
             "null"

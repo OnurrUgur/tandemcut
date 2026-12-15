@@ -23,6 +23,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | Accepted |
 | D16 | Canonical file layout | Tools always write the project file in one fixed layout | Proposed (2026-12-12) |
 | D17 | Fast frames from sparse keyframes | Previews read a cached copy with a keyframe every 0.5 s; renders read the source | Accepted (Onur, 2026-12-15) |
+| D18 | Text layers | One ASS event per text clip, drawn by libass with the captions; centered, white, 1/20 of the height, 0.3 s fades | Accepted (2026-12-15) |
 
 ---
 
@@ -238,6 +239,10 @@ Rules:
 **Alternatives.** Making the copy on the first `frame` call and waiting for it (the first frame would take as long as the copy). Copies for every video (disk for sources that are already fast). A fixed 2 s gap threshold, as first proposed on #122 (it copies small screen recordings that decode fast anyway, and misses 4K video with 1 s gaps).
 
 **Would change it.** If 10 GB is too much or too little disk, change `MOST_BYTES`. If the threshold copies too much or too little on real footage, change the constant (`MOST_GAP_WORK`).
+
+## D18. Text layers
+
+**Decision (#27).** A text clip becomes one ASS event whose override tags carry its whole look (`\pos`, `\fs`, colors, outline, `\fad`), drawn by libass with the captions, so text and captions look the same in preview and render and need no second text engine. Defaults: centered, white, 1/20 of the output height, no outline; a `fade` takes 0.3 seconds, at most half the clip. The outline is black: the style has no field for its color, and a dark edge keeps light text readable on any picture. `style.family` names an installed font for people who have no font file to add. Lines break only where the text has them (WrapStyle 2), so an agent decides the lines. The renderer times scripts in frames, so the fade length is measured on the same clock. Golden frames for position, size, outline, a fade midway and two lines are rendered by FFmpeg's `ass` filter and compared with ours (`tandemcut-ass/tests/golden.rs`).
 
 ## D12. Licenses we accept
 

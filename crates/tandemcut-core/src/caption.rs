@@ -22,6 +22,7 @@ pub fn preset(name: &str, settings: &Settings, font: Option<String>) -> Option<S
     let px = |at_1920: f64| (at_1920 * h / 1920.0).round();
     let base = Style {
         font,
+        family: None,
         size: Some(px(64.0)),
         color: Some("#FFFFFF".to_owned()),
         highlight: None,
@@ -68,6 +69,8 @@ pub fn preset(name: &str, settings: &Settings, font: Option<String>) -> Option<S
 pub struct Look {
     /// ID of a font asset, or `None` for the default font.
     pub font: Option<String>,
+    /// A font installed on the computer, by family name, when `font` is `None`.
+    pub family: Option<String>,
     /// Pixels at the output size.
     pub size: f64,
     pub color: String,
@@ -93,6 +96,7 @@ impl Look {
     pub fn of(style: Option<&Style>, settings: &Settings) -> Look {
         let empty = Style {
             font: None,
+            family: None,
             size: None,
             color: None,
             highlight: None,
@@ -106,6 +110,7 @@ impl Look {
         let s = style.unwrap_or(&empty);
         Look {
             font: s.font.clone(),
+            family: s.family.clone(),
             size: s
                 .size
                 .unwrap_or_else(|| (f64::from(settings.height) * SIZE).round()),
@@ -285,10 +290,7 @@ pub fn to_ass(project: &Project, track: &Track, font_name: &dyn Fn(&str) -> Stri
     let settings = &project.settings;
     let look = Look::of_track(track, settings);
     let (w, h) = (settings.width, settings.height);
-    let font = look
-        .font
-        .as_deref()
-        .map_or_else(|| "Arial".to_owned(), font_name)
+    let font = family(look.font.as_deref(), look.family.as_deref(), font_name)
         // A comma would end the field in the `Style:` line.
         .replace(',', " ");
     let (border_style, outline, outline_color) = match &look.caption_box {
@@ -362,6 +364,21 @@ pub fn to_ass(project: &Project, track: &Track, font_name: &dyn Fn(&str) -> Stri
     out
 }
 
+/// The family name a script names for a style: the font asset's (`font_name` gives it), else
+/// the installed family, else Arial, which libass replaces with the computer's default where it
+/// has no Arial.
+pub(crate) fn family(
+    font: Option<&str>,
+    installed: Option<&str>,
+    font_name: &dyn Fn(&str) -> String,
+) -> String {
+    match (font, installed) {
+        (Some(id), _) => font_name(id),
+        (None, Some(name)) => name.to_owned(),
+        (None, None) => "Arial".to_owned(),
+    }
+}
+
 /// `#RRGGBB` or `#RRGGBBAA` as ASS writes colors: `&HAABBGGRR`, where `AA` is transparency
 /// (00 opaque). Anything else is white.
 pub fn ass_color(color: &str) -> String {
@@ -379,7 +396,7 @@ pub fn ass_color(color: &str) -> String {
 
 /// Override tags that set the fill color: `\1c&HBBGGRR&`, and `\1a&HAA&` when the color has
 /// transparency, since `\1c` takes no alpha.
-fn ass_override_color(color: &str) -> String {
+pub(crate) fn ass_override_color(color: &str) -> String {
     let full = ass_color(color);
     let (alpha, bgr) = full["&H".len()..].split_at(2);
     if color.trim_start_matches('#').len() == 8 {
@@ -390,7 +407,7 @@ fn ass_override_color(color: &str) -> String {
 }
 
 /// `h:mm:ss.cc`, rounded to the centisecond.
-fn ass_time(t: f64) -> String {
+pub(crate) fn ass_time(t: f64) -> String {
     let cs = (t.max(0.0) * 100.0).round() as u64;
     format!(
         "{}:{:02}:{:02}.{:02}",
@@ -402,7 +419,7 @@ fn ass_time(t: f64) -> String {
 }
 
 /// A number without a needless `.0`.
-fn number(x: f64) -> String {
+pub(crate) fn number(x: f64) -> String {
     let rounded = (x * 100.0).round() / 100.0;
     if rounded.fract() == 0.0 {
         format!("{}", rounded as i64)
@@ -412,7 +429,7 @@ fn number(x: f64) -> String {
 }
 
 /// Text that ASS shows as written: braces would start tags, and a backslash an escape.
-fn escape(word: &str) -> String {
+pub(crate) fn escape(word: &str) -> String {
     word.replace('\\', "\u{29F5}")
         .replace('{', "(")
         .replace('}', ")")
@@ -447,6 +464,7 @@ mod tests {
     fn look(max_chars: Option<usize>, highlight: bool) -> Look {
         Look {
             font: None,
+            family: None,
             size: 64.0,
             color: "#FFFFFF".into(),
             highlight: highlight.then(|| "#FFD400".to_owned()),

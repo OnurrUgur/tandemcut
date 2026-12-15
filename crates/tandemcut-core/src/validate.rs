@@ -669,6 +669,15 @@ impl<'a> Validator<'a> {
                 Some(_) => {}
             }
         }
+        if let Some(family) = &style.family
+            && family.trim().is_empty()
+        {
+            self.push(
+                format!("{path}.family"),
+                "OUT_OF_RANGE",
+                "family must name a font, got an empty name".to_owned(),
+            );
+        }
         if let Some(size) = style.size
             && !above(size, 0.0)
         {

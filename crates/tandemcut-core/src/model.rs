@@ -237,12 +237,17 @@ impl Clip {
     }
 }
 
-/// Text and caption style.
+/// Text and caption style. On a text clip, `y`, `box`, `uppercase`, `highlight` and `max_chars`
+/// do nothing: `position` places the text and its lines break where the text has them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Style {
     /// ID of a font asset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
+    /// A font installed on the computer, by family name (`Helvetica`), used when `font` is not
+    /// set. A family the computer does not have falls back to its default font.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
     /// Font size in pixels at the project's output size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f64>,

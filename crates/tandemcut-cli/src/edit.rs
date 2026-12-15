@@ -157,6 +157,90 @@ pub enum ClipCmd {
     },
 }
 
+/// Titles and labels: text clips on a text track (#27).
+#[derive(Debug, Subcommand)]
+pub enum TextCmd {
+    /// Add a title or label. Without --track it goes on the only text track, which is made if
+    /// the project has none.
+    #[command(
+        after_help = "Examples:\n  tandemcut text add \"3 tips\" --at 0.5 --duration 2.5\n  tandemcut text add \"3 tips for\\nfaster edits\" --duration 3 --size 72 --color '#FFD400' --y 0.15 --fade both\n\nWrite \\n in the text for a new line. Defaults: centered, white, 1/20 of the output height, no outline, no fade."
+    )]
+    Add {
+        /// The text shown.
+        text: String,
+        /// Where the text appears on the timeline. Default: the end of the track.
+        #[arg(long, value_parser = time_arg)]
+        at: Option<f64>,
+        /// How long the text stays.
+        #[arg(long, value_parser = time_arg)]
+        duration: f64,
+        /// The text track. Default: the only one.
+        #[arg(long)]
+        track: Option<String>,
+        #[command(flatten)]
+        look: TextLook,
+        /// The new clip's ID. Default: the next free c_<n>.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Change a title's text, timing, look or place. Fields you leave out stay as they are.
+    #[command(
+        after_help = "Examples:\n  tandemcut text set c_7 --text \"4 tips\"\n  tandemcut text set c_7 --x 0.25 --y 0.8 --outline 3 --fade in"
+    )]
+    Set {
+        /// The text clip's ID.
+        id: String,
+        /// The text shown.
+        #[arg(long)]
+        text: Option<String>,
+        /// Where the text appears on the timeline.
+        #[arg(long, value_parser = time_arg)]
+        at: Option<f64>,
+        /// How long the text stays.
+        #[arg(long, value_parser = time_arg)]
+        duration: Option<f64>,
+        #[command(flatten)]
+        look: TextLook,
+    },
+}
+
+/// How a title looks and where it stands.
+#[derive(Debug, Clone, Default, Args)]
+pub struct TextLook {
+    /// Font size in pixels at the output size.
+    #[arg(long)]
+    pub size: Option<f64>,
+    /// Text color, #RRGGBB or #RRGGBBAA.
+    #[arg(long)]
+    pub color: Option<String>,
+    /// Width of a black outline in pixels; 0 for none.
+    #[arg(long)]
+    pub outline: Option<f64>,
+    /// A font asset's ID.
+    #[arg(long, conflicts_with = "family")]
+    pub font: Option<String>,
+    /// A font installed on the computer, by family name, such as Helvetica.
+    #[arg(long)]
+    pub family: Option<String>,
+    /// Center of the text across the frame, from 0 (left) to 1 (right). Default 0.5.
+    #[arg(long)]
+    pub x: Option<f64>,
+    /// Center of the text down the frame, from 0 (top) to 1 (bottom). Default 0.5.
+    #[arg(long)]
+    pub y: Option<f64>,
+    /// Fade the text in, out, both or neither (0.3 s, at most half the clip).
+    #[arg(long, value_enum)]
+    pub fade: Option<FadeArg>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FadeArg {
+    In,
+    Out,
+    Both,
+    None,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TrackCmd {
     /// Add an empty track.
@@ -346,6 +430,8 @@ pub enum FramingArg {
 /// What to edit, as parsed from the command line.
 pub enum Edit {
     Clip(ClipCmd),
+    /// Titles and labels (#27).
+    Text(TextCmd),
     Track(TrackCmd),
     Marker(MarkerCmd),
     Subs(SubsCmd),
@@ -410,6 +496,10 @@ fn try_run(
                 crate::start_previews(&files);
             }
             return Ok(code);
+        }
+        Edit::Text(cmd) => {
+            let taken = session.taken_ids().map_err(Failure::apply)?;
+            plan_text(cmd, &project, &taken).map_err(Failure::input)?
         }
         edit => plan(edit, &project).map_err(Failure::input)?,
     };
@@ -589,7 +679,7 @@ fn plan(edit: Edit, project: &Project) -> Result<Plan> {
         }
         Edit::Apply(file) => plan_apply(&file)?,
         Edit::Settings(cmd) => plan_settings(cmd)?,
-        Edit::Add(_) => unreachable!("planned with the session's taken IDs"),
+        Edit::Add(_) | Edit::Text(_) => unreachable!("planned with the session's taken IDs"),
         Edit::Transcribe(_) => unreachable!("planned before the session opens"),
     })
 }
@@ -838,6 +928,187 @@ fn plan_clip(cmd: ClipCmd, project: &Project) -> Result<Plan> {
             }
         }
     })
+}
+
+/// ID of a text track made by `text add` when the project has none.
+const NEW_TEXT_TRACK: &str = "t_text";
+
+/// `text add` and `text set`. A new text track, when one is needed, takes the first free ID in
+/// `taken` (every ID the project uses or ever used).
+fn plan_text(
+    cmd: TextCmd,
+    project: &Project,
+    taken: &std::collections::HashSet<String>,
+) -> Result<Plan> {
+    match cmd {
+        TextCmd::Add {
+            text,
+            at,
+            duration,
+            track,
+            look,
+            id,
+        } => {
+            let mut ops = Vec::new();
+            let track = match track {
+                Some(t) => t,
+                None => {
+                    let texts: Vec<&str> = project
+                        .tracks
+                        .iter()
+                        .filter(|t| t.kind == TrackKind::Text)
+                        .map(|t| t.id.as_str())
+                        .collect();
+                    match texts.as_slice() {
+                        [] => {
+                            let id = tandemcut_core::adding::free_id(NEW_TEXT_TRACK, taken);
+                            ops.push(Op::AddTrack {
+                                track: json!({"id": id, "kind": "text", "name": "Titles"})
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                index: None,
+                            });
+                            id
+                        }
+                        [one] => (*one).to_owned(),
+                        several => bail!(
+                            "several text tracks ({}); choose one with --track",
+                            several.join(", ")
+                        ),
+                    }
+                }
+            };
+            let start = match at {
+                Some(s) => s,
+                // A track this command makes is empty.
+                None if !ops.is_empty() => 0.0,
+                None => track_end(project, &track)?,
+            };
+            let mut clip = Map::new();
+            if let Some(id) = &id {
+                clip.insert("id".into(), json!(id));
+            }
+            clip.insert("start".into(), json!(start));
+            clip.insert("duration".into(), json!(duration));
+            clip.insert("text".into(), json!(line_breaks(&text)));
+            clip.extend(look_fields(&look, None));
+            ops.push(Op::AddText {
+                track: track.clone(),
+                clip,
+                index: None,
+            });
+            let made_track = ops.len() > 1;
+            Ok(Plan {
+                ops,
+                describe: Box::new(move |ids| {
+                    // The track's ID comes first when the batch made it.
+                    let clip = ids.get(usize::from(made_track)).map_or("", String::as_str);
+                    let made = if made_track {
+                        format!(" (new text track {track})")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "Added text {clip} on {track}{made} at {}, {} long",
+                        format_time(start),
+                        format_time(duration)
+                    )
+                }),
+            })
+        }
+        TextCmd::Set {
+            id,
+            text,
+            at,
+            duration,
+            look,
+        } => {
+            let clip = project
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Text)
+                .flat_map(|t| t.clips())
+                .find(|c| c.id == id)
+                .with_context(|| format!("no text clip with ID {id}"))?;
+            let mut fields = Map::new();
+            if let Some(text) = text {
+                fields.insert("text".into(), json!(line_breaks(&text)));
+            }
+            if let Some(at) = at {
+                fields.insert("start".into(), json!(at));
+            }
+            if let Some(d) = duration {
+                fields.insert("duration".into(), json!(d));
+            }
+            fields.extend(look_fields(&look, Some(clip)));
+            if fields.is_empty() {
+                bail!("nothing to change; give --text, --at, --duration or a look such as --size");
+            }
+            let summary = summarize(&fields);
+            Ok(Plan {
+                ops: vec![Op::SetText(SetArgs {
+                    id: id.clone(),
+                    fields,
+                })],
+                describe: Box::new(move |_| format!("Updated text {id}: {summary}")),
+            })
+        }
+    }
+}
+
+/// A `\n` typed in a shell argument becomes a line break.
+fn line_breaks(text: &str) -> String {
+    text.replace("\\n", "\n")
+}
+
+/// The `style`, `position` and `animation` fields `look` sets. Each is a whole object, as
+/// `set_text` replaces it: on `current`, the fields the look leaves out are kept.
+fn look_fields(look: &TextLook, current: Option<&tandemcut_core::Clip>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut style = current
+        .and_then(|c| c.style.as_ref())
+        .and_then(|s| serde_json::to_value(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut changed = false;
+    for (key, value) in [
+        ("size", look.size.map(|v| json!(v))),
+        ("color", look.color.as_ref().map(|v| json!(v))),
+        ("outline", look.outline.map(|v| json!(v))),
+        ("font", look.font.as_ref().map(|v| json!(v))),
+        ("family", look.family.as_ref().map(|v| json!(v))),
+    ] {
+        if let Some(value) = value {
+            style.insert(key.into(), value);
+            changed = true;
+        }
+    }
+    // A font asset and an installed family are two ways to name the font: the newer one wins.
+    if look.font.is_some() {
+        style.remove("family");
+    } else if look.family.is_some() {
+        style.remove("font");
+    }
+    if changed {
+        out.insert("style".into(), Value::Object(style));
+    }
+    if look.x.is_some() || look.y.is_some() {
+        let was = current.and_then(|c| c.position.as_ref());
+        let x = look.x.or(was.map(|p| p.x)).unwrap_or(0.5);
+        let y = look.y.or(was.map(|p| p.y)).unwrap_or(0.5);
+        out.insert("position".into(), json!({"x": x, "y": y}));
+    }
+    if let Some(fade) = look.fade {
+        let (enter, exit) = match fade {
+            FadeArg::In => ("fade", "none"),
+            FadeArg::Out => ("none", "fade"),
+            FadeArg::Both => ("fade", "fade"),
+            FadeArg::None => ("none", "none"),
+        };
+        out.insert("animation".into(), json!({"in": enter, "out": exit}));
+    }
+    out
 }
 
 fn plan_settings(cmd: SettingsCmd) -> Result<Plan> {

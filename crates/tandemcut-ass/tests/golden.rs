@@ -17,6 +17,10 @@
 //!
 //! The caption style presets (#31) are drawn on a portrait frame, a third of a 1080×1920 Short,
 //! since they are sized for one; the other cases on a small landscape frame.
+//!
+//! The text layer cases (#27) are scripts `tandemcut_core::text::to_ass` writes for one text
+//! clip, timed in seconds. Most are drawn at 0 s; the fade case midway through its fade in, so
+//! FFmpeg's frames run at 100 a second and each case says which centisecond it shows.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -186,11 +190,37 @@ fn srt_bold_highlight() -> String {
     subtitle_ass(&preset_project("bold-highlight", caption))
 }
 
+/// A text track written by `tandemcut_core::text::to_ass` holding `clip`, on the small frame,
+/// with the committed font's family for every font asset.
+fn text_ass(clip: serde_json::Value) -> String {
+    let project = json!({
+        "tandemcut": "0.1",
+        "rev": 1,
+        "settings": {"width": W, "height": H, "fps": 30, "sample_rate": 48000},
+        "assets": [{"id": "a_font", "kind": "font", "path": "fonts/Test.ttf"}],
+        "tracks": [{"id": "t_text", "kind": "text", "clips": [clip]}]
+    });
+    let project = tandemcut_core::parse(&project.to_string()).unwrap();
+    tandemcut_core::text::to_ass(&project, &project.tracks[0], &|_| FAMILY.to_owned(), &|t| t)
+}
+
+/// A text clip from 0 to 2 s in the committed font, with these fields added.
+fn text_clip(text: &str, fields: serde_json::Value) -> serde_json::Value {
+    let mut clip = json!({"id": "c_1", "start": 0, "duration": 2, "text": text,
+                          "style": {"font": "a_font", "size": 24, "color": "#FFFFFF"}});
+    for (key, value) in fields.as_object().unwrap() {
+        clip[key] = value.clone();
+    }
+    clip
+}
+
 /// One golden: its file name, frame size and script.
 struct Case {
     name: &'static str,
     size: Size,
     ass: String,
+    /// The time drawn, in centiseconds: FFmpeg's frame of that number.
+    at: usize,
     /// How many see-through layers lie on each other: FFmpeg rounds down at each one, so a text
     /// edge over a see-through box can be 2 below ours, and each layer allows its own 0.5 % of
     /// samples more than 1 apart.
@@ -203,12 +233,14 @@ fn cases() -> Vec<Case> {
         name,
         size: SMALL,
         ass,
+        at: 0,
         layers: 1,
     };
     let portrait = |name, ass| Case {
         name,
         size: PORTRAIT,
         ass,
+        at: 0,
         layers: 1,
     };
     vec![
@@ -252,6 +284,45 @@ fn cases() -> Vec<Case> {
             )
         },
         portrait("preset-srt", srt_bold_highlight()),
+        small(
+            "text-position",
+            text_ass(text_clip(
+                "Top left",
+                json!({"position": {"x": 0.25, "y": 0.2}}),
+            )),
+        ),
+        small(
+            "text-size",
+            text_ass(text_clip(
+                "Big",
+                json!({"style": {"font": "a_font", "size": 64, "color": "#FFFFFF"}}),
+            )),
+        ),
+        small(
+            "text-outline",
+            text_ass(text_clip(
+                "Outlined",
+                json!({"style": {"font": "a_font", "size": 32, "color": "#BFBFBF", "outline": 3}}),
+            )),
+        ),
+        // 0.3 s of fade in from 0: at 0.15 s the text is half there.
+        Case {
+            at: 15,
+            ..small(
+                "text-fade-midway",
+                text_ass(text_clip(
+                    "Fading in",
+                    json!({"animation": {"in": "fade", "out": "fade"}}),
+                )),
+            )
+        },
+        small(
+            "text-two-lines",
+            text_ass(text_clip(
+                "3 tips for\nfaster edits",
+                json!({"position": {"x": 0.5, "y": 0.4}}),
+            )),
+        ),
     ]
 }
 
@@ -276,6 +347,11 @@ fn background(size: Size) -> Planes {
 
 /// `ass` drawn with our bindings onto the background, with only the committed font.
 fn ours(ass: &str, size: Size) -> Planes {
+    ours_at(ass, size, 0)
+}
+
+/// `ass` drawn as [`ours`] does, at `at` centiseconds.
+fn ours_at(ass: &str, size: Size, at: usize) -> Planes {
     let mut library = Library::new().unwrap();
     library
         .add_font(
@@ -302,7 +378,7 @@ fn ours(ass: &str, size: Size) -> Planes {
         chroma: &mut chroma,
         chroma_stride: size.w,
     };
-    blend_nv12(renderer.render(&mut track, 0), &mut frame);
+    blend_nv12(renderer.render(&mut track, at as i64 * 10), &mut frame);
     Planes {
         size,
         y: luma,
@@ -481,7 +557,7 @@ fn case(name: &str) -> Case {
 
 fn check(name: &str) -> Planes {
     let case = case(name);
-    let drawn = ours(&case.ass, case.size);
+    let drawn = ours_at(&case.ass, case.size, case.at);
     let golden = Golden::load(name, case.size);
     // Outside the golden's rows, nothing may be drawn.
     let rows = inked_rows(&drawn);
@@ -536,6 +612,59 @@ fn the_boxed_preset_matches_its_golden_with_a_dark_box() {
     // The box: a dark block well below the background, behind the white text.
     let dark = drawn.y.iter().filter(|y| **y + 20 < BACKGROUND[0]).count();
     assert!(dark > 5000, "only {dark} dark pixels");
+}
+
+#[test]
+fn a_text_clip_at_its_position_matches_its_golden() {
+    // Centred at (80, 36): its ink stays in the left half and the top third.
+    let drawn = check("text-position");
+    let rows = inked_rows(&drawn);
+    assert!(rows.last().unwrap().1 < H / 3, "{rows:?}");
+    let right = (0..H)
+        .flat_map(|r| (W / 2..W).map(move |c| (r, c)))
+        .filter(|(r, c)| is_ink(drawn.y[r * W + c]))
+        .count();
+    assert_eq!(right, 0);
+}
+
+#[test]
+fn a_larger_text_clip_matches_its_golden_and_is_taller() {
+    let height = |frame: &Planes| {
+        let rows = inked_rows(frame);
+        rows.last().unwrap().1 - rows.first().unwrap().0 + 1
+    };
+    let big = height(&check("text-size"));
+    let small = height(&ours(&text_ass(text_clip("Big", json!({}))), SMALL));
+    assert!(big > 2 * small, "{big} rows at 64 px, {small} at 24 px");
+}
+
+#[test]
+fn an_outlined_text_clip_matches_its_golden_with_a_dark_edge() {
+    let drawn = check("text-outline");
+    let dark = drawn.y.iter().filter(|y| **y + 30 < BACKGROUND[0]).count();
+    assert!(dark > 300, "only {dark} dark pixels");
+}
+
+#[test]
+fn a_text_clip_midway_through_its_fade_matches_its_golden_half_there() {
+    let case = case("text-fade-midway");
+    assert!(case.ass.contains("\\fad(300,300)"), "{}", case.ass);
+    let midway = check("text-fade-midway");
+    let full = ours_at(&case.ass, SMALL, 100);
+    let brightest = |frame: &Planes| *frame.y.iter().max().unwrap();
+    let (mid, top) = (brightest(&midway), brightest(&full));
+    let share = f64::from(mid - BACKGROUND[0]) / f64::from(top - BACKGROUND[0]);
+    assert!((0.35..0.65).contains(&share), "{mid} of {top}: {share}");
+}
+
+#[test]
+fn a_two_line_title_matches_its_golden_on_two_lines() {
+    assert!(
+        case("text-two-lines")
+            .ass
+            .contains("3 tips for\\Nfaster edits")
+    );
+    assert_eq!(inked_rows(&check("text-two-lines")).len(), 2);
 }
 
 /// Columns where two frames' luma differs, as `(first, last)`, within `rows`.
@@ -597,11 +726,12 @@ fn a_caption_from_srt_takes_the_preset_without_a_highlight() {
     );
 }
 
-/// One frame from FFmpeg's `ass` filter, with only the committed fonts folder.
-fn ffmpeg(ass: Option<&str>, size: Size) -> Planes {
+/// Frame `at` of FFmpeg's `ass` filter, at 100 frames a second, with only the committed fonts
+/// folder.
+fn ffmpeg(ass: Option<&str>, size: Size, at: usize) -> Planes {
     let Size { w, h } = size;
     let mut filter = format!(
-        "color=c=0x334455:s={w}x{h}:d=1,format=yuv420p,\
+        "color=c=0x334455:s={w}x{h}:r=100:d=1,format=yuv420p,\
          setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
     );
     let scratch = std::env::temp_dir().join(format!("tandemcut-golden-{}.ass", std::process::id()));
@@ -613,6 +743,7 @@ fn ffmpeg(ass: Option<&str>, size: Size) -> Planes {
             dir("fonts").display()
         ));
     }
+    filter.push_str(&format!(",trim=start_frame={at}"));
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-f", "lavfi", "-i", &filter])
         .args([
@@ -648,13 +779,13 @@ fn ffmpeg(ass: Option<&str>, size: Size) -> Planes {
 fn the_goldens_are_what_ffmpeg_draws() {
     for size in [SMALL, PORTRAIT] {
         assert!(
-            ffmpeg(None, size) == background(size),
+            ffmpeg(None, size, 0) == background(size),
             "FFmpeg's background changed"
         );
     }
     let bless = std::env::var_os("TANDEMCUT_BLESS_GOLDENS").is_some();
     for case in cases() {
-        let frame = ffmpeg(Some(&case.ass), case.size);
+        let frame = ffmpeg(Some(&case.ass), case.size, case.at);
         if bless {
             Golden::cut(&frame).write(case.name);
         } else {
