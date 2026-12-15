@@ -113,14 +113,23 @@ impl From<EngineArg> for Engine {
     }
 }
 
-/// The engine asked for, or the default with a note when that is the CPU for want of a GPU.
-fn engine(asked: Option<EngineArg>, json: bool) -> Engine {
+/// The engine asked for, or the default for `project` at `size`, with a note when that is the
+/// CPU: for want of a GPU, or a frame or picture too large for it.
+fn engine(
+    asked: Option<EngineArg>,
+    project: &Project,
+    path: &Path,
+    size: Option<(u32, u32)>,
+    json: bool,
+) -> Engine {
     if let Some(asked) = asked {
         return asked.into();
     }
-    let engine = tandemcut_render::default_engine();
-    if engine == Engine::Cpu && !json {
-        eprintln!("note: no GPU found; composing the layers on the CPU");
+    let (engine, note) = tandemcut_render::default_engine(project, folder(path), size);
+    if let Some(note) = note
+        && !json
+    {
+        eprintln!("note: {note}");
     }
     engine
 }
@@ -237,7 +246,13 @@ fn start(args: StartArgs, find: impl Fn() -> Result<PathBuf>) -> Result<ExitCode
     }
     let project = read_project(&path)?;
     let id = Jobs::new_id();
-    let engine = engine(args.engine, args.json);
+    let engine = engine(
+        args.engine,
+        &project,
+        &path,
+        Some(size(&project, args.preset)),
+        args.json,
+    );
     if args.detach {
         return detach(
             &jobs,
@@ -489,10 +504,11 @@ fn status(
         }
         println!("{}", describe(&job));
         println!(
-            "Rev {} at {}x{}, started {}{}.",
+            "Rev {} at {}x{} on the {}, started {}{}.",
             job.rev,
             job.width,
             job.height,
+            job.engine.to_string().to_uppercase(),
             job.started_at,
             job.ended_at
                 .as_ref()

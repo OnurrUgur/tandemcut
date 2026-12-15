@@ -120,6 +120,40 @@ impl Gpu {
         ))
     }
 
+    /// Whether frames of `width` × `height` fit in this GPU's buffers, or why not.
+    pub(crate) fn frame_fits(&self, width: u32, height: u32) -> Result<(), String> {
+        let pixels = u64::from(width) * u64::from(height);
+        let limits = self.device.limits();
+        // Luma as `f32` is the largest buffer.
+        if pixels * 4 > limits.max_storage_buffer_binding_size
+            || pixels * 4 > limits.max_buffer_size
+        {
+            return Err(format!(
+                "{width}×{height} is too large for the GPU {}",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// The longest side of a picture this GPU takes.
+    pub(crate) fn max_picture_side(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    /// Whether a picture of `width` × `height` fits in a texture of this GPU, or why not, as
+    /// "a {width}×{height} picture does not fit …".
+    pub(crate) fn picture_fits(&self, width: u32, height: u32) -> Result<(), String> {
+        let max = self.max_picture_side();
+        if width == 0 || height == 0 || width > max || height > max {
+            return Err(format!(
+                "a {width}×{height} picture does not fit in a texture of the GPU {} (at most {max} a side)",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
     /// The compositor's pipelines on `device`.
     fn on(
         device: wgpu::Device,
@@ -281,17 +315,10 @@ impl GpuCompositor {
         background: Yuv,
     ) -> Result<GpuCompositor, Error> {
         let device = &gpu.device;
+        gpu.frame_fits(width, height)
+            .map_err(|why| Error::Media(format!("{why}: use --engine cpu")))?;
         let pixels = u64::from(width) * u64::from(height);
         let limits = device.limits();
-        // Luma as `f32` is the largest buffer.
-        if pixels * 4 > limits.max_storage_buffer_binding_size
-            || pixels * 4 > limits.max_buffer_size
-        {
-            return Err(Error::Media(format!(
-                "{width}×{height} is too large for the GPU {}: use --engine cpu",
-                gpu.name
-            )));
-        }
         let bytes = (pixels * 3 / 2) as usize;
         let padded = (bytes as u64).div_ceil(4) * 4;
         let words = padded / 4;
@@ -565,13 +592,8 @@ impl GpuCompositor {
     fn upload(&mut self, slot: usize, frame: &Arc<VideoFrame>) -> Result<(), Error> {
         let gpu = self.gpu;
         let (w, h) = (frame.width, frame.height);
-        let max = gpu.device.limits().max_texture_dimension_2d;
-        if w == 0 || h == 0 || w > max || h > max {
-            return Err(Error::Media(format!(
-                "a {w}×{h} picture does not fit in a texture of the GPU {} (at most {max} a side): use --engine cpu",
-                gpu.name
-            )));
-        }
+        gpu.picture_fits(w, h)
+            .map_err(|why| Error::Media(format!("{why}: use --engine cpu")))?;
         let planes: Vec<(wgpu::TextureFormat, u32, u32, u32)> = match frame.format {
             PixelFormat::Nv12 => vec![
                 (wgpu::TextureFormat::R8Uint, w, h, 1),
@@ -737,12 +759,46 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Checks the GPU's frame against the CPU's, plane by plane.
+    /// How close the tests hold the GPU's frames to the CPU's. D3's contract is [`PSNR`], but
+    /// real shader bugs stay above it: premultiplying after mixing is up to 13 code values off
+    /// at alpha edges, a chroma ramp at luma scale is 41.8 dB, `floor` in place of rounding
+    /// 51.1 dB. Metal is 57 dB at worst and never more than 1 off; these leave a little room
+    /// for other drivers' `f32` rounding and catch all three.
+    pub(crate) const TEST_PSNR: f64 = 55.0;
+    /// See [`TEST_PSNR`]: the most code values a GPU sample may be from the CPU's.
+    pub(crate) const MOST_OFF: u8 = 2;
+
+    /// The largest difference between `a` and `b` for each plane, in code values.
+    pub(crate) fn most_off(a: &VideoFrame, b: &VideoFrame) -> Vec<u8> {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let (w, h) = (a.width as usize, a.height as usize);
+        [(w, h), (w, h / 2)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(row, rows))| {
+                let (p, q) = (&a.planes[i], &b.planes[i]);
+                (0..rows)
+                    .flat_map(|y| (0..row).map(move |x| (y, x)))
+                    .map(|(y, x)| p.data[y * p.stride + x].abs_diff(q.data[y * q.stride + x]))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Checks the GPU's frame against the CPU's, plane by plane: [`TEST_PSNR`], well above D3's
+    /// [`PSNR`], and no sample more than [`MOST_OFF`] away.
     pub(crate) fn assert_close(cpu: &VideoFrame, gpu: &VideoFrame, what: &str) {
-        for (plane, db) in ["luma", "chroma"].iter().zip(psnr(cpu, gpu)) {
+        const { assert!(TEST_PSNR >= PSNR) };
+        let planes = ["luma", "chroma"];
+        for ((plane, db), off) in planes.iter().zip(psnr(cpu, gpu)).zip(most_off(cpu, gpu)) {
             assert!(
-                db >= PSNR,
-                "{what}: {plane} PSNR {db:.1} dB, under {PSNR} dB"
+                db >= TEST_PSNR,
+                "{what}: {plane} PSNR {db:.1} dB, under {TEST_PSNR} dB (D3's contract is {PSNR} dB)"
+            );
+            assert!(
+                off <= MOST_OFF,
+                "{what}: a {plane} sample is {off} off the CPU's, more than {MOST_OFF} ({db:.1} dB)"
             );
         }
     }

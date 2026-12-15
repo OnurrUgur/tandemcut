@@ -114,15 +114,61 @@ impl std::fmt::Display for Engine {
     }
 }
 
-/// The engine a render takes when none is asked for: the GPU when this computer has a hardware
-/// GPU adapter, the CPU otherwise (also beside a software one such as lavapipe, which is no
-/// faster). The first call starts the GPU, once per process.
-pub fn default_engine() -> Engine {
-    if crate::gpu::has_hardware_gpu() {
-        Engine::Gpu
-    } else {
-        Engine::Cpu
+/// The engine a render of `project` at `size` (its own when `None`) takes when none is asked
+/// for, and why when that is the CPU. The GPU when this computer has a hardware GPU adapter and
+/// every frame and picture of the render fits in it; the CPU otherwise, also beside a software
+/// adapter such as lavapipe, which is no faster. The first call starts the GPU, once per
+/// process; with a GPU, it reads the size of each picture on the timeline from its file.
+pub fn default_engine(
+    project: &Project,
+    base: &Path,
+    size: Option<(u32, u32)>,
+) -> (Engine, Option<String>) {
+    if !crate::gpu::has_hardware_gpu() {
+        return (
+            Engine::Cpu,
+            Some("no GPU found; composing the layers on the CPU".to_string()),
+        );
     }
+    match gpu_refuses(project, base, size) {
+        Some(why) => (
+            Engine::Cpu,
+            Some(format!("{why}; composing the layers on the CPU")),
+        ),
+        None => (Engine::Gpu, None),
+    }
+}
+
+/// Why the process's GPU cannot compose `project` at `size`: there is none, or the frame or a
+/// picture on the timeline is too large for it. Checked before anything is decoded, so a long
+/// render does not fail at the first frame of a large image. A file whose size cannot be read
+/// is left to fail as it is decoded.
+fn gpu_refuses(project: &Project, base: &Path, size: Option<(u32, u32)>) -> Option<String> {
+    let gpu = match crate::gpu::shared() {
+        Ok(gpu) => gpu,
+        Err(why) => return Some(why),
+    };
+    let (width, height) = size.unwrap_or((project.settings.width, project.settings.height));
+    if let Err(why) = gpu.frame_fits(width, height) {
+        return Some(why);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for track in project.tracks.iter().filter(|t| t.kind == TrackKind::Video) {
+        for (_, _, shown) in picture_clips(project, base, track, 0) {
+            if !seen.insert(shown.path.clone()) {
+                continue;
+            }
+            let Ok(probed) = tandemcut_media::probe_cached(&shown.path) else {
+                continue;
+            };
+            if let (Some(w), Some(h)) = (probed.info.width, probed.info.height)
+                && let Err(why) = gpu.picture_fits(w, h)
+            {
+                return Some(shown.in_file(Error::Media(why)).to_string());
+            }
+        }
+    }
+    None
 }
 
 /// How far a render is, for the progress callback.
@@ -470,12 +516,18 @@ impl Plan {
             .background
             .as_deref()
             .map_or(Ok(Yuv::from_rgb(0, 0, 0)), parse_color)?;
-        let engine = options.engine.unwrap_or_else(default_engine);
-        if engine == Engine::Gpu {
-            crate::gpu::shared().map_err(|why| {
-                Error::Media(format!("cannot render on the GPU: {why}; use --engine cpu"))
-            })?;
-        }
+        let engine = match options.engine {
+            Some(Engine::Cpu) => Engine::Cpu,
+            Some(Engine::Gpu) => {
+                if let Some(why) = gpu_refuses(project, base, Some((width, height))) {
+                    return Err(Error::Media(format!(
+                        "cannot render on the GPU: {why}; use --engine cpu"
+                    )));
+                }
+                Engine::Gpu
+            }
+            None => default_engine(project, base, Some((width, height))).0,
+        };
 
         // Picture clips of each video track, bottom to top: (start, end, what shows).
         let tracks: Vec<Vec<(f64, f64, Shown)>> = project
@@ -2503,6 +2555,60 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_too_large_for_the_gpu_is_refused_before_anything_is_decoded() {
+        if !crate::gpu::tests::has_gpu_or_skip() {
+            return;
+        }
+        let side = crate::gpu::shared().unwrap().max_picture_side() + 2;
+        let (Some(strip), Some(badge)) = (
+            png("strip-too-wide.png", &format!("color=c=red:s={side}x2")),
+            png("badge-fits.png", "color=c=yellow:s=80x40"),
+        ) else {
+            return;
+        };
+        let project = |image: &Path| {
+            layered(
+                "#000000",
+                &[],
+                &[("a_img", "image", image)],
+                &[json!([{"id": "c_1", "asset": "a_img", "start": 0.0, "duration": 1.0}])],
+            )
+        };
+        let on_gpu = RenderOptions {
+            engine: Some(Engine::Gpu),
+            ..options()
+        };
+
+        let p = project(&strip);
+        let error = Plan::new(&p, Path::new("/"), &on_gpu)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("cannot render on the GPU: the image "),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("a {side}×2 picture does not fit in a texture")),
+            "{error}"
+        );
+        assert!(error.ends_with("use --engine cpu"), "{error}");
+        // With no engine asked for, the render goes to the CPU, with why.
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        assert_eq!(plan.engine, Engine::Cpu);
+        let (engine, note) = default_engine(&p, Path::new("/"), None);
+        assert_eq!(engine, Engine::Cpu);
+        assert!(note.is_some_and(|n| n.ends_with("composing the layers on the CPU")));
+        assert!(gpu_refuses(&p, Path::new("/"), None).is_some_and(|why| why.contains("strip")));
+
+        let p = project(&badge);
+        assert_eq!(gpu_refuses(&p, Path::new("/"), None), None);
+        assert_eq!(
+            Plan::new(&p, Path::new("/"), &on_gpu).unwrap().engine,
+            Engine::Gpu
+        );
+    }
+
+    #[test]
     fn an_image_tracks_decoded_image_goes_on_the_first_frame_without_it() {
         let (Some(wide), Some(square), Some(badge)) = (
             source("wide-slots.mp4", "640x360", 30, 2),
@@ -2710,6 +2816,12 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().ends_with("use --engine cpu"), "{error}");
-        assert_eq!(default_engine(), Engine::Cpu);
+        assert_eq!(
+            default_engine(&p, Path::new("/"), None),
+            (
+                Engine::Cpu,
+                Some("no GPU found; composing the layers on the CPU".to_string())
+            )
+        );
     }
 }

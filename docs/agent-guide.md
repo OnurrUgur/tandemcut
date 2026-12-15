@@ -98,8 +98,9 @@ section on is the same in both files, and a test keeps it that way.
    status` exits with 0 whatever state the job is in, so read its `state`: `queued` or `running`
    (wait a few seconds and ask again), `done` (the MP4 is at `output`; `tandemcut probe <output>`
    shows its length), `failed` (`error` says why) or `cancelled`. Edits made while it renders
-   change nothing in it. Layers are composed on the GPU when the computer has one, else on the
-   CPU; `render --detach --engine cpu` uses the CPU anyway (the job's `engine` says which).
+   change nothing in it. Layers are composed on the GPU when the computer has one and every
+   picture fits in it, else on the CPU; `render --detach --engine cpu` uses the CPU anyway (the
+   job's `engine` says which).
 
    Over MCP, `render_start {"output": "talk-cut.mp4"}` does the same as `render --detach` and
    returns the job ID, `render_status {"job": "<JOB>"}` (the newest job without one) shows where it

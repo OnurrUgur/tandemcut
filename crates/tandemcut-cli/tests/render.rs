@@ -288,7 +288,7 @@ fn status_shows_the_newest_job_and_cancel_closes_a_killed_one() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "Job j0000000000100001: done. Wrote /tmp/film.mp4: 60 frames, peak memory 80 MB.\n\
-         Rev 4 at 640x360, started 2026-12-14T10:00:00Z, ended 2026-12-14T10:01:00Z.\n"
+         Rev 4 at 640x360 on the CPU, started 2026-12-14T10:00:00Z, ended 2026-12-14T10:01:00Z.\n"
     );
 
     let out = tandemcut(&p.0, &["render", "status", "j9"]);
