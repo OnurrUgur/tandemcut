@@ -23,6 +23,10 @@ pub(crate) const POLL: Duration = Duration::from_millis(500);
 /// which goes on without it.
 pub(crate) const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// How long a render task waits for its job's record, past the CLI's own wait for it, before
+/// it takes the job as never started.
+const NEVER_STARTED: Duration = Duration::from_secs(30);
+
 /// How long `render_cancel` waits for the job to stop before saying it was asked to.
 const CANCEL_WAIT: Duration = Duration::from_secs(3);
 
@@ -45,18 +49,21 @@ impl State {
             .map_err(|e| Failure::new("ERROR", format!("cannot find the project file: {e}")))?;
         let (project, folder, _) = self.project_on_disk()?;
         self.check_assets(&project, &folder)?;
-        // The output is a file the agent makes: it stays in the agent's folders too (#117).
-        let output = match output {
-            Some(given) => {
-                if !given.to_ascii_lowercase().ends_with(".mp4") {
-                    return Err(Failure::bad_input(format!(
-                        "output must be an .mp4 file, not {given:?}"
-                    )));
-                }
-                Some(self.fenced(&self.dir, &given, &format!("output {given:?}"))?)
-            }
-            None => None,
+        // The output is a file the agent makes, written in the server's own folder only: an
+        // --allow-media folder is for reading media, not for writing (#117, #30). Without
+        // `output` it is the CLI's default, `<name>.mp4` next to the project, checked the same.
+        let given = match output {
+            Some(given) => given,
+            None => default_output(&path),
         };
+        if !given.to_ascii_lowercase().ends_with(".mp4") {
+            return Err(Failure::bad_input(format!(
+                "output must be an .mp4 file, not {given:?}"
+            )));
+        }
+        let output = self.in_own_folder(&given)?;
+        tandemcut_render::check_output(&project, &folder, &output)
+            .map_err(|e| Failure::bad_input(e.to_string()))?;
         let Some(program) = self.program.clone() else {
             return Err(Failure::new(
                 "UNAVAILABLE",
@@ -70,9 +77,7 @@ impl State {
             .current_dir(project_folder(&path)?)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        if let Some(output) = &output {
-            command.arg("--output").arg(output);
-        }
+        command.arg("--output").arg(&output);
         if let Some(preset) = &preset {
             command.args(["--preset", preset]);
         }
@@ -160,6 +165,23 @@ impl State {
         .with("state", json!(job.state)))
     }
 
+    /// `given`, relative to the server's folder or absolute, with `.`, `..` and links resolved,
+    /// when it is inside the server's own folder: where a render may write.
+    fn in_own_folder(&self, given: &str) -> Result<PathBuf, Failure> {
+        let dir = self
+            .dir
+            .canonicalize()
+            .map_err(|e| Failure::new("ERROR", format!("cannot read the server's folder: {e}")))?;
+        match crate::resolved(&self.dir.join(given)) {
+            Some(path) if path.starts_with(&dir) => Ok(path),
+            _ => Err(Failure::bad_input(format!(
+                "output {given:?} is not inside the folder the server runs in ({}): a render \
+                 writes only there, even when --allow-media lets the agent read media elsewhere",
+                self.dir.display()
+            ))),
+        }
+    }
+
     fn render_jobs(&self) -> Result<Jobs, Failure> {
         let path = std::path::absolute(self.path()?)
             .map_err(|e| Failure::new("ERROR", format!("cannot find the project file: {e}")))?;
@@ -178,6 +200,12 @@ pub(crate) fn status_reply(job: &Job, took: Option<Duration>) -> Outcome {
         _ => Map::new(),
     };
     data.insert("job".into(), json!(id));
+    // A job read back from its record took as long as its record says.
+    let took = took.or_else(|| {
+        let started = tandemcut_core::log::parse_utc(&job.started_at)?;
+        let ended = tandemcut_core::log::parse_utc(job.ended_at.as_deref()?)?;
+        Some(Duration::from_secs(ended.checked_sub(started)?))
+    });
     if let Some(took) = took {
         data.insert("render_s".into(), json!(round_tenth(took.as_secs_f64())));
     }
@@ -235,6 +263,19 @@ pub(crate) fn status_reply(job: &Job, took: Option<Duration>) -> Outcome {
     Ok(reply)
 }
 
+/// The CLI's default output for `project`: `<name>.mp4` next to it, as an absolute path.
+fn default_output(project: &std::path::Path) -> String {
+    let name = project
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".tandem.json").unwrap_or(&name);
+    project
+        .with_file_name(format!("{stem}.mp4"))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// A running job's progress in words: percent, frames, speed and time left.
 fn progress(job: &Job) -> String {
     let mut line = format!(
@@ -242,9 +283,19 @@ fn progress(job: &Job) -> String {
         job.percent, job.frame, job.frames, job.fps
     );
     if let Some(eta) = job.eta_s {
-        line.push_str(&format!(", about {eta:.0} s left"));
+        line.push_str(&format!(", about {} left", clock(eta)));
     }
     line
+}
+
+/// Seconds as people read a wait: `45 s` under a minute, `m:ss` under an hour, `h:mm:ss` past it.
+fn clock(secs: f64) -> String {
+    let secs = secs.max(0.0).round() as u64;
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{}:{:02}", secs / 60, secs % 60),
+        _ => format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
+    }
 }
 
 fn round_tenth(x: f64) -> f64 {
@@ -286,45 +337,86 @@ pub(crate) async fn follow(
     let id = job.id.clone();
     let mut last = job;
     let mut sent = -1.0_f64;
+    let mut cancelled = false;
     loop {
+        match read(&jobs, &id).await {
+            Ok(job) => last = job,
+            // The CLI gave up waiting for the job's process to write its record (#30): if it
+            // still has not, that process died before it began.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && started.elapsed() >= NEVER_STARTED =>
+            {
+                let _ = jobs.cancel(&id);
+                if cancelled {
+                    return Err(TaskExit::Cancelled);
+                }
+                ctx.set_status_message(format!("render job {id} never started"));
+                return Ok(tool_result(Err(Failure::new(
+                    "RENDER_FAILED",
+                    format!(
+                        "render job {id} never started: its process ended before it wrote its \
+                         record. Nothing was written to {}.",
+                        last.output.display()
+                    ),
+                ))));
+            }
+            Err(_) => {}
+        }
         if last.state.ended() {
             break;
         }
-        if let Ok(job) = read(&jobs, &id).await {
-            last = job;
-        }
-        if last.state == JobState::Running {
+        // A record without a frame count yet says nothing about progress.
+        if last.state == JobState::Running && last.frames > 0 && !cancelled {
             ctx.set_status_message(progress(&last));
-            if let Some(token) = &token
-                && last.percent > sent
-            {
-                sent = last.percent;
-                let note = ProgressNotificationParam::new(token.clone(), last.percent)
-                    .with_total(100.0)
-                    .with_message(progress(&last));
-                let _ = peer.notify_progress(note).await;
+            if let Some(token) = &token {
+                notify(&peer, token, &last, &mut sent).await;
             }
         }
-        if last.state.ended() {
-            break;
+        if cancelled {
+            // The job stops at its next frame and records it: the task ends once it has.
+            tokio::time::sleep(POLL).await;
+            continue;
         }
         tokio::select! {
             () = ctx.cancelled() => {
+                cancelled = true;
                 let _ = jobs.cancel(&id);
-                // The job stops at its next frame and records it: the task ends once it has.
-                while !last.state.ended() {
-                    tokio::time::sleep(POLL).await;
-                    match read(&jobs, &id).await {
-                        Ok(job) => last = job,
-                        Err(_) => break,
-                    }
-                }
-                return Err(TaskExit::Cancelled);
             }
             () = tokio::time::sleep(POLL) => {}
         }
     }
+    // Only a job that really was cancelled cancels the task: one that ended first, done or
+    // failed, gives its own result, whenever the cancel came.
+    if cancelled && last.state == JobState::Cancelled {
+        return Err(TaskExit::Cancelled);
+    }
+    ctx.set_status_message(match last.state {
+        JobState::Done => format!("done: wrote {}", last.output.display()),
+        state => format!("{state}"),
+    });
+    if last.state == JobState::Done
+        && let Some(token) = &token
+    {
+        notify(&peer, token, &last, &mut sent).await;
+    }
     Ok(tool_result(status_reply(&last, Some(started.elapsed()))))
+}
+
+/// Sends `job`'s progress as a notification, when it has moved on since `sent`.
+async fn notify(peer: &Peer<RoleServer>, token: &ProgressToken, job: &Job, sent: &mut f64) {
+    if job.percent <= *sent {
+        return;
+    }
+    *sent = job.percent;
+    let message = match job.state {
+        JobState::Done => format!("done: wrote {}", job.output.display()),
+        _ => progress(job),
+    };
+    let note = ProgressNotificationParam::new(token.clone(), job.percent)
+        .with_total(100.0)
+        .with_message(message);
+    let _ = peer.notify_progress(note).await;
 }
 
 /// Job `id`'s record, read off the async thread.
@@ -334,4 +426,18 @@ async fn read(jobs: &Jobs, id: &str) -> std::io::Result<Job> {
     tokio::task::spawn_blocking(move || jobs.read(&id))
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_read_as_a_clock() {
+        assert_eq!(clock(7.4), "7 s");
+        assert_eq!(clock(59.6), "1:00");
+        assert_eq!(clock(125.0), "2:05");
+        assert_eq!(clock(7200.0), "2:00:00");
+        assert_eq!(clock(-3.0), "0 s");
+    }
 }

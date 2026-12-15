@@ -12,7 +12,36 @@ use serde_json::{Value, json};
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
+    /// Asks every job the test started to stop, and waits for them a little, so that no render
+    /// goes on writing in a folder that is gone, even after a test failed.
     fn drop(&mut self) {
+        let jobs = self.0.join(".film.tandem.jobs");
+        let records = || -> Vec<(String, Value)> {
+            std::fs::read_dir(&jobs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let id = name.strip_suffix(".json")?;
+                    if id.ends_with(".project") {
+                        return None;
+                    }
+                    let job = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?);
+                    Some((id.to_owned(), job.ok()?))
+                })
+                .collect()
+        };
+        let running = |job: &Value| matches!(job["state"].as_str(), Some("queued" | "running"));
+        for (id, job) in records() {
+            if running(&job) {
+                let _ = std::fs::write(jobs.join(format!("{id}.cancel")), b"");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while records().iter().any(|(_, job)| running(job)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -89,7 +118,9 @@ fn files(dir: &Path) -> Vec<String> {
 struct Mcp {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
-    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    /// The server's output, a line at a time, read on a thread of its own so that a server that
+    /// says nothing fails the test instead of hanging it.
+    lines: std::sync::mpsc::Receiver<String>,
     next: u64,
     notes: Vec<Value>,
 }
@@ -105,7 +136,15 @@ impl Mcp {
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
-        let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         let mut mcp = Mcp {
             child,
             stdin,
@@ -142,7 +181,10 @@ impl Mcp {
         self.next += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         loop {
-            let line = self.lines.next().unwrap().unwrap();
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|e| panic!("no answer to {method}: {e}"));
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["id"] == id {
                 if message.get("error").is_some() {
@@ -158,6 +200,25 @@ impl Mcp {
 
     fn call(&mut self, tool: &str, args: Value) -> Value {
         self.request("tools/call", json!({"name": tool, "arguments": args}))
+    }
+
+    /// Polls job `id` with `render_status` until it ends; returns that last answer.
+    fn ended(&mut self, id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = self.call("render_status", json!({"job": id}));
+            let state = &status["structuredContent"];
+            let state = if state["ok"] == true {
+                &state["state"]
+            } else {
+                &state["error"]["state"]
+            };
+            if !matches!(state.as_str(), Some("queued" | "running")) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "still {status}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Polls task `id` with `tasks/get` until it ends; returns its last state.
@@ -210,15 +271,7 @@ fn render_over_mcp_runs_a_job_that_the_agent_follows() {
 
     let started = mcp.call("render_start", json!({}));
     let id = job_of(&started);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        let status = mcp.call("render_status", json!({"job": id}));
-        if status["isError"] == true {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "still {status}");
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let status = mcp.ended(&id);
     let error = &status["structuredContent"]["error"];
     assert_eq!(error["code"], "RENDER_FAILED", "{status}");
     assert_eq!(error["state"], "failed");
@@ -237,7 +290,13 @@ fn render_over_mcp_runs_a_job_that_the_agent_follows() {
 
     // Without MCP tasks, `render` starts a job as `render_start` does.
     let again = mcp.call("render", json!({"output": "other.mp4", "preset": "720p"}));
-    assert_ne!(job_of(&again), id, "{again}");
+    let second = job_of(&again);
+    assert_ne!(second, id, "{again}");
+    let failed = mcp.ended(&second);
+    assert_eq!(
+        failed["structuredContent"]["error"]["code"], "RENDER_FAILED",
+        "{failed}"
+    );
 
     for (args, says) in [
         (json!({"output": "../out.mp4"}), "not inside the folder"),

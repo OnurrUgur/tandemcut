@@ -1651,6 +1651,73 @@ async fn render_tools_are_listed_and_need_the_program() {
 }
 
 #[tokio::test]
+async fn a_render_writes_only_in_the_servers_own_folder() {
+    let scratch = Scratch::new("render-output");
+    std::fs::create_dir_all(scratch.path("in/out")).unwrap();
+    captions_project(&scratch.path("in"));
+    std::fs::create_dir_all(scratch.path("music")).unwrap();
+    let client = connect_with(&scratch.path("in"), vec![scratch.path("music")]).await;
+    let music = scratch.path("music/film.mp4");
+    for (output, says) in [
+        // An --allow-media folder is for reading media, not for writing.
+        (music.to_str().unwrap(), "not inside the folder"),
+        ("../music/film.mp4", "not inside the folder"),
+        ("out.mp4/", "must be an .mp4 file"),
+        ("missing/film.mp4", "does not exist"),
+    ] {
+        let result = call(&client, "render_start", json!({"output": output})).await;
+        assert_eq!(data(&result)["error"]["code"], "BAD_INPUT", "{output}");
+        assert!(text(&result).contains(says), "{output}: {}", text(&result));
+    }
+    // A folder is no file to write, whatever it is called.
+    std::fs::create_dir_all(scratch.path("in/folder.mp4")).unwrap();
+    let result = call(&client, "render_start", json!({"output": "folder.mp4"})).await;
+    assert_eq!(data(&result)["error"]["code"], "BAD_INPUT");
+    assert!(text(&result).contains("is a folder"), "{}", text(&result));
+    // Checked before anything runs: this server has no program to render with.
+    let fine = call(&client, "render_start", json!({"output": "out/film.mp4"})).await;
+    assert_eq!(
+        data(&fine)["error"]["code"],
+        "UNAVAILABLE",
+        "{}",
+        text(&fine)
+    );
+    client.cancel().await.unwrap();
+
+    // Without `output` the render writes next to the project, which is checked the same way.
+    std::fs::create_dir_all(scratch.path("away")).unwrap();
+    std::fs::write(
+        scratch.path("away/film.tandem.json"),
+        json!({"tandemcut": "0.1", "rev": 0, "head": "0000000000000000",
+               "settings": {"width": 640, "height": 360, "fps": 30.0},
+               "assets": [], "tracks": []})
+        .to_string(),
+    )
+    .unwrap();
+    let client = connect_to(Options {
+        dir: scratch.path("in"),
+        project: Some(scratch.path("away/film.tandem.json")),
+        actor: None,
+        program: None,
+        allow_media: Vec::new(),
+    })
+    .await;
+    let result = call(&client, "render_start", json!({})).await;
+    assert_eq!(
+        data(&result)["error"]["code"],
+        "BAD_INPUT",
+        "{}",
+        text(&result)
+    );
+    assert!(
+        text(&result).contains("not inside the folder"),
+        "{}",
+        text(&result)
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn render_status_reads_the_jobs_record() {
     let scratch = Scratch::new("render-status");
     captions_project(&scratch.0);
@@ -1669,7 +1736,9 @@ async fn render_status_reads_the_jobs_record() {
     let out = scratch.path("film.mp4").display().to_string();
     assert_eq!(
         text(&result),
-        format!("Render job r1 is done: wrote {out} (60 frames, 640x360), peak memory 210 MB.")
+        format!(
+            "Render job r1 is done: wrote {out} (60 frames, 640x360) in 2.0 s, peak memory 210 MB."
+        )
     );
     let ended = call(&client, "render_cancel", json!({"job": "r1"})).await;
     assert_eq!(data(&ended)["error"]["code"], "ENDED");
@@ -1683,7 +1752,8 @@ async fn render_status_reads_the_jobs_record() {
     assert_eq!(
         text(&warned),
         format!(
-            "Render job r1 is done: wrote {out} (60 frames, 640x360), peak memory 210 MB.\n\
+            "Render job r1 is done: wrote {out} (60 frames, 640x360) in 2.0 s, peak memory 210 \
+             MB.\n\
              Warning: the source media/clip.mp4 is damaged from 0:02.500 in the file."
         )
     );

@@ -1588,7 +1588,7 @@ fn outcome_failure(id: &str, outcome: &Value) -> Failure {
 /// (#117). `None` when a part cannot be resolved for any reason but not existing (a dangling link,
 /// a link loop, a name past the system's path length, a file in the middle of the path): only a
 /// part that is truly missing goes on by its name alone.
-fn resolved(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
