@@ -313,7 +313,7 @@
           ]
         },
         "max_chars": {
-          "description": "Subtitle tracks: break a caption into lines of at most this many characters, between\nwords. Default: one line per line of the caption's text.",
+          "description": "Subtitle tracks: break a caption into lines of at most this many characters, between\nwords. Default: one line per line of the caption's text, and a line wider than the frame\nbreaks into lines of even length.",
           "type": [
             "integer",
             "null"

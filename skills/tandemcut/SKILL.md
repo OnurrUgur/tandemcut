@@ -182,8 +182,9 @@ tandemcut text add "3 tips for\nfaster edits" --at 0.5 --duration 2.5 --size 72 
 tandemcut text set c_7 --color "#FFD400" --outline 3     # what you leave out stays as it is
 ```
 
-`\n` starts a new line, and a line wider than the frame wraps at a space. By default the text is centered, white, 1/20 of the output height (96 px on a vertical video)
-and has no outline; `--x` and `--y` put its center, from 0 (left/top) to 1 (right/bottom). `--fade`
+`\n` starts a new line, and a line wider than the frame wraps at a space. By default the text is
+centered, white, 1/20 of the output height (96 px on a vertical video) and has no outline; `--x`
+and `--y` put its center, from 0 (left/top) to 1 (right/bottom). `--fade`
 fades it in, out or both over 0.3 seconds. `--family` names a font installed on the computer,
 `--font` a font asset. Over MCP, `add_text` and `set_text` take `text`, `style`, `position` and
 `animation` as the project file has them; `set_text` replaces a whole `style`, so send the fields
@@ -193,9 +194,9 @@ you keep too. Look at a frame in the middle of the title before you render.
 
 `tandemcut settings --preset vertical` (or `horizontal`, `square`; `set_settings` with `width` and
 `height` over MCP) changes the output size. Video and image clips stay on screen by their
-`framing`: video fills the frame and crops the edges, images fit inside it. Captions break into
-lines again for the new shape (32 characters when the video is not wider than tall, 42 when it is,
-unless the track sets `max_chars`), and a title line wider than the frame wraps. Default sizes
+`framing`: video fills the frame and crops the edges, images fit inside it. A caption or title
+line wider than the new frame wraps into lines of even length, and one that fits stays as it is;
+a track's `max_chars` still breaks its captions at that many characters. Default sizes
 follow the output height, but a size you set in pixels (`text add --size`, `subs style --preset`)
 stays as it is, so a style made for vertical looks bigger in horizontal: set it again after the
 change, and look at a frame with captions and titles before you render.

@@ -3248,8 +3248,8 @@ mod tests {
         }
     }
 
-    /// Changing the size preset keeps captions and titles on screen: captions break into lines
-    /// for the new shape, and a title line too wide for the frame wraps (#29).
+    /// Changing the size preset keeps captions and titles on screen: a caption or title line too
+    /// wide for the frame wraps (#29).
     #[test]
     fn captions_and_titles_stay_on_screen_after_a_change_of_size_preset() {
         let font = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3293,5 +3293,43 @@ mod tests {
                 );
             }
         }
+    }
+    /// A caption that fits the frame keeps its one line when its track sets no `max_chars`: only
+    /// a line wider than the frame breaks (#29).
+    #[test]
+    fn a_caption_that_fits_keeps_its_one_line() {
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf");
+        let (width, height) = Preset::Vertical.size();
+        // The rows a caption inks, top to bottom, in a vertical project.
+        let height_of = |text: &str| {
+            let p: Project = serde_json::from_value(json!({
+                "tandemcut": "0.1",
+                "rev": 0,
+                "head": "0000000000000000",
+                "settings": {"width": width, "height": height, "fps": 30.0,
+                             "background": "#000000"},
+                "assets": [{"id": "a_font", "kind": "font", "path": font.to_str().unwrap()}],
+                "tracks": [{"id": "t_s", "kind": "subtitle",
+                            "style": {"font": "a_font", "size": 44},
+                            "captions": [{"id": "s_1", "start": 0.0, "end": 1.0,
+                                          "text": text}]}]
+            }))
+            .unwrap();
+            let frame = &compose(&Plan::new(&p, Path::new("/"), &options()).unwrap())[0];
+            let luma = &frame.planes[0];
+            let rows: Vec<usize> = (0..height as usize)
+                .filter(|&y| (0..width as usize).any(|x| luma.data[y * luma.stride + x] > 100))
+                .collect();
+            rows.last().unwrap() - rows.first().unwrap()
+        };
+        let short = height_of("Hello everyone");
+        // 36 characters at size 44, about 900 px wide: more than the 32 characters `transcribe`
+        // puts on a vertical line, but it fits, so it stays one line, as it did before #29.
+        let long = height_of("Hello everyone and welcome back home");
+        assert!(
+            long * 10 < short * 13,
+            "the 36-character caption is {long} rows tall, one line is {short}"
+        );
     }
 }

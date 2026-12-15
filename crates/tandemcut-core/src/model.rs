@@ -272,7 +272,8 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uppercase: Option<bool>,
     /// Subtitle tracks: break a caption into lines of at most this many characters, between
-    /// words. Default: one line per line of the caption's text.
+    /// words. Default: one line per line of the caption's text, and a line wider than the frame
+    /// breaks into lines of even length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub max_chars: Option<u32>,
