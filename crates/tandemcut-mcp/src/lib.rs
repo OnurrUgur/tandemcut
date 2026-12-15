@@ -137,8 +137,8 @@ pub struct Options {
     /// server offers no transcriptions; `tandemcut mcp` passes itself.
     pub program: Option<PathBuf>,
     /// Folders outside `dir` whose media the agent may use too, such as a shared music folder:
-    /// `tandemcut mcp --allow-media <folder>` (#117). The folder of `project` is allowed too.
-    /// Every other file outside `dir` is refused.
+    /// `tandemcut mcp --allow-media <folder>` (#117), each with everything under it. Every other
+    /// file outside `dir` is refused, a project's own folder included when it is outside `dir`.
     pub allow_media: Vec<PathBuf>,
 }
 
@@ -201,17 +201,6 @@ struct Inner {
 
 impl Server {
     pub fn new(options: Options) -> Server {
-        // A project the person named may live outside `dir`; the media next to it is theirs to
-        // give the agent, as an allowed folder is (#117).
-        let mut allow_media = options.allow_media;
-        if let Some(folder) = options
-            .project
-            .as_deref()
-            .and_then(|p| std::path::absolute(p).ok())
-            .and_then(|p| p.parent().map(Path::to_owned))
-        {
-            allow_media.push(folder);
-        }
         Server {
             inner: Arc::new(Inner {
                 tools: tools::all(),
@@ -220,7 +209,7 @@ impl Server {
                     path: options.project,
                     actor: options.actor,
                     program: options.program,
-                    allow_media,
+                    allow_media: options.allow_media,
                     session: None,
                     seen_rev: None,
                 }),
@@ -1497,26 +1486,33 @@ fn outcome_failure(id: &str, outcome: &Value) -> Failure {
     }
 }
 
-/// `path` with `.`, `..` and links resolved: the nearest part of it that exists is resolved on
-/// disk, through links, and the rest, which cannot be a link, by its names alone.
+/// `path` with `.`, `..` and links resolved, one name at a time from the start: each part that
+/// exists is resolved on disk, through links, and `..` steps back from what the path reached so
+/// far. So `missing/../link/x` follows `link` wherever it points, as the agent's later reads would
+/// (#117).
 fn resolved(path: &Path) -> PathBuf {
-    let parts: Vec<Component> = path.components().collect();
-    for known in (0..=parts.len()).rev() {
-        let Ok(mut out) = parts[..known].iter().collect::<PathBuf>().canonicalize() else {
-            continue;
-        };
-        for part in &parts[known..] {
-            match part {
-                Component::ParentDir => {
-                    out.pop();
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                out.push(name);
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
                 }
-                Component::Normal(name) => out.push(name),
-                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                out.push(part);
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                }
             }
         }
-        return out;
     }
-    path.to_path_buf()
+    out
 }
 
 fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {

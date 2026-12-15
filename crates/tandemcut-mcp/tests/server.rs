@@ -1476,6 +1476,21 @@ async fn a_link_inside_the_folder_that_points_outside_is_outside() {
     fenced_out(&result, "asset a_still");
     let result = call(&client, "add_media", json!({"files": ["media/still.png"]})).await;
     fenced_out(&result, "media/still.png");
+    // A part that does not exist, then `..`, does not hide the link behind it.
+    std::fs::create_dir_all(scratch.path("in/real")).unwrap();
+    std::fs::write(scratch.path("in/real/in.png"), "").unwrap();
+    for given in [
+        "nodir/../media/still.png",
+        "real/in.png/../../media/still.png",
+    ] {
+        let result = call(
+            &client,
+            "add_asset",
+            json!({"asset": {"id": "a_still", "kind": "image", "path": given}}),
+        )
+        .await;
+        fenced_out(&result, "asset a_still");
+    }
 }
 
 /// A new project in the server's folder with no assets.
@@ -1552,32 +1567,34 @@ async fn a_folder_given_with_allow_media_is_inside() {
 }
 
 #[tokio::test]
-async fn media_next_to_a_project_the_person_named_outside_the_folder_is_inside() {
+async fn a_project_named_outside_the_folder_lets_no_media_in() {
     let scratch = Scratch::new("fence-project");
     std::fs::create_dir_all(scratch.path("in")).unwrap();
-    captions_project(&scratch.path("film"));
+    std::fs::create_dir_all(scratch.path("away")).unwrap();
+    std::fs::write(scratch.path("away/b.png"), "").unwrap();
+    std::fs::create_dir_all(scratch.path("film")).unwrap();
+    std::fs::write(scratch.path("film/b.png"), "").unwrap();
+    // The person names a project file that does not exist, in a folder outside the server's.
     let client = connect_to(Options {
         dir: scratch.path("in"),
-        project: Some(scratch.path("film/film.tandem.json")),
+        project: Some(scratch.path("film/missing.tandem.json")),
         actor: None,
         program: None,
         allow_media: Vec::new(),
     })
     .await;
-    let frame = call(&client, "preview_frame", json!({"time": 0.5, "width": 320})).await;
-    assert_ne!(frame.is_error, Some(true), "{}", text(&frame));
-    ok(&client, "get_project", json!({})).await;
-    ok(
-        &client,
-        "add_asset",
-        json!({"asset": {"id": "a_b", "kind": "image", "path": "media/b.png"}}),
-    )
-    .await;
-    let result = call(
-        &client,
-        "add_asset",
-        json!({"asset": {"id": "a_c", "kind": "image", "path": "../c.png"}}),
-    )
-    .await;
-    fenced_out(&result, "asset a_c");
+    talk_without_media(&client).await;
+    for given in [
+        scratch.path("away/b.png").to_str().unwrap().to_owned(),
+        scratch.path("film/b.png").to_str().unwrap().to_owned(),
+        "../away/b.png".to_owned(),
+    ] {
+        let result = call(
+            &client,
+            "add_asset",
+            json!({"asset": {"id": "a_b", "kind": "image", "path": given}}),
+        )
+        .await;
+        fenced_out(&result, "asset a_b");
+    }
 }
