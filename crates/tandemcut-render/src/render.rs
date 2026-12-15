@@ -2504,32 +2504,41 @@ mod tests {
 
     #[test]
     fn an_image_tracks_decoded_image_goes_on_the_first_frame_without_it() {
-        let (Some(wide), Some(badge)) = (
+        let (Some(wide), Some(square), Some(badge)) = (
             source("wide-slots.mp4", "640x360", 30, 2),
+            source("square-slots.mp4", "240x240", 30, 2),
             png("badge-slots.png", "color=c=yellow@0.6:s=80x40,format=rgba"),
         ) else {
             return;
         };
-        // A video all along, and over it an image for the first half second.
+        // A video all along, an image over it for the first half second, then another video
+        // filling the frame, which covers the first.
         let p = layered(
             "#000000",
             &[],
             &[
                 ("a_wide", "video", wide.as_path()),
+                ("a_square", "video", square.as_path()),
                 ("a_badge", "image", badge.as_path()),
             ],
             &[
                 json!([{"id": "c_1", "asset": "a_wide", "start": 0.0, "in": 0.0, "out": 1.0}]),
                 json!([{"id": "c_2", "asset": "a_badge", "start": 0.0, "duration": 0.5,
                     "transform": {"scale": 0.5}}]),
+                json!([{"id": "c_3", "asset": "a_square", "start": 0.5, "in": 0.0, "out": 0.5}]),
             ],
         );
         let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
-        let without = plan.runs.iter().find(|r| r.layers.len() == 1).unwrap().from;
+        let without = plan
+            .runs
+            .iter()
+            .find(|r| r.layers.iter().all(|l| l.track == 2))
+            .unwrap()
+            .from;
         assert!(without > 0);
         let mut slots: Vec<Option<Slot>> = (0..plan.tracks).map(|_| None).collect();
         let (mut n, mut layers) = (0, Vec::new());
-        // Stops on the first frame without the image.
+        // Stops on the first frame without the image, where the cover hides the first video.
         decode_with(&plan, &mut slots, &Damage::default(), &mut |picture| {
             layers.push(picture.0.len());
             n += 1;
@@ -2540,8 +2549,9 @@ mod tests {
         assert_eq!(layers.last(), Some(&1));
         assert!(layers[..without as usize].iter().all(|&l| l == 2));
         assert!(slots[1].is_none(), "the image track still holds its image");
-        // The video's decoder stays.
+        // The covered video keeps its decoder, though no layer of the run shows it.
         assert!(slots[0].as_ref().is_some_and(|s| !s.image));
+        assert!(slots[2].as_ref().is_some_and(|s| !s.image));
     }
 
     /// Videos and an image with alpha in three tracks, each placed its own way, with captions
