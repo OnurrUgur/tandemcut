@@ -1702,6 +1702,7 @@ fn progress(frame: u64, total: u64, started: Instant) -> Progress {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tandemcut_core::Preset;
     use tandemcut_media::Plane;
 
     /// The whole project at its own size on the CPU reference: its exact values are what these
@@ -2972,6 +2973,11 @@ mod tests {
     /// A video of one `colour` (as FFmpeg names colours), `seconds` long at 30 fps and 64 × 36,
     /// made with the `ffmpeg` command in a folder of this test run. `None` without the command.
     fn solid(name: &str, colour: &str, seconds: u32) -> Option<PathBuf> {
+        lavfi_video(name, &format!("color=c={colour}:s=64x36:r=30:d={seconds}"))
+    }
+
+    /// A video made by the ffmpeg command from a lavfi `graph`; `None` without the command.
+    fn lavfi_video(name: &str, graph: &str) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join(format!("tandemcut-fades-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
@@ -2985,8 +2991,8 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
+                graph,
             ])
-            .arg(format!("color=c={colour}:s=64x36:r=30:d={seconds}"))
             .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
             .arg(&path)
             .output();
@@ -3151,5 +3157,125 @@ mod tests {
         let mut both = first.clone();
         both.fade_out = 2.0;
         assert!((both.weight(1.0) - 0.25).abs() < 1e-9);
+    }
+
+    /// The golden frames of #29: a 16:9 source, red with a blue band on its left eighth and a
+    /// green one on its right eighth, in each size preset, filled and fitted, over a yellow
+    /// background. `fill` covers the frame and crops the middle; `fit` shows the whole picture,
+    /// with the background in the bars.
+    #[test]
+    fn a_wide_source_fills_or_fits_each_size_preset() {
+        let Some(wide) = lavfi_video(
+            "wide-bands.mp4",
+            "color=c=red:s=320x180:r=30:d=1,\
+             drawbox=x=0:y=0:w=40:h=180:color=blue:t=fill,\
+             drawbox=x=280:y=0:w=40:h=180:color=lime:t=fill",
+        ) else {
+            return;
+        };
+        // The ffmpeg command encodes the source with the BT.601 matrix, which the render keeps
+        // (D3); the background is BT.709.
+        let bt601 = |y, u, v| Yuv { y, u, v };
+        let (red, blue, green, yellow) = (
+            bt601(81, 90, 240),
+            bt601(41, 240, 110),
+            bt601(145, 54, 34),
+            rgb(255, 255, 0),
+        );
+        for preset in [Preset::Vertical, Preset::Horizontal, Preset::Square] {
+            let (width, height) = preset.size();
+            for framing in ["fill", "fit"] {
+                let mut p = layered(
+                    "#FFFF00",
+                    &[],
+                    &[("a_wide", "video", wide.as_path())],
+                    &[
+                        json!([{"id": "c_1", "asset": "a_wide", "start": 0, "in": 0, "out": 1,
+                              "framing": framing}]),
+                    ],
+                );
+                p.settings.width = width;
+                p.settings.height = height;
+                let frame = frame_of_project(&p, 0);
+                assert_eq!((frame.width, frame.height), (width, height));
+                let (w, h) = (width as f64, height as f64);
+                // Where the picture lands: fill scales it to cover, fit to fit inside.
+                let scale = if framing == "fill" {
+                    (w / 320.0).max(h / 180.0)
+                } else {
+                    (w / 320.0).min(h / 180.0)
+                };
+                let (shown_w, shown_h) = (320.0 * scale, 180.0 * scale);
+                let (left, top) = ((w - shown_w) / 2.0, (h - shown_h) / 2.0);
+                // The source's colour at a point of the frame: a band, red, or the background.
+                let expected = |x: f64, y: f64| {
+                    let (sx, sy) = ((x - left) / scale, (y - top) / scale);
+                    if !(0.0..320.0).contains(&sx) || !(0.0..180.0).contains(&sy) {
+                        yellow
+                    } else if sx < 40.0 {
+                        blue
+                    } else if sx >= 280.0 {
+                        green
+                    } else {
+                        red
+                    }
+                };
+                // The middle, the four edges' middles and the corners, each 20 px in, and the
+                // middle of each band when it shows.
+                let mut points = vec![
+                    (w / 2.0, h / 2.0),
+                    (20.0, h / 2.0),
+                    (w - 20.0, h / 2.0),
+                    (w / 2.0, 20.0),
+                    (w / 2.0, h - 20.0),
+                    (20.0, 20.0),
+                    (w - 20.0, h - 20.0),
+                ];
+                for band in [20.0, 300.0] {
+                    let x = left + band * scale;
+                    if (0.0..w).contains(&x) {
+                        points.push((x, h / 2.0));
+                    }
+                }
+                for (x, y) in points {
+                    let (want, got) = (expected(x, y), colour(&frame, x as usize, y as usize));
+                    assert!(
+                        near(got, want, 3),
+                        "{preset:?} {framing} at ({x}, {y}): {got:?}, not {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Changing the size preset keeps captions on screen: they are placed and sized in
+    /// proportions of the frame (#29).
+    #[test]
+    fn captions_stay_on_screen_in_every_size_preset() {
+        for preset in [Preset::Vertical, Preset::Horizontal, Preset::Square] {
+            let mut p = captions_only(&[(0.0, 1.0)]);
+            let (width, height) = preset.size();
+            p.settings.width = width;
+            p.settings.height = height;
+            let frame = &compose(&Plan::new(&p, Path::new("/"), &options()).unwrap())[0];
+            let luma = &frame.planes[0];
+            // The caption's white pixels: some, all well inside the frame, in its lower half.
+            let (w, h) = (width as usize, height as usize);
+            let white: Vec<(usize, usize)> = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .filter(|&(x, y)| luma.data[y * luma.stride + x] > 200)
+                .collect();
+            assert!(!white.is_empty(), "{preset:?}: no caption");
+            let (left, right) = white
+                .iter()
+                .fold((w, 0), |(l, r), &(x, _)| (l.min(x), r.max(x)));
+            let (top, bottom) = white
+                .iter()
+                .fold((h, 0), |(t, b), &(_, y)| (t.min(y), b.max(y)));
+            assert!(
+                left > w / 20 && right < w - w / 20 && top > h / 2 && bottom < h - h / 50,
+                "{preset:?}: caption at x {left}..{right}, y {top}..{bottom}"
+            );
+        }
     }
 }
