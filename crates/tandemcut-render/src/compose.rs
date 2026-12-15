@@ -18,7 +18,10 @@
 //! - **Sampling.** Bilinear, clamped to the edge of the source picture. An NV12 frame's luma plane
 //!   is sampled at the source point, its half-size chroma plane at half the point (chroma sited at
 //!   the centre of its 2 × 2 block, as a GPU samples a half-size texture with the same normalised
-//!   coordinates). An RGBA image's texels are premultiplied by their alpha before they are mixed.
+//!   coordinates; taken so for every source for now, though H.264 and HEVC are usually
+//!   left-sited). An RGBA image's texels are premultiplied by their alpha before they are mixed
+//!   (each texel is premultiplied and turned into Y'CbCr once, while the image shows: the same
+//!   thing, since the turn is affine).
 //! - **Edges.** Outside the part shown a layer is transparent. Its coverage ramps from 0 to 1 over
 //!   one sample of the plane being composed, centred on the edge: `clamp(d + 0.5, 0, 1)` across
 //!   each pair of edges, with `d` the distance inside in samples, multiplied. A layer on whole
@@ -26,7 +29,9 @@
 //! - **Blend.** Premultiplied "over", bottom to top, on the background colour:
 //!   `out = f · layer + (1 − f · alpha) · out`, with `f` = coverage × opacity, `alpha` the image's
 //!   own (1 for video) and `layer` premultiplied by it. Then each value is rounded to the nearest
-//!   code value and clamped to 0 to 255.
+//!   code value and clamped to 0 to 255 (from `f32`, so an exact .5 tie may round either way).
+
+use std::sync::Arc;
 
 use tandemcut_core::Clip;
 use tandemcut_media::{Framing, PixelFormat, Plane, VideoFrame, Yuv};
@@ -225,6 +230,54 @@ impl Mapping {
     }
 }
 
+/// Whether the single-clip path's [`Framer`](tandemcut_media::Framer), which crops and scales on
+/// even pixels, places a `source`-sized picture on a `frame`-sized output with plain `framing`
+/// exactly where [`Mapping`] puts it: the picture is already the output's size, or the part shown
+/// and where it lands come out whole and even with no rounding (1280 × 720 or 3840 × 2160 on
+/// 1920 × 1080). Otherwise the framer would move the picture by up to a few pixels, and a frame
+/// that changes path (a logo coming in over a phone clip) would jump, so the frame is composed.
+pub(crate) fn framer_places_exactly(
+    source: (u32, u32),
+    frame: (u32, u32),
+    framing: Framing,
+) -> bool {
+    if source == frame {
+        return true;
+    }
+    let (pw, ph) = (u64::from(source.0), u64::from(source.1));
+    let (fw, fh) = (u64::from(frame.0), u64::from(frame.1));
+    if pw == 0 || ph == 0 {
+        return false;
+    }
+    // `n / d` when it is a whole, even number.
+    let even = |n: u64, d: u64| (n.is_multiple_of(d) && (n / d).is_multiple_of(2)).then_some(n / d);
+    // Centred on even pixels: half the space left over is even.
+    let centred = |whole: u64, part: u64| (whole - part).is_multiple_of(4);
+    match framing {
+        Framing::Fill => {
+            // The source's whole width when the frame is the wider shape, else its whole height;
+            // the other side keeps the frame's shape.
+            let shown = if fw * ph >= fh * pw {
+                (even(pw, 1), even(fh * pw, fw))
+            } else {
+                (even(fw * ph, fh), even(ph, 1))
+            };
+            matches!(shown, (Some(cw), Some(ch)) if centred(pw, cw) && centred(ph, ch))
+        }
+        Framing::Fit => {
+            // As wide as the frame when the source is the wider shape, else as tall.
+            let target = if fw * ph <= fh * pw {
+                (even(fw, 1), even(ph * fw, pw))
+            } else {
+                (even(pw * fh, ph), even(fh, 1))
+            };
+            pw % 2 == 0
+                && ph % 2 == 0
+                && matches!(target, (Some(tw), Some(th)) if centred(fw, tw) && centred(fh, th))
+        }
+    }
+}
+
 /// Bilinear sample of the `N` bytes per sample of a plane of `w` × `h` samples, at `(x, y)` in
 /// samples with their centres on whole numbers, clamped to the edge.
 #[inline]
@@ -236,21 +289,19 @@ fn bilinear<const N: usize>(plane: &Plane, w: usize, h: usize, x: f64, y: f64) -
     mix(w, h, x, y, at)
 }
 
-/// Bilinear sample of an RGBA plane premultiplied by its alpha: `[r, g, b, a]` from 0 to 1.
+/// Bilinear sample of `N` of the channels `pick` takes from each texel of a prepared image of
+/// `w` × `h` texels, at `(x, y)` in texels with their centres on whole numbers, clamped to the
+/// edge.
 #[inline]
-fn bilinear_premultiplied(plane: &Plane, w: usize, h: usize, x: f64, y: f64) -> [f64; 4] {
-    let at = |i: usize, j: usize| -> [f64; 4] {
-        let s = &plane.data[j * plane.stride + i * 4..][..4];
-        let a = f64::from(s[3]) / 255.0;
-        let premultiply = a / 255.0;
-        [
-            f64::from(s[0]) * premultiply,
-            f64::from(s[1]) * premultiply,
-            f64::from(s[2]) * premultiply,
-            a,
-        ]
-    };
-    mix(w, h, x, y, at)
+fn bilinear_texels<const N: usize>(
+    texels: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    x: f64,
+    y: f64,
+    pick: impl Fn(&[f32; 4]) -> [f32; N],
+) -> [f64; N] {
+    mix(w, h, x, y, |i, j| pick(&texels[j * w + i]).map(f64::from))
 }
 
 /// The bilinear mix of the four samples around `(x, y)`, read by `at`, clamped to the edge.
@@ -288,9 +339,44 @@ pub(crate) fn ycbcr_premultiplied([r, g, b, a]: [f64; 4]) -> [f64; 3] {
     ]
 }
 
+/// An RGBA image made ready to sample: every texel premultiplied by its alpha and turned into
+/// Y'CbCr code values once, `[Y, Cb, Cr, alpha]`, so a sample only reads and mixes. Y'CbCr is an
+/// affine map of R'G'B', so mixing these is the same as mixing the premultiplied R'G'B' and
+/// turning the result (up to `f32` rounding, well under a code value's thousandth).
+struct Prepared {
+    /// The decoded image it is made from, held so that the same image is known by its pointer.
+    source: Arc<VideoFrame>,
+    texels: Vec<[f32; 4]>,
+}
+
+impl Prepared {
+    fn new(image: &Arc<VideoFrame>) -> Prepared {
+        let (w, h) = (image.width as usize, image.height as usize);
+        let plane = &image.planes[0];
+        let mut texels = Vec::with_capacity(w * h);
+        for row in plane.data.chunks(plane.stride).take(h) {
+            texels.extend(row[..w * 4].chunks_exact(4).map(|s| {
+                let a = f64::from(s[3]) / 255.0;
+                let premultiply = a / 255.0;
+                let [y, cb, cr] = ycbcr_premultiplied([
+                    f64::from(s[0]) * premultiply,
+                    f64::from(s[1]) * premultiply,
+                    f64::from(s[2]) * premultiply,
+                    a,
+                ]);
+                [y as f32, cb as f32, cr as f32, a as f32]
+            }));
+        }
+        Prepared {
+            source: Arc::clone(image),
+            texels,
+        }
+    }
+}
+
 /// One layer to compose: a decoded frame (NV12 video or RGBA image) and how it is placed.
 pub(crate) struct Layer<'a> {
-    pub(crate) frame: &'a VideoFrame,
+    pub(crate) frame: &'a Arc<VideoFrame>,
     pub(crate) look: Look,
 }
 
@@ -302,6 +388,8 @@ pub(crate) struct Compositor {
     luma: Vec<f32>,
     /// Cb and Cr, side by side, at half size.
     chroma: Vec<f32>,
+    /// The images of the last frame composed, ready to sample, kept while they show.
+    images: Vec<Prepared>,
 }
 
 impl Compositor {
@@ -313,6 +401,7 @@ impl Compositor {
             background,
             luma: Vec::new(),
             chroma: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -324,11 +413,38 @@ impl Compositor {
         self.luma.clear();
         self.luma.resize(w * h, f32::from(y));
         self.chroma.clear();
-        self.chroma
-            .extend([f32::from(u), f32::from(v)].repeat(cw * ch));
-        for layer in layers {
-            self.draw(layer);
+        self.chroma.resize(2 * cw * ch, 0.0);
+        for pair in self.chroma.chunks_exact_mut(2) {
+            pair.copy_from_slice(&[f32::from(u), f32::from(v)]);
         }
+        // Each image made ready once, and again only after a frame without it.
+        let mut last = std::mem::take(&mut self.images);
+        let mut images: Vec<Prepared> = Vec::new();
+        for layer in layers {
+            if layer.frame.format != PixelFormat::Rgba
+                || images.iter().any(|p| Arc::ptr_eq(&p.source, layer.frame))
+            {
+                continue;
+            }
+            images.push(
+                match last
+                    .iter()
+                    .position(|p| Arc::ptr_eq(&p.source, layer.frame))
+                {
+                    Some(i) => last.swap_remove(i),
+                    None => Prepared::new(layer.frame),
+                },
+            );
+        }
+        drop(last);
+        for layer in layers {
+            let image = images
+                .iter()
+                .find(|p| Arc::ptr_eq(&p.source, layer.frame))
+                .map(|p| &p.texels[..]);
+            self.draw(layer, image);
+        }
+        self.images = images;
         // Rounded half up, as `round` rounds a positive number, and clamped to 0 to 255 by the
         // saturating cast.
         let byte = |v: &f32| (v + 0.5) as u8;
@@ -350,7 +466,8 @@ impl Compositor {
         }
     }
 
-    fn draw(&mut self, layer: &Layer<'_>) {
+    /// `layer` on the working planes; `image` is its picture made ready, for an RGBA image.
+    fn draw(&mut self, layer: &Layer<'_>, image: Option<&[[f32; 4]]>) {
         let frame = layer.frame;
         let size = (self.width, self.height);
         let map = Mapping::new((frame.width, frame.height), size, &layer.look);
@@ -361,11 +478,9 @@ impl Compositor {
         let (pw, ph) = (frame.width as usize, frame.height as usize);
         let (cw, chh) = (pw.div_ceil(2), ph.div_ceil(2));
         let w = self.width as usize;
-        // A video on whole pixels reads its texels directly: the bilinear sample, faster.
-        let shift = match frame.format {
-            PixelFormat::Nv12 => map.shift(),
-            PixelFormat::Rgba => None,
-        };
+        // A layer on whole pixels reads its luma texels directly: the bilinear sample, faster.
+        // An image's chroma, sampled from its full-size texels, is not on them.
+        let shift = map.shift();
         let chroma_shift = shift.filter(|(dx, dy)| dx % 2 == 0 && dy % 2 == 0);
         let texel = |at: i64, most: usize| at.clamp(0, most as i64 - 1) as usize;
 
@@ -387,9 +502,17 @@ impl Compositor {
                         let [y] = bilinear::<1>(plane, pw, ph, u - 0.5, v - 0.5);
                         (y, 1.0)
                     }
-                    (PixelFormat::Rgba, _) => {
-                        let rgba = bilinear_premultiplied(plane, pw, ph, u - 0.5, v - 0.5);
-                        (ycbcr_premultiplied(rgba)[0], rgba[3])
+                    (PixelFormat::Rgba, Some((dx, dy))) => {
+                        let texels = image.expect("an image is prepared");
+                        let (i, j) = (texel(x as i64 + dx, pw), texel(y as i64 + dy, ph));
+                        let t = texels[j * pw + i];
+                        (f64::from(t[0]), f64::from(t[3]))
+                    }
+                    (PixelFormat::Rgba, None) => {
+                        let texels = image.expect("an image is prepared");
+                        let [y, a] =
+                            bilinear_texels(texels, pw, ph, u - 0.5, v - 0.5, |t| [t[0], t[3]]);
+                        (y, a)
                     }
                 };
                 blend(&mut self.luma[y * w + x], value, f, alpha);
@@ -421,9 +544,11 @@ impl Compositor {
                         1.0,
                     ),
                     (PixelFormat::Rgba, _) => {
-                        let rgba = bilinear_premultiplied(plane, pw, ph, u - 0.5, v - 0.5);
-                        let [_, cb, cr] = ycbcr_premultiplied(rgba);
-                        ([cb, cr], rgba[3])
+                        let texels = image.expect("an image is prepared");
+                        let [cb, cr, a] = bilinear_texels(texels, pw, ph, u - 0.5, v - 0.5, |t| {
+                            [t[1], t[2], t[3]]
+                        });
+                        ([cb, cr], a)
                     }
                 };
                 let out = &mut self.chroma[2 * (j * half + i)..][..2];
@@ -687,7 +812,7 @@ mod tests {
     #[test]
     fn a_layer_at_half_opacity_is_the_mean_of_it_and_what_is_below() {
         let black = Yuv::from_rgb(0, 0, 0);
-        let white = nv12(8, 8, Yuv::from_rgb(255, 255, 255));
+        let white = Arc::new(nv12(8, 8, Yuv::from_rgb(255, 255, 255)));
         let mut compositor = Compositor::new(8, 8, black);
         let half = Look {
             opacity: 0.5,
@@ -707,7 +832,7 @@ mod tests {
         let black = Yuv::from_rgb(0, 0, 0);
         let mut compositor = Compositor::new(8, 8, black);
         // Red at alpha 51 (0.2) over black: a fifth of red's distance from black.
-        let red = rgba(8, 8, [255, 0, 0, 51]);
+        let red = Arc::new(rgba(8, 8, [255, 0, 0, 51]));
         let frame = compositor.compose(&[Layer {
             frame: &red,
             look: look(Framing::Fill),
@@ -720,7 +845,7 @@ mod tests {
             (mixed(102.0, 128.0), mixed(240.0, 128.0))
         );
         // Fully transparent shows what is below, whatever its colour.
-        let clear = rgba(8, 8, [255, 255, 255, 0]);
+        let clear = Arc::new(rgba(8, 8, [255, 255, 255, 0]));
         let frame = compositor.compose(&[Layer {
             frame: &clear,
             look: look(Framing::Fill),
@@ -738,7 +863,8 @@ mod tests {
         for (i, c) in picture.planes[1].data.iter_mut().enumerate() {
             *c = (40 + i * 7) as u8;
         }
-        let under = rgba(4, 4, [0, 255, 0, 255]);
+        let picture = Arc::new(picture);
+        let under = Arc::new(rgba(4, 4, [0, 255, 0, 255]));
         let mut compositor = Compositor::new(8, 6, Yuv::from_rgb(9, 9, 9));
         let frame = compositor.compose(&[
             Layer {
@@ -753,12 +879,214 @@ mod tests {
         assert_eq!(frame.planes, picture.planes);
     }
 
+    /// Bilinear sample of an RGBA plane, each texel premultiplied by its alpha as it is read:
+    /// `[r, g, b, a]` from 0 to 1. The rule as D3 states it, to check the prepared images by.
+    fn bilinear_premultiplied(plane: &Plane, w: usize, h: usize, x: f64, y: f64) -> [f64; 4] {
+        mix(w, h, x, y, |i, j| {
+            let s = &plane.data[j * plane.stride + i * 4..][..4];
+            let a = f64::from(s[3]) / 255.0;
+            let premultiplied = |c: u8| f64::from(c) / 255.0 * a;
+            [
+                premultiplied(s[0]),
+                premultiplied(s[1]),
+                premultiplied(s[2]),
+                a,
+            ]
+        })
+    }
+
+    #[test]
+    fn an_image_made_ready_once_composes_as_premultiplying_each_sample_does() {
+        // Colour and alpha that differ at every texel, transparent ones included.
+        let image = |w: u32, h: u32| {
+            let mut image = rgba(w, h, [0, 0, 0, 0]);
+            for (i, c) in image.planes[0].data.iter_mut().enumerate() {
+                *c = (i * 97 % 256) as u8;
+            }
+            Arc::new(image)
+        };
+        let (small, full) = (image(23, 17), image(40, 30));
+        let background = Yuv::from_rgb(30, 160, 90);
+        let (fw, fh) = (40, 30);
+        let turned = Look {
+            scale: 0.7,
+            rotation: 33.0,
+            opacity: 0.6,
+            x: 0.4,
+            ..look(Framing::Fit)
+        };
+        // The frame's size, moved 16 pixels left and 12 down: on whole pixels, partly off it.
+        let moved = Look {
+            x: 0.1,
+            y: 0.9,
+            ..look(Framing::Fit)
+        };
+        assert!(Mapping::new((40, 30), (fw, fh), &moved).shift().is_some());
+        let layers = [
+            (&small, look(Framing::Fit)),
+            (&small, look(Framing::Fill)),
+            (&small, turned),
+            (&full, moved),
+            (
+                &full,
+                Look {
+                    opacity: 0.5,
+                    ..moved
+                },
+            ),
+        ];
+        let mut compositor = Compositor::new(fw, fh, background);
+        let mut ties = 0;
+        for (image, l) in layers {
+            let f = compositor.compose(&[Layer {
+                frame: image,
+                look: l,
+            }]);
+            let (w, h) = (image.width, image.height);
+            let map = Mapping::new((w, h), (fw, fh), &l);
+            let want = |x: f64, y: f64, per_pixel: f64, c: usize, below: u8| {
+                let (u, v) = map.source(x, y);
+                let f = map.coverage(u, v, per_pixel) * l.opacity;
+                let rgba = bilinear_premultiplied(
+                    &image.planes[0],
+                    w as usize,
+                    h as usize,
+                    u - 0.5,
+                    v - 0.5,
+                );
+                let value = ycbcr_premultiplied(rgba)[c];
+                f * value + (1.0 - f * rgba[3]) * f64::from(below)
+            };
+            let mut check = |got: u8, want: f64| {
+                if got != (want + 0.5) as u8 {
+                    // Only a value this close to a tie may round the other way.
+                    assert!(
+                        (want.fract() - 0.5).abs() < 1e-3,
+                        "{got} for {want} ({l:?})"
+                    );
+                    ties += 1;
+                }
+            };
+            for y in 0..fh as usize {
+                for x in 0..fw as usize {
+                    let want = want(x as f64 + 0.5, y as f64 + 0.5, 1.0, 0, background.y);
+                    check(luma(&f, x, y), want);
+                }
+            }
+            for j in 0..fh as usize / 2 {
+                for i in 0..fw as usize / 2 {
+                    let (x, y) = ((2 * i + 1) as f64, (2 * j + 1) as f64);
+                    let (cb, cr) = chroma(&f, 2 * i, 2 * j);
+                    check(cb, want(x, y, 0.5, 1, background.u));
+                    check(cr, want(x, y, 0.5, 2, background.v));
+                }
+            }
+        }
+        assert!(ties <= 2, "{ties} samples round the other way");
+    }
+
+    #[test]
+    fn the_framer_is_used_only_where_it_places_the_picture_exactly() {
+        let hd = (1920, 1080);
+        for (source, framing, exact) in [
+            ((1920, 1080), Framing::Fill, true),
+            ((1280, 720), Framing::Fill, true),
+            ((1280, 720), Framing::Fit, true),
+            ((3840, 2160), Framing::Fill, true),
+            ((3840, 2160), Framing::Fit, true),
+            // 4:3 fitted: 1440 × 1080 with bars of 240.
+            ((640, 480), Framing::Fit, true),
+            // A phone clip held upright: fitted 607.5 wide, filled from a 405-pixel band.
+            ((720, 1280), Framing::Fit, false),
+            ((720, 1280), Framing::Fill, false),
+            ((1080, 1920), Framing::Fit, false),
+            // 4:3 filled: an 810-row band from row 135, odd.
+            ((1440, 1080), Framing::Fill, false),
+            ((1279, 719), Framing::Fill, false),
+            ((1366, 768), Framing::Fill, false),
+        ] {
+            assert_eq!(
+                framer_places_exactly(source, hd, framing),
+                exact,
+                "{source:?} {framing:?}"
+            );
+        }
+        // Exactly where the exact mapping's crop and corners are all on even pixels, as the
+        // framer's always are.
+        for frame in [(32, 18), (18, 32), (24, 24)] {
+            for source in (1..=48).flat_map(|w| (1..=48).map(move |h| (w, h))) {
+                for framing in [Framing::Fill, Framing::Fit] {
+                    let map = Mapping::new(source, frame, &look(framing));
+                    let even = map
+                        .crop
+                        .into_iter()
+                        .chain(map.corners.into_iter().flatten())
+                        .all(|v| v.fract() == 0.0 && v % 2.0 == 0.0);
+                    assert_eq!(
+                        framer_places_exactly(source, frame, framing),
+                        even || source == frame,
+                        "{source:?} on {frame:?}, {framing:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn luma_and_chroma_are_sampled_at_their_own_sites() {
+        // Luma and chroma that differ at every sample, so a sample taken at the wrong place
+        // shows.
+        let mut p = nv12(8, 4, Yuv::from_rgb(0, 0, 0));
+        for (i, y) in p.planes[0].data.iter_mut().enumerate() {
+            *y = (16 + (i % 8) * 25 + i / 8) as u8;
+        }
+        for (i, c) in p.planes[1].data.iter_mut().enumerate() {
+            *c = (40 + i * 11) as u8;
+        }
+        let p = Arc::new(p);
+        let (y0, c0) = (&p.planes[0].data, &p.planes[1].data);
+        let mean = |a: u8, b: u8| (u16::from(a) + u16::from(b)).div_ceil(2) as u8;
+        let black = Yuv { y: 0, u: 0, v: 0 };
+        // One pixel right: luma is the texel to the left; chroma, half a chroma sample left, is
+        // the mean of two.
+        let one = Look {
+            x: 0.5 + 1.0 / 8.0,
+            ..look(Framing::Fill)
+        };
+        let f = Compositor::new(8, 4, black).compose(&[Layer {
+            frame: &p,
+            look: one,
+        }]);
+        for x in 1..8 {
+            assert_eq!(luma(&f, x, 1), y0[8 + x - 1], "luma {x}");
+        }
+        for i in 1..4 {
+            let want = (
+                mean(c0[2 * (i - 1)], c0[2 * i]),
+                mean(c0[2 * (i - 1) + 1], c0[2 * i + 1]),
+            );
+            assert_eq!(chroma(&f, 2 * i, 0), want, "chroma {i}");
+        }
+        // Half a pixel right: luma is the mean of two texels.
+        let half = Look {
+            x: 0.5 + 0.5 / 8.0,
+            ..look(Framing::Fill)
+        };
+        let f = Compositor::new(8, 4, black).compose(&[Layer {
+            frame: &p,
+            look: half,
+        }]);
+        for x in 1..8 {
+            assert_eq!(luma(&f, x, 1), mean(y0[8 + x - 1], y0[8 + x]), "luma {x}");
+        }
+    }
+
     #[test]
     fn the_background_shows_where_no_layer_is_and_later_layers_go_on_top() {
         let bg = Yuv::from_rgb(10, 20, 30);
         let (red, blue) = (Yuv::from_rgb(255, 0, 0), Yuv::from_rgb(0, 0, 255));
-        let bottom = nv12(16, 16, red);
-        let top = nv12(16, 16, blue);
+        let bottom = Arc::new(nv12(16, 16, red));
+        let top = Arc::new(nv12(16, 16, blue));
         let mut compositor = Compositor::new(32, 16, bg);
         let quarter = |x: f64| Look {
             scale: 0.5,

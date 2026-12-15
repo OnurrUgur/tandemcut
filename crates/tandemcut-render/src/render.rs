@@ -12,7 +12,8 @@
 //! 2. **Compose**: the layers, bottom track first, on the background colour ([`crate::compose`], #22):
 //!    each placed by its framing ([`Framing`]: `fill` crops the edges, `fit` shows bars) and its
 //!    transform, and blended by its opacity and alpha. A frame whose only layer is a video clip
-//!    with no transform and opacity 1 takes the single-clip path instead: the frame scaled onto
+//!    with no transform and opacity 1 takes the single-clip path instead, when that puts the
+//!    picture exactly where composing would ([`framer_places_exactly`]): the frame scaled onto
 //!    the output size in NV12 ([`Framer`]), with no blending. Then the captions of the subtitle
 //!    tracks are drawn on top with libass ([`Overlay`], #16).
 //! 3. **Mix**: the project's sound, from the [`Mixer`].
@@ -45,7 +46,7 @@ use tandemcut_media::{
 
 use crate::audio::{BLOCK_FRAMES, DEFAULT_SAMPLE_RATE, Mixer};
 use crate::captions::{Overlay, Subtitles};
-use crate::compose::{Compositor, Layer, Look};
+use crate::compose::{Compositor, Layer, Look, framer_places_exactly};
 use crate::system::{self, Memory};
 
 /// Frames each queue between two stages holds.
@@ -1109,7 +1110,15 @@ impl<'a> Composer<'a> {
         let Picture(layers) = picture;
         match &layers[..] {
             [] => Ok(Arc::clone(&self.background)),
-            [(frame, look)] if frame.format == PixelFormat::Nv12 && look.is_plain() => {
+            [(frame, look)]
+                if frame.format == PixelFormat::Nv12
+                    && look.is_plain()
+                    && framer_places_exactly(
+                        (frame.width, frame.height),
+                        self.size,
+                        look.framing,
+                    ) =>
+            {
                 self.place_plain(Arc::clone(frame), look.framing)
             }
             _ => {
@@ -1133,8 +1142,8 @@ impl<'a> Composer<'a> {
         }
     }
 
-    /// One video frame with no transform and opacity 1: scaled onto the output in NV12, with no
-    /// blending, as the render always did (and as fast).
+    /// One video frame with no transform and opacity 1, which the framer places exactly: scaled
+    /// onto the output in NV12, with no blending, as the render always did (and as fast).
     fn place_plain(
         &mut self,
         frame: Arc<VideoFrame>,
@@ -1225,6 +1234,7 @@ fn progress(frame: u64, total: u64, started: Instant) -> Progress {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tandemcut_media::Plane;
 
     /// A 320 × 180 project at 30 fps with no video and one subtitle track: captions as
     /// `(start, end)`, in the DejaVu font the libass bindings test with.
@@ -1972,7 +1982,8 @@ mod tests {
 
     #[test]
     fn a_lone_plain_video_frame_takes_the_single_clip_path() {
-        let Some(path) = source("plain.mp4", "480x360", 25, 1) else {
+        // 640 × 360 on 320 × 180: halved, which the framer does on whole, even pixels.
+        let Some(path) = source("plain.mp4", "640x360", 25, 1) else {
             return;
         };
         let p = layered(
@@ -2030,13 +2041,129 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_stays_in_place_when_another_layer_comes_and_goes() {
+        // A second of captions only, which the composer here leaves off.
+        let plan = Plan::new(
+            &layered("#000000", &[(0.0, 1.0)], &[], &[]),
+            Path::new("/"),
+            &RenderOptions::new("out.mp4"),
+        )
+        .unwrap();
+        assert_eq!((plan.width, plan.height), (320, 180));
+        // A smooth picture, so the two paths' filters (bicubic and bilinear) differ little.
+        let picture = |w: u32, h: u32| {
+            let (wu, hu) = (w as usize, h as usize);
+            let luma = (0..hu)
+                .flat_map(|y| (0..wu).map(move |x| (16 + x * 150 / wu + y * 60 / hu) as u8))
+                .collect();
+            let chroma = (0..hu.div_ceil(2))
+                .flat_map(|j| {
+                    (0..wu.div_ceil(2))
+                        .flat_map(move |i| [(64 + i * 256 / wu) as u8, (192 - j * 256 / hu) as u8])
+                })
+                .collect();
+            Arc::new(VideoFrame {
+                pts: 0.0,
+                width: w,
+                height: h,
+                format: PixelFormat::Nv12,
+                planes: vec![
+                    Plane {
+                        data: luma,
+                        stride: wu,
+                    },
+                    Plane {
+                        data: chroma,
+                        stride: wu.div_ceil(2) * 2,
+                    },
+                ],
+            })
+        };
+        // A small white logo in the bottom-right corner: 18 × 18 around (304, 171).
+        let logo = Arc::new(VideoFrame {
+            pts: 0.0,
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba,
+            planes: vec![Plane {
+                data: vec![255; 64],
+                stride: 16,
+            }],
+        });
+        let corner = Look {
+            scale: 0.1,
+            x: 0.95,
+            y: 0.95,
+            ..Look::plain(Framing::Fit)
+        };
+        // The PSNR of luma and chroma above row 150, where the logo is not.
+        let psnr = |a: &VideoFrame, b: &VideoFrame| {
+            let (mut sum, mut count) = (0.0, 0.0);
+            for (plane, n) in [(0, 150), (1, 75)] {
+                let (p, q) = (&a.planes[plane], &b.planes[plane]);
+                for r in 0..n {
+                    let row = |p: &Plane| p.data[r * p.stride..][..320].to_vec();
+                    for (x, y) in row(p).into_iter().zip(row(q)) {
+                        sum += (f64::from(x) - f64::from(y)).powi(2);
+                        count += 1.0;
+                    }
+                }
+            }
+            if sum == 0.0 {
+                f64::INFINITY
+            } else {
+                10.0 * (255.0f64.powi(2) / (sum / count)).log10()
+            }
+        };
+        for (size, framing, framer) in [
+            // A phone clip held upright, and a 4:3 one filled (cropped from row 22.5): composed.
+            ((180, 320), Framing::Fill, false),
+            ((180, 320), Framing::Fit, false),
+            ((240, 180), Framing::Fill, false),
+            ((179, 99), Framing::Fill, false),
+            // Halved, fitted at two thirds, or a 16:9 band from row 4: the framer's own picture.
+            ((640, 360), Framing::Fill, true),
+            ((480, 270), Framing::Fit, true),
+            ((480, 278), Framing::Fill, true),
+        ] {
+            let frame = picture(size.0, size.1);
+            let mut composer = Composer::new(&plan, None).unwrap();
+            let alone = composer
+                .frame(Picture(vec![(Arc::clone(&frame), Look::plain(framing))]))
+                .unwrap();
+            let with_logo = composer
+                .frame(Picture(vec![
+                    (Arc::clone(&frame), Look::plain(framing)),
+                    (Arc::clone(&logo), corner),
+                ]))
+                .unwrap();
+            assert_ne!(alone.planes, with_logo.planes, "{size:?}: the logo shows");
+            let framed = Framer::new(320, 180, plan.background)
+                .unwrap()
+                .place(&frame, framing)
+                .unwrap();
+            let db = psnr(&alone, &with_logo);
+            if framer {
+                // Byte for byte as before #22; with the logo only the filter changes.
+                assert_eq!(alone.planes, framed.planes, "{size:?} {framing:?}");
+                assert!(db >= 40.0, "{size:?} {framing:?}: {db:.1} dB");
+            } else {
+                // Composed both times: the picture does not move at all.
+                assert_eq!(db, f64::INFINITY, "{size:?} {framing:?}: {db:.1} dB");
+            }
+        }
+    }
+
+    #[test]
     fn layers_streamed_are_the_layers_a_frame_on_its_own_shows() {
+        // The badge is yellow at alpha 0.6 with a red square, also at 0.6: `drawbox` keeps the
+        // picture's alpha and changes only the colour.
         let (Some(wide), Some(square), Some(badge)) = (
             source("wide-layers.mp4", "640x360", 30, 3),
             source("square-layers.mp4", "240x240", 25, 2),
             png(
                 "badge.png",
-                "color=c=yellow@0.6:s=80x40,format=rgba,drawbox=x=10:y=10:w=20:h=20:c=red@1:t=fill",
+                "color=c=yellow@0.6:s=80x40,format=rgba,drawbox=x=10:y=10:w=20:h=20:c=red:t=fill",
             ),
         ) else {
             return;
