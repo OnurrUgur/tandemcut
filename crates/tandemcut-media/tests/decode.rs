@@ -467,6 +467,34 @@ fn videotoolbox_failing_mid_stream_falls_back_to_software() {
     assert!(!decoder.hardware());
 }
 
+/// A VideoToolbox frame is copied into memory only when handed out (#100). When that copy fails,
+/// the same frame comes from software instead, and the frames after it follow on.
+#[test]
+fn a_failed_copy_from_videotoolbox_falls_back_to_software() {
+    let Some(dir) = fixtures() else { return };
+    let path = dir.join("index-vt.mp4");
+    for fail_after in [0, 1, 17] {
+        let mut decoder = VideoDecoder::open(&path, on(Hardware::Always)).unwrap();
+        decoder.fail_hardware_copy_after(fail_after);
+        let got: Vec<i64> = decoder
+            .frames(1.0, 2.5)
+            .map(|f| index(&f.unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            (30..75).collect::<Vec<_>>(),
+            "failing after {fail_after}"
+        );
+        assert!(!decoder.hardware(), "failing after {fail_after}");
+    }
+
+    // In a seek far from its keyframe, where only the frame at the target is copied.
+    let mut decoder = VideoDecoder::open(&path, on(Hardware::Always)).unwrap();
+    decoder.fail_hardware_copy_after(0);
+    assert_eq!(index(&decoder.seek(3.31).unwrap().unwrap()), 99);
+    assert_eq!(index(&decoder.next_frame().unwrap().unwrap()), 100);
+}
+
 #[test]
 fn a_range_holds_each_frame_once_in_order() {
     let Some(dir) = fixtures() else { return };

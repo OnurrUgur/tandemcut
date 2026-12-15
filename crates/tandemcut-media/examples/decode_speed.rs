@@ -38,6 +38,7 @@ fn main() {
 fn measure(path: &Path) {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     println!("{name}");
+    let keyframes = keyframe_times(path);
     println!(
         "  {:<14} {:>8} {:>10} {:>14} {:>10} {:>10} {:>10}",
         "decoder", "frames", "frames/s", "CPU per frame", "seek p50", "seek p95", "far seek"
@@ -54,17 +55,13 @@ fn measure(path: &Path) {
         let mut decoder = VideoDecoder::open(path, options).expect("open");
         // The fastest run, and its CPU time: other programs only slow a run down.
         let (mut seconds, mut cpu, mut frames, mut end) = (f64::INFINITY, 0.0, 0u32, 0.0);
-        let mut keyframes = Vec::new();
-        for run in 0..RUNS {
+        for _ in 0..RUNS {
             let cpu_before = cpu_seconds();
             let started = Instant::now();
             frames = 0;
             for frame in decoder.frames(0.0, f64::INFINITY) {
                 end = frame.expect("decode").pts;
                 frames += 1;
-            }
-            if run == 0 {
-                keyframes = keyframe_times(path);
             }
             let run = started.elapsed().as_secs_f64();
             if run < seconds {
@@ -92,14 +89,19 @@ fn measure(path: &Path) {
             .collect();
         seeks.sort_by(f64::total_cmp);
 
-        // A frame before the last keyframe but one, so the decoder starts from the keyframe
-        // before it: the best of a few tries, each from a fresh decoder, as `frame` opens one.
+        // A frame just before the last keyframe, so the decoder starts from the keyframe before
+        // it: the best of a few tries, each from a fresh decoder found as `frame` finds it (a
+        // range's first frame, which seeks on VideoToolbox where a plain seek would not).
         let far = far_from_keyframe(&keyframes, end);
         let far_seek = (0..RUNS)
             .map(|_| {
                 let started = Instant::now();
                 let mut decoder = VideoDecoder::open(path, options).expect("open");
-                decoder.seek(far).expect("seek").expect("a frame");
+                decoder
+                    .frames(far, f64::INFINITY)
+                    .next()
+                    .expect("a frame")
+                    .expect("decode");
                 started.elapsed().as_secs_f64() * 1e3
             })
             .fold(f64::INFINITY, f64::min);

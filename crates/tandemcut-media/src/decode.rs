@@ -179,6 +179,8 @@ pub struct VideoDecoder {
     skipped: Option<f64>,
     /// Test hook: VideoToolbox fails after this many more frames.
     fail_after: Option<u32>,
+    /// Test hook: copying a VideoToolbox frame into memory fails after this many more copies.
+    fail_copy_after: Option<u32>,
     /// Test hook: every packet's duration seems to reach the seek target.
     durations_lie: bool,
     sent_eof: bool,
@@ -237,6 +239,7 @@ impl VideoDecoder {
             skip_before: None,
             skipped: None,
             fail_after: None,
+            fail_copy_after: None,
             durations_lie: false,
             sent_eof: false,
             done: false,
@@ -270,7 +273,7 @@ impl VideoDecoder {
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>, Error> {
         self.skip_before = None;
         match self.next_raw()? {
-            Some(frame) => self.hand_out(&frame).map(Some),
+            Some(frame) => self.show(frame).map(Some),
             None => Ok(None),
         }
     }
@@ -291,6 +294,13 @@ impl VideoDecoder {
     #[doc(hidden)]
     pub fn fail_hardware_after(&mut self, frames: u32) {
         self.fail_after = Some(frames);
+    }
+
+    /// Test hook: copying a VideoToolbox frame into memory fails as if broken after `copies` more
+    /// frames handed out, so the fallback to software there can be tested. Not part of the API.
+    #[doc(hidden)]
+    pub fn fail_hardware_copy_after(&mut self, copies: u32) {
+        self.fail_copy_after = Some(copies);
     }
 
     /// Test hook: while seeking, every frame before the target that no other frame refers to is
@@ -342,7 +352,7 @@ impl VideoDecoder {
             }
             // Past the last frame: that last frame still shows.
             return match current {
-                Some(frame) => self.hand_out(&frame).map(Some),
+                Some(frame) => self.show(frame).map(Some),
                 None => Ok(None),
             };
         }
@@ -492,7 +502,8 @@ impl VideoDecoder {
         Ok(())
     }
 
-    /// The next frame out of the decoder that decodes now, in memory.
+    /// The next frame out of the decoder that decodes now: in memory from software, still on the
+    /// GPU from VideoToolbox.
     fn decode(&mut self) -> Result<Option<ffmpeg::frame::Video>, Error> {
         let mut frame = ffmpeg::frame::Video::empty();
         loop {
@@ -501,12 +512,12 @@ impl VideoDecoder {
             }
             match self.decoder().receive_frame(&mut frame) {
                 Ok(()) => {
-                    let mut frame = if self.on_hardware {
-                        self.download(&frame)?
+                    if self.on_hardware {
+                        // Left on the GPU: copied into memory only when handed out (`show`).
+                        self.check_hardware(&frame)?;
                     } else {
-                        frame
-                    };
-                    range_in_format(&mut frame);
+                        range_in_format(&mut frame);
+                    }
                     return Ok(Some(frame));
                 }
                 Err(ffmpeg::Error::Eof) => {
@@ -524,8 +535,9 @@ impl VideoDecoder {
         }
     }
 
-    /// Copies a VideoToolbox frame into memory. An error when VideoToolbox did not decode it.
-    fn download(&mut self, frame: &ffmpeg::frame::Video) -> Result<ffmpeg::frame::Video, Error> {
+    /// An error when VideoToolbox did not decode a frame it put out, or the test hook says it
+    /// broke: either way, decoding falls back to software.
+    fn check_hardware(&mut self, frame: &ffmpeg::frame::Video) -> Result<(), Error> {
         if !videotoolbox::is_hardware(frame) {
             return Err(Error::Media(
                 "VideoToolbox does not decode this stream".to_owned(),
@@ -537,7 +549,43 @@ impl VideoDecoder {
             }
             *left -= 1;
         }
-        Ok(videotoolbox::download(frame)?)
+        Ok(())
+    }
+
+    /// Hands out a decoded frame, first copying it into memory when it is still on the GPU. Only
+    /// a frame handed out is copied: a seek on VideoToolbox passes every frame from the keyframe
+    /// to the target, and copying each of them was most of a far seek's time (#100). When the
+    /// copy fails, the same frame is found again in software.
+    fn show(&mut self, frame: ffmpeg::frame::Video) -> Result<VideoFrame, Error> {
+        if !videotoolbox::is_hardware(&frame) {
+            return self.hand_out(&frame);
+        }
+        let copied = match &mut self.fail_copy_after {
+            Some(0) => Err(Error::Media("test hook: the copy broke".to_owned())),
+            left => {
+                if let Some(left) = left {
+                    *left -= 1;
+                }
+                videotoolbox::download(&frame).map_err(Error::from)
+            }
+        };
+        match copied {
+            Ok(mut copied) => {
+                range_in_format(&mut copied);
+                self.hand_out(&copied)
+            }
+            Err(e) => {
+                tracing::warn!("VideoToolbox failed ({e}); decoding in software from here");
+                let t = self.time(&frame);
+                drop(frame);
+                self.hardware = None;
+                self.on_hardware = false;
+                self.position = None;
+                self.last = None;
+                self.seek_on(t, false)?
+                    .ok_or_else(|| Error::Media("the frame is gone in software".to_owned()))
+            }
+        }
     }
 
     /// Sends the next packet of the stream to the decoder, or the end of the stream.
