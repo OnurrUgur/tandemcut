@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// The options of `claude mcp add` the page uses, from `claude mcp add --help` (Claude Code is
-/// not installed where the tests run, so they are not read from it).
+/// The options of `claude mcp add` the page uses, copied from `claude mcp add --help` of Claude
+/// Code 2.1.347 and checked against it on 2026-12-15. Claude Code is not installed where the
+/// tests run, so nothing here reads them from it: check them again when the page adds one.
 const CLAUDE_OPTIONS: &[&str] = &["-s", "--scope", "-e", "--env"];
 
 fn repo() -> PathBuf {

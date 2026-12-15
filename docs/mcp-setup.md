@@ -6,10 +6,13 @@ workflow and the cutting rules, read the [agent guide](agent-guide.md).
 
 ## Install
 
-Build the `tandemcut` command from source. It needs FFmpeg, as in
+Build the `tandemcut` command from source. It needs FFmpeg, pkg-config, cmake and libass, as in
 [AGENTS.md](../AGENTS.md#build-and-test):
 
 ```sh
+brew install ffmpeg pkg-config cmake libass
+git clone https://github.com/OnurrUgur/tandemcut.git
+cd tandemcut
 cargo install --locked --path crates/tandemcut-cli
 tandemcut --version
 ```
@@ -38,10 +41,12 @@ there. Run `claude mcp list` to see that the server connects, or `/mcp` inside C
 The server works on the only `*.tandem.json` in its folder. With none, the agent makes one with
 `new_project`. With several, it picks one with `open_project`, or you fix one for it:
 
-- **`--project <file>`:** the folder holds more than one project, and the agent should stick to
-  one. Example: `claude mcp add tandemcut -- tandemcut mcp --project talk.tandem.json`. A project
+- **`--project <file>`:** the folder holds more than one project, and you want the agent to start
+  on one. It is the default the agent works on; it can still switch with `open_project`.
+  Example: `claude mcp add tandemcut -- tandemcut mcp --project talk.tandem.json`. A project
   outside the server's folder lets in none of the media next to it; add its folder with
-  `--allow-media` too.
+  `--allow-media` too, and expect the agent to name a render output inside the server's folder:
+  the default output, next to the project, is refused.
 - **`--allow-media <folder>`:** the agent may also read media from a folder outside the server's
   folder, such as a shared music library. Repeat it for more folders. Give an absolute path; each
   folder allows everything under it. Renders still go only to the server's folder. Example:
@@ -73,15 +78,20 @@ my-video/
   talk.tandem.json         the project
   talk.tandem.log.jsonl    the change log: who changed what; undo reads it
   .talk.tandem.last        a copy of the last logged state; never edit or delete it
-  .talk.tandem.lock        taken while a tool writes the project
-  .talk.tandem.turn        taken while a tool waits for the lock, so writers take turns
+  .talk.tandem.lock        taken while a tool writes the project; stays as an empty file
+  .talk.tandem.turn        taken while a tool waits for the lock; stays as an empty file
   .talk.tandem.jobs/       render and transcribe jobs, with their output
   talk.mp4                 a render, when the agent names no other output
 ```
 
 - Media paths in the project are relative to the project file, so you can move the whole folder.
+  Media from an `--allow-media` folder is stored as a path out of it (`../…`), so move that folder
+  along, or keep it where it is.
+- Leave the lock and turn files alone: they stay as empty files, and the next tool takes them
+  again.
 - A render first writes a hidden `.<output>.part-…` file next to its output, and renames it at
-  the end. A write of the project briefly makes a hidden `.talk.tandem.json.tmp-…` file.
+  the end. A write of the project or its `.last` copy briefly makes a hidden `…tmp-…` file next
+  to it.
 - **Preview copies** ([D17](decisions.md#d17-preview-copies-for-sources-with-sparse-keyframes))
   are not in your folder. A video with keyframes far apart (screen recordings, some phone video)
   gets a copy in the user cache folder, `~/Library/Caches/tandemcut/preview/` on macOS
@@ -96,7 +106,7 @@ state:
 .*.tandem.lock
 .*.tandem.turn
 .*.tandem.jobs/
-.*.tandem.json.tmp-*
+.*.tmp-*
 .*.part-*
 ```
 
@@ -109,10 +119,10 @@ agent picks them.
 
 ### 1. A cut
 
-> Make a project from media/talk.mp4 and cut it to the part from 0:04 to 0:20.
+> Make a landscape project from media/talk.mp4 and cut it to the part from 0:04 to 0:20.
 
-The agent creates the project, adds a video track and the file, trims the clip and looks at the
-first frame.
+A new project is vertical (1080×1920) unless you ask for another shape. The agent creates the
+project, adds a video track and the file, trims the clip and looks at the first frame.
 
 Tools: `new_project`, `add_track`, `add_media`, `summary`, `trim_clip`, `preview_frame`.
 
@@ -161,11 +171,12 @@ Tools: `contact_sheet`, `preview_frame`.
 
 One connection is one session: `undo {"session": "this"}` takes back everything the agent
 changed since Claude Code started the server, transcriptions included, in one step. After a
-restart the connection is new, so the agent reads `history`, finds the session it wants by its
-changes, and passes its ID. It takes back your own changes only when you ask. If you changed the
-same thing since, nothing changes and it tells you (see `CONFLICT` below).
+restart the connection is new, so the agent reads `history` to find the session it wants by its
+changes, reads the project with `summary` (an undo on a new connection is refused with
+`READ_FIRST` until it has), and passes the session's ID. It takes back your own changes only when
+you ask. If you changed the same thing since, nothing changes and it tells you (see `CONFLICT` below).
 
-Tools: `history`, `undo`.
+Tools: `history`, `summary`, `undo`.
 
 ## What the agent can't do yet
 
