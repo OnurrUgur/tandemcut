@@ -142,25 +142,27 @@ impl State {
             Ok(Found::Record(job)) => *job,
             // A job still starting is asked to stop as it starts: it renders nothing. One that
             // never started is asked too, in case it starts after all.
-            Ok(found) => {
-                if let Err(e) = jobs.cancel(&id)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
+            Ok(found) => match jobs.cancel(&id) {
+                // It wrote its record in the meantime: cancel it as a job that has one.
+                Ok(job) => job,
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(Failure::new(
                         "ERROR",
                         format!("cannot cancel job {id}: {e}"),
                     ));
                 }
-                if let Found::NeverStarted(_) = found {
-                    return Err(never_started(&id));
-                }
-                return Ok(Reply::new(format!(
-                    "Asked render job {id} to stop: it has not started yet, and it stops as it \
+                Err(_) => {
+                    if let Found::NeverStarted(_) = found {
+                        return Err(never_started(&id));
+                    }
+                    return Ok(Reply::new(format!(
+                        "Asked render job {id} to stop: it has not started yet, and it stops as it \
                      starts, without rendering. Check with render_status {{\"job\": \"{id}\"}}."
-                ))
-                .with("job", json!(id))
-                .with("state", json!(JobState::Queued)));
-            }
+                    ))
+                    .with("job", json!(id))
+                    .with("state", json!(JobState::Queued)));
+                }
+            },
             Err(e) => return Err(Failure::new("NOT_FOUND", e.to_string())),
         };
         if before.state.ended() && before.error.as_deref() != Some(jobs::KILLED) {

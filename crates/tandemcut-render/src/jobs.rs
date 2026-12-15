@@ -444,7 +444,10 @@ impl Jobs {
     }
 
     /// How long job `id` has been starting, from when its snapshot was written, while it has no
-    /// record yet; `None` once it has one, or for no such job.
+    /// record yet; `None` once it has one, or for no such job. A write time in the future (a
+    /// clock set back, or another machine's clock on a shared folder) counts by how far ahead it
+    /// is: a little skew still reads as starting, a clock far out reads as never started instead
+    /// of queued until that time.
     pub fn starting_for(&self, id: &str) -> Option<Duration> {
         check_id(id).ok()?;
         if self.record(id).exists() {
@@ -458,7 +461,10 @@ impl Jobs {
             written
                 .modified()
                 .ok()
-                .and_then(|t| t.elapsed().ok())
+                .map(|t| match t.elapsed() {
+                    Ok(age) => age,
+                    Err(ahead) => ahead.duration(),
+                })
                 .unwrap_or_default(),
         )
     }
@@ -888,6 +894,29 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - ago)
             .unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_written_in_the_future_counts_by_how_far_ahead_it_is() {
+        let t = temp("future");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        fs::create_dir_all(jobs.dir()).unwrap();
+        for (id, ahead) in [("j1", Duration::from_secs(2)), ("j2", NEVER_STARTED * 10)] {
+            fs::write(jobs.snapshot(id), "{}").unwrap();
+            File::options()
+                .write(true)
+                .open(jobs.snapshot(id))
+                .unwrap()
+                .set_modified(SystemTime::now() + ahead)
+                .unwrap();
+        }
+        // A little skew still reads as starting; a clock far out, as never started, not as
+        // queued until that time.
+        assert_eq!(jobs.find("j1").unwrap(), Found::Starting("j1".to_owned()));
+        assert_eq!(
+            jobs.find("j2").unwrap(),
+            Found::NeverStarted("j2".to_owned())
+        );
     }
 
     #[test]
