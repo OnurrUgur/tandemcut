@@ -12,6 +12,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 use tandemcut_core::Project;
 use tandemcut_core::time::format_time;
+use tandemcut_render::Engine;
 use tandemcut_render::jobs::{self, Hold, Job, Jobs, StartError, State};
 
 use crate::edit::{EXIT_CONFLICT, Failure, print_json};
@@ -47,6 +48,10 @@ pub struct StartArgs {
     /// Default: the project's own size.
     #[arg(long, value_enum)]
     pub preset: Option<SizePreset>,
+    /// What composes the layers: gpu (Metal, Vulkan or DirectX 12) or cpu (the reference).
+    /// Default: gpu when this computer has a GPU, else cpu.
+    #[arg(long, value_enum)]
+    pub engine: Option<EngineArg>,
     /// Start the render in the background, print its job ID and return. The render goes on
     /// when the terminal closes.
     #[arg(long)]
@@ -93,6 +98,33 @@ pub enum RenderCmd {
         #[arg(long, value_name = "FILE")]
         project: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EngineArg {
+    Gpu,
+    Cpu,
+}
+
+impl From<EngineArg> for Engine {
+    fn from(engine: EngineArg) -> Engine {
+        match engine {
+            EngineArg::Gpu => Engine::Gpu,
+            EngineArg::Cpu => Engine::Cpu,
+        }
+    }
+}
+
+/// The engine asked for, or the default with a note when that is the CPU for want of a GPU.
+fn engine(asked: Option<EngineArg>, json: bool) -> Engine {
+    if let Some(asked) = asked {
+        return asked.into();
+    }
+    let engine = tandemcut_render::default_engine();
+    if engine == Engine::Cpu && !json {
+        eprintln!("note: no GPU found; composing the layers on the CPU");
+    }
+    engine
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -201,15 +233,34 @@ fn start(args: StartArgs, find: impl Fn() -> Result<PathBuf>) -> Result<ExitCode
         );
     }
     if let Some(id) = args.job {
-        return Ok(work(&jobs, &id, &path, &output, args.preset));
+        // The process that started this job already chose the engine.
+        let engine = args.engine.map_or(Engine::Cpu, Engine::from);
+        return Ok(work(&jobs, &id, &path, &output, args.preset, engine));
     }
     let project = read_project(&path)?;
     let id = Jobs::new_id();
+    let engine = engine(args.engine, args.json);
     if args.detach {
-        return detach(&jobs, &id, &project, &path, &output, args.preset, args.json);
+        return detach(
+            &jobs,
+            &id,
+            &project,
+            &path,
+            &output,
+            args.preset,
+            engine,
+            args.json,
+        );
     }
     let hold = jobs.lock(&id)?;
-    let job = jobs::queued(&id, &path, &project, &output, size(&project, args.preset));
+    let job = jobs::queued(
+        &id,
+        &path,
+        &project,
+        &output,
+        size(&project, args.preset),
+        engine,
+    );
     Ok(foreground(&jobs, hold, job, &project, &path, args.json))
 }
 
@@ -243,11 +294,12 @@ fn foreground(
         }
         match job.state {
             State::Done => println!(
-                "Wrote {}: {} frames, {}x{}, in {:.1} s. Job {}.",
+                "Wrote {}: {} frames, {}x{} on the {}, in {:.1} s. Job {}.",
                 job.output.display(),
                 job.frames,
                 job.width,
                 job.height,
+                job.engine.to_string().to_uppercase(),
                 started.elapsed().as_secs_f64(),
                 job.id
             ),
@@ -260,6 +312,7 @@ fn foreground(
 /// Starts this command again in the background on job `id`, from a snapshot of `project`,
 /// waits for it to start rendering, and prints the job. The background process takes the
 /// project's render, so a busy project still exits 3 here.
+#[allow(clippy::too_many_arguments)]
 fn detach(
     jobs: &Jobs,
     id: &str,
@@ -267,6 +320,7 @@ fn detach(
     path: &Path,
     output: &Path,
     preset: Option<SizePreset>,
+    engine: Engine,
     json: bool,
 ) -> Result<ExitCode> {
     let snapshot = jobs.snapshot(id);
@@ -280,6 +334,7 @@ fn detach(
         .arg(path)
         .arg("--output")
         .arg(output)
+        .args(["--engine", &engine.to_string()])
         .current_dir(folder(path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -304,7 +359,7 @@ fn detach(
     let Some(job) = started(jobs, id, child)? else {
         if json {
             // The record the job will write once it starts, so a caller learns its ID (#30).
-            let queued = jobs::queued(id, path, project, output, size(project, preset));
+            let queued = jobs::queued(id, path, project, output, size(project, preset), engine);
             print_json(&serde_json::to_value(&queued)?);
         } else {
             println!(
@@ -358,7 +413,14 @@ fn started(jobs: &Jobs, id: &str, mut child: Child) -> Result<Option<Job>> {
 
 /// The background process of a detached job: takes the project's render and renders the
 /// snapshot taken when the job was started. Exits 3 when the project is busy.
-fn work(jobs: &Jobs, id: &str, path: &Path, output: &Path, preset: Option<SizePreset>) -> ExitCode {
+fn work(
+    jobs: &Jobs,
+    id: &str,
+    path: &Path,
+    output: &Path,
+    preset: Option<SizePreset>,
+    engine: Engine,
+) -> ExitCode {
     let snapshot = jobs.snapshot(id);
     let hold = match jobs.lock(id) {
         Ok(hold) => hold,
@@ -374,7 +436,7 @@ fn work(jobs: &Jobs, id: &str, path: &Path, output: &Path, preset: Option<SizePr
         let _ = std::fs::remove_file(&snapshot);
         return ExitCode::from(EXIT_RENDER_FAILED);
     };
-    let job = jobs::queued(id, path, &project, output, size(&project, preset));
+    let job = jobs::queued(id, path, &project, output, size(&project, preset), engine);
     let job = jobs::run(jobs, hold, job, &project, folder(path), |_| {});
     exit(&job)
 }

@@ -203,9 +203,15 @@ impl Mapping {
             .then(|| (self.b[0] as i64, self.b[1] as i64))
     }
 
+    /// The mapping as the GPU compositor takes it: `m`, `b`, output pixels per source pixel,
+    /// and the part of the source shown.
+    pub(crate) fn parts(&self) -> ([[f64; 2]; 2], [f64; 2], f64, [f64; 4]) {
+        (self.m, self.b, self.k, self.crop)
+    }
+
     /// The output pixels the layer may touch, as `(left, top, right, bottom)`, right and bottom
     /// left out; `None` when it is off the frame.
-    fn bounds(&self, frame: (u32, u32)) -> Option<(usize, usize, usize, usize)> {
+    pub(crate) fn bounds(&self, frame: (u32, u32)) -> Option<(usize, usize, usize, usize)> {
         let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
         let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         for [x, y] in self.corners {

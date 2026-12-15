@@ -345,6 +345,26 @@ mod on_macos {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.starts_with("Wrote "), "{said}");
         assert!(said.contains("again.mp4: 60 frames, 640x360"), "{said}");
+
+        // The CPU when asked for; the record says which engine composed the layers.
+        let out = tandemcut(
+            &p.0,
+            &["render", "-o", "cpu.mp4", "--engine", "cpu", "--json"],
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let last: Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap())
+                .unwrap();
+        assert_eq!(last["engine"], "cpu");
+        // The GPU when asked for: where there is none, the job fails and says what to do.
+        let out = tandemcut(&p.0, &["render", "-o", "gpu.mp4", "--engine", "gpu"]);
+        if tandemcut_render::gpu_adapter().is_err() {
+            assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+            assert!(text(&out).contains("use --engine cpu"), "{}", text(&out));
+        } else {
+            assert!(out.status.success(), "{}", text(&out));
+            assert!(text(&out).contains("on the GPU"), "{}", text(&out));
+        }
     }
 
     /// The background render sits in a process group of its own, so closing the terminal does

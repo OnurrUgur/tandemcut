@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tandemcut_core::Project;
 use tandemcut_media::Error;
 
-use crate::render::{Progress, RenderOptions, STOPPED, render_until};
+use crate::render::{Engine, Progress, RenderOptions, STOPPED, render_until};
 
 /// The longest a running job's record goes without being written again.
 const WRITE_EVERY: Duration = Duration::from_millis(500);
@@ -100,6 +100,9 @@ pub struct Job {
     /// Picture size.
     pub width: u32,
     pub height: u32,
+    /// What composes the layers. A record from before engines (#22) rendered on the CPU.
+    #[serde(default = "cpu")]
+    pub engine: Engine,
     /// The project file, and the revision of it the job renders.
     pub project: PathBuf,
     pub rev: u64,
@@ -438,6 +441,10 @@ fn check_id(id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn cpu() -> Engine {
+    Engine::Cpu
+}
+
 /// A new job's record, `queued`, for this process.
 pub fn queued(
     id: &str,
@@ -445,6 +452,7 @@ pub fn queued(
     project: &Project,
     output: &Path,
     size: (u32, u32),
+    engine: Engine,
 ) -> Job {
     Job {
         id: id.to_owned(),
@@ -458,6 +466,7 @@ pub fn queued(
         output: output.to_owned(),
         width: size.0,
         height: size.1,
+        engine,
         project: project_file.to_owned(),
         rev: project.rev,
         pid: std::process::id(),
@@ -498,6 +507,7 @@ pub fn run(
     each(&job);
     let options = RenderOptions {
         size: Some((job.width, job.height)),
+        engine: Some(job.engine),
         ..RenderOptions::new(&job.output)
     };
     let stop = AtomicBool::new(false);
@@ -597,6 +607,7 @@ mod tests {
             output: "/x/film.mp4".into(),
             width: 640,
             height: 360,
+            engine: Engine::Cpu,
             project: "/x/film.tandem.json".into(),
             rev: 7,
             pid: std::process::id(),
@@ -605,6 +616,19 @@ mod tests {
             error: None,
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_record_names_its_engine_and_one_from_before_engines_rendered_on_the_cpu() {
+        let job = Job {
+            engine: Engine::Gpu,
+            ..job("j1", State::Running)
+        };
+        let mut value = serde_json::to_value(&job).unwrap();
+        assert_eq!(value["engine"], "gpu");
+        value.as_object_mut().unwrap().remove("engine");
+        let old: Job = serde_json::from_value(value).unwrap();
+        assert_eq!(old.engine, Engine::Cpu);
     }
 
     #[test]
@@ -793,6 +817,7 @@ mod tests {
             &project,
             &t.0.join("film.mp4"),
             (64, 36),
+            Engine::Cpu,
         );
         let mut seen = Vec::new();
         let ended = run(&jobs, hold, queued, &project, &t.0, |j| seen.push(j.state));

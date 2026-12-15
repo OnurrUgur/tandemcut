@@ -1,5 +1,5 @@
-//! The first streaming render (#12): a project's picture tracks and its sound, to an MP4, on the
-//! CPU. It stays as the reference the GPU compositor is tested against (D3).
+//! The streaming render (#12): a project's picture tracks and its sound, to an MP4. Layers are
+//! composed on the GPU or on the CPU, which stays the reference the GPU is tested against (D3).
 //!
 //! Stages, each on its own thread at QoS "utility" and joined by queues of a few frames, so
 //! nothing holds the whole video (D10):
@@ -11,10 +11,12 @@
 //!    which keeps their alpha.
 //! 2. **Compose**: the layers, bottom track first, on the background colour ([`crate::compose`], #22):
 //!    each placed by its framing ([`Framing`]: `fill` crops the edges, `fit` shows bars) and its
-//!    transform, and blended by its opacity and alpha. A frame whose only layer is a video clip
-//!    with no transform and opacity 1 takes the single-clip path instead: the frame scaled onto
-//!    the output size in NV12 ([`Framer`]), with no blending. Then the captions of the subtitle
-//!    tracks are drawn on top with libass ([`Overlay`], #16).
+//!    transform, and blended by its opacity and alpha, on the [`Engine`] the render runs on: the
+//!    GPU ([`crate::gpu`], up to three frames in flight) or the CPU reference. A frame whose only
+//!    layer is a video clip with no transform and opacity 1 takes the single-clip path instead,
+//!    on either engine: the frame scaled onto the output size in NV12 ([`Framer`]), with no
+//!    blending. Then the captions of the subtitle tracks are drawn on top with libass
+//!    ([`Overlay`], #16), on the CPU.
 //! 3. **Mix**: the project's sound, from the [`Mixer`].
 //! 4. **Write**: H.264 on VideoToolbox and AAC, to MP4 with the index first ([`Mp4Writer`]).
 //!
@@ -29,6 +31,7 @@
 //! overlap, the later one shows from its start. A video clip with no transform, opacity 1 and
 //! `fill` covers the whole frame, so the tracks below it are neither decoded nor drawn there.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -37,6 +40,7 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tandemcut_core::{AssetKind, Project, TrackKind};
 use tandemcut_media::{
     EncodeOptions, Error, Framer, Framing, Hardware, Mp4Writer, PixelFormat, Preview, VideoDecoder,
@@ -46,6 +50,7 @@ use tandemcut_media::{
 use crate::audio::{BLOCK_FRAMES, DEFAULT_SAMPLE_RATE, Mixer};
 use crate::captions::{Overlay, Subtitles};
 use crate::compose::{Compositor, Layer, Look};
+use crate::gpu::GpuCompositor;
 use crate::system::{self, Memory};
 
 /// Frames each queue between two stages holds.
@@ -70,16 +75,51 @@ pub struct RenderOptions {
     /// The part of the timeline to render, `(from, to)` in seconds. All of it when `None`: from 0
     /// to the end of the last clip on the video and audio tracks, or of the last caption.
     pub range: Option<(f64, f64)>,
+    /// What composes the layers. [`default_engine`] when `None`.
+    pub engine: Option<Engine>,
 }
 
 impl RenderOptions {
-    /// The whole project at its own size, to `output`.
+    /// The whole project at its own size, to `output`, on the default engine.
     pub fn new(output: impl Into<PathBuf>) -> RenderOptions {
         RenderOptions {
             output: output.into(),
             size: None,
             range: None,
+            engine: None,
         }
+    }
+}
+
+/// What composes a frame's layers (D3). Both follow the rule of [`crate::compose`] and give the
+/// same frames to PSNR ≥ 40 dB; captions and a lone plain video frame are drawn the same way on
+/// both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// wgpu: Metal on macOS, Vulkan or DirectX 12 elsewhere.
+    Gpu,
+    /// The CPU reference.
+    Cpu,
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Engine::Gpu => "gpu",
+            Engine::Cpu => "cpu",
+        })
+    }
+}
+
+/// The engine a render takes when none is asked for: the GPU when this computer has a hardware
+/// GPU adapter, the CPU otherwise (also beside a software one such as lavapipe, which is no
+/// faster). The first call starts the GPU, once per process.
+pub fn default_engine() -> Engine {
+    if crate::gpu::has_hardware_gpu() {
+        Engine::Gpu
+    } else {
+        Engine::Cpu
     }
 }
 
@@ -109,6 +149,8 @@ pub struct Rendered {
     pub peak_memory: Option<u64>,
     /// Damaged sources the render went on through, one line each ([`Damage`]).
     pub warnings: Vec<String>,
+    /// What composed the layers.
+    pub engine: Engine,
 }
 
 /// Renders `project` (asset paths relative to `base`) to an MP4. `progress` is called on the
@@ -169,6 +211,7 @@ pub fn render_until(
         elapsed: started.elapsed(),
         peak_memory: system::memory().map(|m| m.peak),
         warnings: damage.warnings(base),
+        engine: plan.engine,
     })
 }
 
@@ -295,6 +338,7 @@ pub(crate) struct Plan {
     pub(crate) height: u32,
     sample_rate: u32,
     background: Yuv,
+    pub(crate) engine: Engine,
     /// The first output frame on the timeline's frame grid.
     pub(crate) first: i64,
     /// Frames to write.
@@ -424,6 +468,12 @@ impl Plan {
             .background
             .as_deref()
             .map_or(Ok(Yuv::from_rgb(0, 0, 0)), parse_color)?;
+        let engine = options.engine.unwrap_or_else(default_engine);
+        if engine == Engine::Gpu {
+            crate::gpu::shared().map_err(|why| {
+                Error::Media(format!("cannot render on the GPU: {why}; use --engine cpu"))
+            })?;
+        }
 
         // Picture clips of each video track, bottom to top: (start, end, what shows).
         let tracks: Vec<Vec<(f64, f64, Shown)>> = project
@@ -517,6 +567,7 @@ impl Plan {
             height,
             sample_rate: sample_rate(project),
             background,
+            engine,
             first,
             frames,
             runs,
@@ -644,7 +695,14 @@ fn run(
                 let library = plan.subtitles.library()?;
                 let mut compose = Composer::new(plan, library.as_ref())?;
                 for picture in pictures_out {
-                    if frames_in.send(compose.frame(picture)?).is_err() {
+                    for frame in compose.push(picture)? {
+                        if frames_in.send(frame).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                for frame in compose.finish()? {
+                    if frames_in.send(frame).is_err() {
                         break;
                     }
                 }
@@ -656,14 +714,31 @@ fn run(
                 let library = plan.subtitles.library()?;
                 let mut compose = Composer::new(plan, library.as_ref())?;
                 let mut failed = None;
-                let result = decode(plan, damage, &mut |p| match compose.frame(p) {
-                    Ok(frame) => frames_in.send(frame).is_ok(),
+                let mut sent = true;
+                let result = decode(plan, damage, &mut |p| match compose.push(p) {
+                    Ok(frames) => {
+                        sent = frames
+                            .into_iter()
+                            .all(|frame| frames_in.send(frame).is_ok());
+                        sent
+                    }
                     Err(e) => {
                         failed = Some(e);
                         false
                     }
                 });
-                failed.map_or(result, Err)
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                result?;
+                if sent {
+                    for frame in compose.finish()? {
+                        if frames_in.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
             }));
         }
         // Mix, on its own thread or the writer's; then write.
@@ -1051,20 +1126,49 @@ fn open_for_preview(
 /// Frames are shared, not copied: a lone decoded frame of the output's size goes on as it is, and
 /// a picture that shows again, or the background, is the same frame each time, as long as the
 /// subtitles over it do not change.
+///
+/// On the GPU engine a composed frame comes back a few frames later ([`crate::gpu::RING`]), so
+/// pictures go in with [`Composer::push`], which hands back the frames that are done, in order,
+/// and [`Composer::finish`] hands back the rest.
 struct Composer<'a> {
     plan: &'a Plan,
     framer: Framer,
-    compositor: Compositor,
+    compositor: Compose,
     size: (u32, u32),
     background: Arc<VideoFrame>,
     /// The last lone plain frame and what it became.
     last: Option<(Arc<VideoFrame>, Framing, Arc<VideoFrame>)>,
     /// The last layers composed and what they became.
-    last_layers: Option<(Picture, Arc<VideoFrame>)>,
+    last_layers: Option<(Picture, Placed)>,
     /// `None` without subtitles.
     overlay: Option<Overlay<'a>>,
     /// The output frame the next picture is for.
     next: u64,
+    /// Output frames on their way out, in order, before their captions.
+    waiting: VecDeque<(u64, Placed)>,
+    /// GPU frames taken back and not handed on yet, by ticket, in order; how many were taken
+    /// back; and the last one handed on, which a repeated picture shows again.
+    back: VecDeque<(u64, Arc<VideoFrame>)>,
+    taken: u64,
+    handed: Option<(u64, Arc<VideoFrame>)>,
+}
+
+/// What composes the layers of a frame: the CPU reference, or the GPU, started at its first
+/// frame with layers.
+enum Compose {
+    Cpu(Compositor),
+    Gpu {
+        compositor: Option<GpuCompositor>,
+        /// Frames submitted, so the ticket of the next.
+        submitted: u64,
+    },
+}
+
+/// A placed picture: done, or the ticket of a frame on the GPU.
+#[derive(Clone)]
+enum Placed {
+    Ready(Arc<VideoFrame>),
+    Gpu(u64),
 }
 
 impl<'a> Composer<'a> {
@@ -1077,41 +1181,130 @@ impl<'a> Composer<'a> {
         let overlay = library
             .map(|library| Overlay::new(library, &plan.subtitles, plan.width, plan.height))
             .transpose()?;
+        let compositor = match plan.engine {
+            Engine::Cpu => Compose::Cpu(Compositor::new(plan.width, plan.height, plan.background)),
+            Engine::Gpu => Compose::Gpu {
+                compositor: None,
+                submitted: 0,
+            },
+        };
         Ok(Composer {
             plan,
             background: Arc::new(framer.blank()),
             size: (plan.width, plan.height),
             framer,
-            compositor: Compositor::new(plan.width, plan.height, plan.background),
+            compositor,
             last: None,
             last_layers: None,
             overlay,
             next: 0,
+            waiting: VecDeque::new(),
+            back: VecDeque::new(),
+            taken: 0,
+            handed: None,
         })
     }
 
+    /// The next output frame from `picture`, once it is done.
+    #[cfg(test)]
     fn frame(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
         let n = self.next;
         self.frame_at(n, picture)
     }
 
-    /// Output frame `n` from `picture`; the next picture is for frame `n + 1`.
+    /// Output frame `n` from `picture`, waiting for it; the next picture is for frame `n + 1`.
     fn frame_at(&mut self, n: u64, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
+        self.push_at(n, picture)?;
+        let mut done = self.finish()?;
+        Ok(done.pop().expect("one frame was pushed"))
+    }
+
+    /// The next picture in; out, the frames now done, in order.
+    fn push(&mut self, picture: Picture) -> Result<Vec<Arc<VideoFrame>>, Error> {
+        let n = self.next;
+        self.push_at(n, picture)?;
+        self.hand_on(false)
+    }
+
+    /// The frames still on their way, in order.
+    fn finish(&mut self) -> Result<Vec<Arc<VideoFrame>>, Error> {
+        self.hand_on(true)
+    }
+
+    fn push_at(&mut self, n: u64, picture: Picture) -> Result<(), Error> {
         self.next = n + 1;
         let placed = self.place(picture)?;
-        match &mut self.overlay {
-            Some(overlay) => overlay.frame(placed, self.plan.first + n as i64),
-            None => Ok(placed),
+        self.waiting.push_back((n, placed));
+        Ok(())
+    }
+
+    /// Takes the frames at the front that are done off the waiting line, with their captions;
+    /// with `all`, waits for every one.
+    fn hand_on(&mut self, all: bool) -> Result<Vec<Arc<VideoFrame>>, Error> {
+        let mut done = Vec::new();
+        while let Some((n, placed)) = self.waiting.front().cloned() {
+            let frame = match placed {
+                Placed::Ready(frame) => frame,
+                Placed::Gpu(ticket) => {
+                    // Not back yet: wait for it only when frames pile up behind it, so a GPU
+                    // frame followed by plain ones holds no more than a few.
+                    if !all && ticket >= self.taken && self.waiting.len() <= crate::gpu::RING {
+                        break;
+                    }
+                    self.gpu_frame(ticket)?
+                }
+            };
+            self.waiting.pop_front();
+            done.push(match &mut self.overlay {
+                Some(overlay) => overlay.frame(frame, self.plan.first + n as i64)?,
+                None => frame,
+            });
+        }
+        Ok(done)
+    }
+
+    /// The GPU's frame `ticket`, taking frames back up to it as needed.
+    fn gpu_frame(&mut self, ticket: u64) -> Result<Arc<VideoFrame>, Error> {
+        if let Some((handed, frame)) = &self.handed
+            && *handed == ticket
+        {
+            return Ok(Arc::clone(frame));
+        }
+        loop {
+            match self.back.pop_front() {
+                Some((t, frame)) if t == ticket => {
+                    self.handed = Some((t, Arc::clone(&frame)));
+                    return Ok(frame);
+                }
+                // Already handed on, or never to be: a frame dropped by `frame_at`.
+                Some(_) => {}
+                None => self.take_back()?,
+            }
         }
     }
 
-    fn place(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
+    /// Takes the GPU's oldest frame back.
+    fn take_back(&mut self) -> Result<(), Error> {
+        let Compose::Gpu {
+            compositor: Some(gpu),
+            ..
+        } = &mut self.compositor
+        else {
+            return Err(Error::Media("no frame is on the GPU".into()));
+        };
+        let frame = Arc::new(gpu.take()?);
+        self.back.push_back((self.taken, frame));
+        self.taken += 1;
+        Ok(())
+    }
+
+    fn place(&mut self, picture: Picture) -> Result<Placed, Error> {
         let Picture(layers) = picture;
         match &layers[..] {
-            [] => Ok(Arc::clone(&self.background)),
-            [(frame, look)] if frame.format == PixelFormat::Nv12 && look.is_plain() => {
-                self.place_plain(Arc::clone(frame), look.framing)
-            }
+            [] => Ok(Placed::Ready(Arc::clone(&self.background))),
+            [(frame, look)] if frame.format == PixelFormat::Nv12 && look.is_plain() => self
+                .place_plain(Arc::clone(frame), look.framing)
+                .map(Placed::Ready),
             _ => {
                 if let Some((Picture(last), done)) = &self.last_layers
                     && last.len() == layers.len()
@@ -1120,15 +1313,41 @@ impl<'a> Composer<'a> {
                         .zip(&layers)
                         .all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1)
                 {
-                    return Ok(Arc::clone(done));
+                    return Ok(done.clone());
                 }
-                let drawn: Vec<Layer<'_>> = layers
-                    .iter()
-                    .map(|(frame, look)| Layer { frame, look: *look })
-                    .collect();
-                let done = Arc::new(self.compositor.compose(&drawn));
-                self.last_layers = Some((Picture(layers), Arc::clone(&done)));
-                Ok(done)
+                let placed = match &mut self.compositor {
+                    Compose::Cpu(compositor) => {
+                        let drawn: Vec<Layer<'_>> = layers
+                            .iter()
+                            .map(|(frame, look)| Layer { frame, look: *look })
+                            .collect();
+                        Placed::Ready(Arc::new(compositor.compose(&drawn)))
+                    }
+                    Compose::Gpu { compositor, .. } => {
+                        if compositor.is_none() {
+                            *compositor = Some(GpuCompositor::new(
+                                self.plan.width,
+                                self.plan.height,
+                                self.plan.background,
+                            )?);
+                        }
+                        if compositor.as_ref().is_some_and(GpuCompositor::full) {
+                            self.take_back()?;
+                        }
+                        let Compose::Gpu {
+                            compositor: Some(gpu),
+                            submitted,
+                        } = &mut self.compositor
+                        else {
+                            unreachable!("made above");
+                        };
+                        gpu.submit(&layers)?;
+                        *submitted += 1;
+                        Placed::Gpu(*submitted - 1)
+                    }
+                };
+                self.last_layers = Some((Picture(layers), placed.clone()));
+                Ok(placed)
             }
         }
     }
@@ -1225,6 +1444,15 @@ fn progress(frame: u64, total: u64, started: Instant) -> Progress {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The whole project at its own size on the CPU reference: its exact values are what these
+    /// tests check. The GPU's frames are checked against them in `gpu::tests`.
+    fn options() -> RenderOptions {
+        RenderOptions {
+            engine: Some(Engine::Cpu),
+            ..RenderOptions::new("out.mp4")
+        }
+    }
 
     /// A 320 × 180 project at 30 fps with no video and one subtitle track: captions as
     /// `(start, end)`, in the DejaVu font the libass bindings test with.
@@ -1376,7 +1604,7 @@ mod tests {
             ]}))
             .unwrap(),
         );
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         let wanted: Vec<u64> = (0..plan.frames).collect();
         let source = compose_at(&plan, &wanted, None, &Damage::default()).unwrap();
 
@@ -1483,7 +1711,7 @@ mod tests {
             ]}))
             .unwrap(),
         );
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         let all = rendered(&plan);
         assert_eq!(all.len() as u64, plan.frames);
 
@@ -1509,7 +1737,7 @@ mod tests {
     #[test]
     fn the_whole_project_runs_to_the_end_of_the_last_caption() {
         let p = captions_only(&[(0.5, 1.0), (2.0, 3.5)]);
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         assert_eq!(plan.frames, 105);
         assert_eq!(plan.subtitles.scripts.len(), 1);
     }
@@ -1517,7 +1745,7 @@ mod tests {
     #[test]
     fn each_frame_shows_the_captions_of_its_own_time() {
         let p = captions_only(&[(0.5, 1.0)]);
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         let frames = compose(&plan);
         let blank = &frames[0];
         // Frames 15 to 29 (0.5 s up to 1 s) carry the caption, one frame shared by all.
@@ -1537,7 +1765,7 @@ mod tests {
         let p = captions_only(&[(1.5, 1.6)]);
         let options = RenderOptions {
             range: Some((1.0, 2.0)),
-            ..RenderOptions::new("out.mp4")
+            ..options()
         };
         let plan = Plan::new(&p, Path::new("/"), &options).unwrap();
         let frames = compose(&plan);
@@ -1557,10 +1785,7 @@ mod tests {
                 for range in [None, Some((1.0, 2.0))] {
                     let mut p = captions_only(&[(start, end)]);
                     p.settings.fps = fps;
-                    let options = RenderOptions {
-                        range,
-                        ..RenderOptions::new("out.mp4")
-                    };
+                    let options = RenderOptions { range, ..options() };
                     let plan = Plan::new(&p, Path::new("/"), &options).unwrap();
                     let frames = compose(&plan);
                     // The documented rule for frame `k` of the timeline, worked out here apart
@@ -1605,7 +1830,7 @@ mod tests {
             ]}))
             .unwrap(),
         );
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         let cut = plan
             .runs
             .iter()
@@ -1685,7 +1910,7 @@ mod tests {
 
     /// Output frame `n` of `p`, as a frame or a still shows it.
     fn frame_of_project(p: &Project, n: u64) -> Arc<VideoFrame> {
-        let plan = Plan::new(p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(p, Path::new("/"), &options()).unwrap();
         compose_at(&plan, &[n], None, &Damage::default())
             .unwrap()
             .pop()
@@ -1742,7 +1967,7 @@ mod tests {
         let frame = frame_of_project(&p, 0);
         assert!(near(colour(&frame, 160, 90), rgb(255, 0, 0), 1));
         // Both still decode and draw: neither is a video that hides what is below for sure.
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         assert_eq!(plan.runs[0].layers.len(), 2);
     }
 
@@ -1893,7 +2118,7 @@ mod tests {
                     "transform": {"scale": 0.8, "y": 0.6}}]),
             ],
         );
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         let [with, without] = compose_at(&plan, &[0, 20], None, &Damage::default())
             .unwrap()
             .try_into()
@@ -1921,7 +2146,7 @@ mod tests {
                 json!([{"id": "c_2", "asset": "a_v", "start": 1.0, "in": 0, "out": 1.0}]),
             ],
         );
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         let layers: Vec<(u64, u64, Vec<usize>)> = plan
             .runs
             .iter()
@@ -1947,7 +2172,7 @@ mod tests {
             q.tracks[1] =
                 serde_json::from_value(json!({"id": "t_1", "kind": "video", "clips": [clip]}))
                     .unwrap();
-            let plan = Plan::new(&q, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+            let plan = Plan::new(&q, Path::new("/"), &options()).unwrap();
             let tracks: Vec<usize> = plan
                 .run(45)
                 .unwrap()
@@ -1963,9 +2188,7 @@ mod tests {
             serde_json::from_value(json!({"id": "t_2", "kind": "video", "clips": []})).unwrap(),
         );
         assert_eq!(
-            Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4"))
-                .unwrap()
-                .runs,
+            Plan::new(&p, Path::new("/"), &options()).unwrap().runs,
             plan.runs
         );
     }
@@ -1981,7 +2204,7 @@ mod tests {
             &[("a_v", "video", path.as_path())],
             &[json!([{"id": "c_1", "asset": "a_v", "start": 0, "in": 0, "out": 1.0}])],
         );
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         let frame = VideoDecoder::open(&path, plan.runs[0].layers[0].options(1))
             .unwrap()
             .seek(0.0)
@@ -2029,8 +2252,15 @@ mod tests {
         assert!(differ < 3.0, "luma differs by {differ} on average");
     }
 
-    #[test]
-    fn layers_streamed_are_the_layers_a_frame_on_its_own_shows() {
+    /// Videos and an image with alpha in three tracks, each placed its own way, with captions
+    /// over them: what the layered tests compose. `None` without the ffmpeg command. Made once:
+    /// tests that run at once read the same files.
+    fn three_layers() -> Option<Project> {
+        static MADE: std::sync::OnceLock<Option<Project>> = std::sync::OnceLock::new();
+        MADE.get_or_init(make_three_layers).clone()
+    }
+
+    fn make_three_layers() -> Option<Project> {
         let (Some(wide), Some(square), Some(badge)) = (
             source("wide-layers.mp4", "640x360", 30, 3),
             source("square-layers.mp4", "240x240", 25, 2),
@@ -2039,7 +2269,7 @@ mod tests {
                 "color=c=yellow@0.6:s=80x40,format=rgba,drawbox=x=10:y=10:w=20:h=20:c=red@1:t=fill",
             ),
         ) else {
-            return;
+            return None;
         };
         // A video all along, an image with alpha over part of it, turned and moved, and another
         // video, small and see-through, over both for a while; then a cut on the bottom track.
@@ -2064,7 +2294,15 @@ mod tests {
             ],
         );
         p.settings.fps = 24.0;
-        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        Some(p)
+    }
+
+    #[test]
+    fn layers_streamed_are_the_layers_a_frame_on_its_own_shows() {
+        let Some(p) = three_layers() else {
+            return;
+        };
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         assert!(plan.runs.iter().any(|r| r.layers.len() == 3));
         let all = rendered(&plan);
         assert_eq!(all.len() as u64, plan.frames);
@@ -2083,5 +2321,91 @@ mod tests {
         // The layers do show: the badge's red square, the small video's place.
         assert_ne!(all[10].planes, all[14].planes);
         assert_ne!(all[30].planes, all[22].planes);
+    }
+    /// Every frame of `plan`, decoded and composed as `run` streams them: pushed in, and taken
+    /// as they are done.
+    fn streamed(plan: &Plan) -> Vec<Arc<VideoFrame>> {
+        let library = plan.subtitles.library().unwrap();
+        let mut composer = Composer::new(plan, library.as_ref()).unwrap();
+        let mut frames = Vec::new();
+        decode(plan, &Damage::default(), &mut |picture| {
+            frames.extend(composer.push(picture).unwrap());
+            true
+        })
+        .unwrap();
+        frames.extend(composer.finish().unwrap());
+        frames
+    }
+
+    #[test]
+    fn the_gpu_engine_streams_the_frames_of_the_cpu_engine() {
+        if !crate::gpu::tests::has_gpu_or_skip() {
+            return;
+        }
+        let Some(p) = three_layers() else {
+            return;
+        };
+        let cpu = rendered(&Plan::new(&p, Path::new("/"), &options()).unwrap());
+        let on_gpu = RenderOptions {
+            engine: Some(Engine::Gpu),
+            ..options()
+        };
+        let plan = Plan::new(&p, Path::new("/"), &on_gpu).unwrap();
+        let gpu = streamed(&plan);
+        assert_eq!(gpu.len(), cpu.len());
+        for (n, (cpu, gpu)) in cpu.iter().zip(&gpu).enumerate() {
+            crate::gpu::tests::assert_close(cpu, gpu, &format!("frame {n}"));
+        }
+        // Frame by frame, and on its own, the GPU gives the frames it streams.
+        let one_by_one = rendered(&plan);
+        let wanted = [30, 5, 47, 12, 0, 40, 26];
+        let alone = compose_at(&plan, &wanted, None, &Damage::default()).unwrap();
+        for (frame, &n) in alone.iter().zip(&wanted) {
+            assert!(frame.planes == gpu[n as usize].planes, "frame {n} alone");
+            assert!(
+                one_by_one[n as usize].planes == gpu[n as usize].planes,
+                "frame {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cpu_engine_streams_each_frame_as_it_is_pushed() {
+        let Some(p) = three_layers() else {
+            return;
+        };
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
+        let library = plan.subtitles.library().unwrap();
+        let mut composer = Composer::new(&plan, library.as_ref()).unwrap();
+        let mut pushed = 0;
+        decode(&plan, &Damage::default(), &mut |picture| {
+            assert_eq!(composer.push(picture).unwrap().len(), 1);
+            pushed += 1;
+            true
+        })
+        .unwrap();
+        assert!(composer.finish().unwrap().is_empty());
+        assert_eq!(pushed, plan.frames);
+    }
+
+    #[test]
+    fn asking_for_the_gpu_without_one_fails_before_anything_is_decoded() {
+        if crate::gpu::shared().is_ok() {
+            return;
+        }
+        let p = captions_only(&[(0.0, 1.0)]);
+        let on_gpu = RenderOptions {
+            engine: Some(Engine::Gpu),
+            ..options()
+        };
+        let error = Plan::new(&p, Path::new("/"), &on_gpu).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot render on the GPU: no GPU adapter"),
+            "{error}"
+        );
+        assert!(error.to_string().ends_with("use --engine cpu"), "{error}");
+        assert_eq!(default_engine(), Engine::Cpu);
     }
 }

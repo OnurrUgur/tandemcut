@@ -72,6 +72,35 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev libass-dev pkg-config clang
       - run: cargo build --workspace --locked
 
+  gpu:
+    # The GPU compositor's golden-frame tests (#22, D3): the same frames on the GPU and the CPU,
+    # PSNR >= 40 dB. GitHub's macOS runners may have no Metal device, where these tests skip, so
+    # they run here on Mesa's lavapipe, a Vulkan driver that runs on the CPU.
+    # TANDEMCUT_GPU_TESTS=require makes a missing adapter fail them instead of skipping them.
+    name: GPU golden frames (Linux, lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-gpu-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-gpu-
+      # The Linux build's libraries, plus the `ffmpeg` command for the test media and the Vulkan
+      # loader with lavapipe (mesa-vulkan-drivers).
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev libass-dev pkg-config clang ffmpeg libvulkan1 mesa-vulkan-drivers
+      - run: cargo test -p tandemcut-render --locked gpu
+        env:
+          WGPU_BACKEND: vulkan
+          TANDEMCUT_GPU_TESTS: require
+
   deny:
     # License, source and advisory policy (decision D12). Config: deny.toml.
     name: cargo deny

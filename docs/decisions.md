@@ -65,6 +65,13 @@ As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFm
 - **Blend.** Premultiplied "over", first video track at the bottom, on the background colour; round to the nearest code value, clamp to 0 to 255. Captions go on top.
 - **Fast path.** A frame whose only layer is a video clip with no transform and opacity 1 is scaled in NV12 by swscale and not blended, as before #22, so a single-track render is unchanged; at the output's own size both paths give the same picture. Tracks under a `fill` video with no transform and opacity 1 are not decoded there.
 
+**The wgpu compositor (#22, 2026-12-15).** `render --engine gpu|cpu`; the default is the GPU when the computer has a hardware adapter, else the CPU with a one-line note (a software adapter such as lavapipe is no faster than the CPU path, so the default leaves it alone). How it works (`crates/tandemcut-render/src/gpu.rs`, `compose.wgsl`):
+
+- **Same rule, in compute shaders.** NV12 frames go up as two integer textures (luma, chroma), images as one RGBA texture; the shaders read raw texels and do the bilinear sampling, premultiplying and blending of the CPU rule themselves, in `f32` Y'CbCr, then round and pack NV12 bytes on the GPU. Hardware filtering is not used: its weights are coarser and it cannot premultiply before mixing. Only 1.5 bytes a pixel come back, through a ring of 3 staging buffers mapped asynchronously, so up to three frames are on the GPU while the encoder takes the oldest.
+- **What stays on the CPU, on both engines.** The single-clip fast path, the background alone, and the captions: libass bitmaps are blended onto the frame after it comes back, as before, so both engines draw captions exactly the same. Moving captions to the GPU is left for when the preview needs it.
+- **Tests.** Golden frames composed on both engines must reach PSNR ≥ 40 dB on each plane. They skip where wgpu finds no adapter; CI runs them on Linux with Mesa's lavapipe (Vulkan on the CPU), because macOS runners may have no Metal device. wgpu's noop backend checks the API use, and naga the shaders, without a GPU.
+- **Dependencies.** wgpu 31 with only the `metal`, `vulkan`, `dx12` and `wgsl` features (no GLES, no WebGPU); naga for the shader test. No new licenses.
+
 ## D4. libass for text and subtitles
 
 **Decision.** libass 0.17.5 (ISC) draws subtitles and text layers. We write our own small `bindgen` bindings: the only Rust crate (`libass` 0.2) was last released in 2020.
