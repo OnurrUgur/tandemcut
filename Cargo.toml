@@ -41,6 +41,11 @@ sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "io-std"] }
 tracing = "0.1"
+# The GPU compositor (D3). Only the native backends we render on, and WGSL: no GLES (EGL) and no
+# WebGPU, which a command-line render never uses.
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+# wgpu's own shader compiler, for a test that checks the compositor's shaders without a GPU.
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
 # Speech to text (D5): whisper.cpp 1.8.3, bundled and built with cmake. Pinned: the DTW lags in
 # `tandemcut-whisper` were measured on this version (#11).
 whisper-rs = { version = "=0.16.0", features = ["tracing_backend"] }

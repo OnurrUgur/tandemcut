@@ -15,8 +15,12 @@ tandemcut-ass.workspace = true
 tandemcut-core.workspace = true
 tandemcut-media.workspace = true
 thiserror.workspace = true
+wgpu.workspace = true
 
 [dev-dependencies]
+naga.workspace = true
+# The noop backend checks the compositor's calls without a GPU.
+wgpu = { workspace = true, features = ["noop"] }
 serde_json.workspace = true
 
 [lints]

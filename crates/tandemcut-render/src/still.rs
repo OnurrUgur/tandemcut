@@ -10,7 +10,9 @@ use tandemcut_core::Project;
 use tandemcut_core::time::format_time;
 use tandemcut_media::{Error, Framer, VideoFrame, Yuv, encode_jpeg};
 
-use crate::render::{Damage, Plan, RenderOptions, compose_at, frame_of, in_file, part_file};
+use crate::render::{
+    Damage, Engine, Plan, RenderOptions, compose_at, frame_of, in_file, part_file,
+};
 
 /// Space around and between the frames of a contact sheet, in pixels. Even, so frames start on
 /// a chroma sample.
@@ -209,10 +211,12 @@ pub fn write_jpeg(
     written
 }
 
-/// The plan of the whole edit at `size`.
+/// The plan of the whole edit at `size`, on the CPU: one frame gains nothing from the GPU, and a
+/// long-running caller such as the MCP server would keep a GPU device open only for stills.
 fn whole(project: &Project, base: &Path, size: Option<(u32, u32)>) -> Result<Plan, Error> {
     let options = RenderOptions {
         size,
+        engine: Some(Engine::Cpu),
         // The plan writes nothing; it only needs an output to be a plan of a render.
         ..RenderOptions::new("still.mp4")
     };
