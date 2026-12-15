@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tandemcut_core::log::{self, Actor};
 use tandemcut_core::ops::{self, Checks, Op};
+use tandemcut_core::session::LOCK_TIMEOUT;
 use tandemcut_core::{
     ActorFilter, ApplyError, Conflict, Project, Selector, Session, read_file, to_canonical_string,
 };
@@ -694,8 +695,20 @@ fn worker(path: &Path, name: &str, time: Duration) {
         seed
     };
     let mut reads = String::new();
+    // Past `time`, both go on until the run has an undo and a clash, which a short run under
+    // load can miss by luck, for at most 20 s more. With a broken `pre` nobody undoes, so the
+    // time alone decides. Either worker marks what it saw with a file, as `both_ready` does.
+    let dir = path.parent().unwrap();
+    let (undone, clashed) = (dir.join("seen-undo"), dir.join("seen-clash"));
     let end = Instant::now() + time;
-    while Instant::now() < end {
+    let give_up = end + Duration::from_secs(20);
+    loop {
+        let now = Instant::now();
+        if now >= give_up
+            || (now >= end && (broken.is_some() || (undone.exists() && clashed.exists())))
+        {
+            break;
+        }
         n += 1;
         let base = s.project().rev;
         if rand() % 3 == 0 {
@@ -733,7 +746,12 @@ fn worker(path: &Path, name: &str, time: Duration) {
                 s.redo()
             };
             match result {
-                Ok(_) => undos += 1,
+                Ok(_) => {
+                    undos += 1;
+                    if undos == 1 {
+                        std::fs::write(&undone, "").unwrap();
+                    }
+                }
                 Err(ApplyError::Conflict(_) | ApplyError::NothingToUndo(_)) => {
                     s.reload().unwrap();
                 }
@@ -751,6 +769,9 @@ fn worker(path: &Path, name: &str, time: Duration) {
             }
             Err(ApplyError::Conflict(_)) => {
                 conflicts += 1;
+                if conflicts == 1 {
+                    std::fs::write(&clashed, "").unwrap();
+                }
                 s.reload().unwrap();
             }
             Err(e) => panic!("{name}: {e}"),
@@ -794,11 +815,20 @@ fn a_waiting_writer_gets_its_turn() {
     }
     std::fs::write(path.with_extension("stop"), "").unwrap();
     assert!(child.wait().unwrap().success());
-    // Its turn comes after one 20 ms read; a second is far more than that and far less than the
-    // 5 s after which a writer gives up.
-    let longest = waits.iter().max().unwrap();
+    // With the turn file a wait lasts at most one 20 ms read (2 to 25 ms measured); without it
+    // the reader keeps taking the lock back and the waits run to hundreds of ms. A median under
+    // 100 ms, five reads, tells the two apart while a stall in one wait cannot fail the test;
+    // the longest wait only has to stay well inside the 5 s after which a writer gives up.
+    let mut sorted = waits.clone();
+    sorted.sort();
+    let median = sorted[sorted.len() / 2];
     assert!(
-        *longest < Duration::from_secs(1),
+        median < Duration::from_millis(100),
+        "the median wait for the lock was {median:?}: {waits:?}"
+    );
+    let longest = sorted[sorted.len() - 1];
+    assert!(
+        longest < LOCK_TIMEOUT / 2,
         "waited {longest:?} for the lock: {waits:?}"
     );
 }
@@ -930,10 +960,11 @@ struct Stress {
     stale: Vec<String>,
 }
 
-/// Two worker processes edit one file for `secs` seconds; `extra` goes to both. Checks the log
-/// and the file, then compares each worker's own reading with the state just before its change
-/// was applied. That reading does not come from the session, so a wrong or missing `pre` in an
-/// operation shows up here (#50).
+/// Two worker processes edit one file for `secs` seconds, or longer until one has undone something
+/// and one has clashed (see `worker`); `extra` goes to both. Checks the log and the file, then
+/// compares each worker's own reading with the state just before its change was applied. That
+/// reading does not come from the session, so a wrong or missing `pre` in an operation shows up
+/// here (#50).
 fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
     let dir = Scratch::new(name);
     let path = dir.example();

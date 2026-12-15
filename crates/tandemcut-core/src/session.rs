@@ -84,7 +84,7 @@ pub enum ApplyError {
     /// `undo` or `redo` found nothing it can take back.
     #[error("{0}")]
     NothingToUndo(String),
-    #[error("another editor held the project lock for more than {} s", LOCK_TIMEOUT.as_secs())]
+    #[error("another editor held the project for more than {} s", LOCK_TIMEOUT.as_secs())]
     LockTimeout,
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -812,8 +812,10 @@ impl Session {
     /// the lock, so a writer that lets go of the lock cannot take it straight back past them. OS
     /// locks are not handed to waiters in order, and a writer that writes and then reads back
     /// takes the lock again within microseconds, so without the queue a waiting writer could
-    /// miss its turn for seconds under load and give up (#115). An older tandemcut that takes the
-    /// lock directly is still kept out by the lock itself; it only skips the queue.
+    /// miss its turn for seconds under load and give up (#115). With three or more writers, the
+    /// ones waiting for the turn are not served in order either; that is fine, since the writer
+    /// that just let go no longer has a head start. An older tandemcut that takes the lock
+    /// directly is still kept out by the lock itself; it only skips the queue.
     fn lock(&self) -> Result<File, ApplyError> {
         let open = |path: PathBuf| {
             OpenOptions::new()
