@@ -676,6 +676,9 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
 /// render would show them: what [`crate::still`] is made of. Each is found by a seek to the
 /// source frame showing at its time, where [`decode`] reads on from the last one; both take the
 /// last frame that starts by that time.
+///
+/// The seeks decode on VideoToolbox where the render does: software and VideoToolbox can give a
+/// 10-bit source different pictures, and the frame must be the render's (#100).
 pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFrame>>, Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
