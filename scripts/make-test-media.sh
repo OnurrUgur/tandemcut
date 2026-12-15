@@ -49,6 +49,12 @@
 #   video-damaged.mp4  H.264 320x240, 25 fps, 4 s, no audio, a keyframe each second, no B-frames,
 #                      with 256 bytes about 60% into the stream written over: frames from about
 #                      2.4 s are damaged, the rest decode whole
+#   demo-clip-1.mp4    H.264 360x640 (vertical, as a phone films), 30 fps, 18 s, with AAC stereo
+#                      48 kHz, a 330 Hz tone: one of Demo 2's three clips (#125)
+#   demo-clip-2.mp4    demo-clip-1.mp4 with SMPTE bars and a 440 Hz tone
+#   demo-clip-3.mp4    demo-clip-1.mp4 with testsrc and a 550 Hz tone
+#   demo-music.m4a     AAC stereo 48 kHz, 50 s, a 220 Hz tone that swells twice a second: Demo 2's
+#                      music
 #
 # Any FFmpeg 6 or newer works, Homebrew's included: these files are only test input.
 set -eu
@@ -143,3 +149,20 @@ dd if="$OUT/damage.bin" of="$OUT/video-damaged.h264" bs=1 seek=$((SIZE * 3 / 5))
     2>/dev/null
 ff -framerate 25 -i "$OUT/video-damaged.h264" -c copy "$OUT/video-damaged.mp4"
 rm "$OUT/damage.bin" "$OUT/video-damaged.h264"
+
+# Demo 2's media (#125): three vertical phone-like clips and a music file, longer than the
+# 45-second edit so that the agent trims them.
+ff -f lavfi -i "testsrc2=size=360x640:rate=30:duration=18" \
+    -f lavfi -i "sine=frequency=330:sample_rate=48000:duration=18" \
+    -map 0:v -map 1:a -ac 2 -c:v libx264 -crf 32 -pix_fmt yuv420p -c:a aac -b:a 64k -shortest \
+    -movflags +faststart "$OUT/demo-clip-1.mp4"
+ff -f lavfi -i "smptebars=size=360x640:rate=30:duration=18" \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=18" \
+    -map 0:v -map 1:a -ac 2 -c:v libx264 -crf 32 -pix_fmt yuv420p -c:a aac -b:a 64k -shortest \
+    -movflags +faststart "$OUT/demo-clip-2.mp4"
+ff -f lavfi -i "testsrc=size=360x640:rate=30:duration=18" \
+    -f lavfi -i "sine=frequency=550:sample_rate=48000:duration=18" \
+    -map 0:v -map 1:a -ac 2 -c:v libx264 -crf 32 -pix_fmt yuv420p -c:a aac -b:a 64k -shortest \
+    -movflags +faststart "$OUT/demo-clip-3.mp4"
+ff -f lavfi -i "aevalsrc=0.2*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*2*t)):s=48000:d=50" -ac 2 \
+    -c:a aac -b:a 64k "$OUT/demo-music.m4a"
