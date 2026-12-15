@@ -25,7 +25,7 @@ pub use encode::{EncodeOptions, Mp4Writer};
 /// The FFmpeg bindings, for the rest of this crate and for spikes. Other crates use this
 /// crate's own API, not FFmpeg directly.
 pub use ffmpeg_next as ffmpeg;
-pub use frame::{Framer, Framing, Yuv};
+pub use frame::{Framer, Framing, Placement, Yuv};
 pub use jpeg::encode_jpeg;
 pub use preview::{
     IN_USE, KEY_INTERVAL, LONGEST_SIDE, MOST_BYTES, MOST_GAP_WORK, Preview, PreviewCopy, Pruned,

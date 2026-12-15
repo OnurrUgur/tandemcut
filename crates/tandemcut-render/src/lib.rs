@@ -4,6 +4,7 @@
 
 pub mod audio;
 mod captions;
+mod compose;
 pub mod jobs;
 mod render;
 mod still;
