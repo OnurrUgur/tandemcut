@@ -17,6 +17,7 @@ use tandemcut_core::{
     Actor, ApplyError, Issue, Op, Preset, Project, Record, Session, TrackKind, srt,
 };
 
+use crate::transcribe_job::Progress;
 use tandemcut_core::log::EXTERNAL_EDIT;
 use tandemcut_core::time::{format_time, parse_time};
 
@@ -414,8 +415,16 @@ fn transcribe(
     path: &Path,
     opts: &EditOpts,
 ) -> Result<ExitCode, Failure> {
-    transcribe_with(path, opts, |project| {
-        crate::transcribe::plan(cmd, project, path)
+    let Some(id) = cmd.job.clone() else {
+        let progress = Progress::Terminal;
+        return transcribe_with(path, opts, &progress, |project| {
+            crate::transcribe::plan(cmd, project, path, &progress)
+        });
+    };
+    crate::transcribe_job::run(&id, path, opts, |progress| {
+        transcribe_with(path, opts, progress, |project| {
+            crate::transcribe::plan(cmd, project, path, progress)
+        })
     })
 }
 
@@ -426,6 +435,7 @@ fn transcribe(
 pub(crate) fn transcribe_with(
     path: &Path,
     opts: &EditOpts,
+    progress: &Progress,
     plan: impl FnOnce(&Project) -> Result<crate::transcribe::Transcription>,
 ) -> Result<ExitCode, Failure> {
     let read = open_session(path)?.project().clone();
@@ -433,9 +443,11 @@ pub(crate) fn transcribe_with(
         Ok(model) => Failure::Model(model),
         Err(e) => Failure::input(e),
     })?;
+    progress.writing();
     let session = open_session(path)?;
     let taken = session.taken_ids().map_err(Failure::apply)?;
     let plan = transcription.into_plan(&taken);
+    progress.summary((plan.describe)(&[]));
     let project = session.project().clone();
     let base = opts.base.unwrap_or(read.rev);
     finish(session, &project, plan, base, opts)

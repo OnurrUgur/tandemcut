@@ -25,6 +25,7 @@ use tandemcut_whisper::models::{self, CheckedModel, Curl, Purpose};
 
 use crate::edit::Plan;
 use crate::models as models_cli;
+use crate::transcribe_job::Progress;
 
 /// Seconds of source in one chunk, and how much neighbouring chunks overlap.
 const CHUNK: f64 = 600.0;
@@ -55,6 +56,10 @@ pub struct TranscribeCmd {
     /// The subtitle track to write to. Default: the only subtitle track, or a new one.
     #[arg(long)]
     pub into: Option<String>,
+    /// Run as transcription job ID, writing its progress and result into the job's record: the
+    /// background process that the MCP server's transcribe tool starts.
+    #[arg(long, hide = true, value_name = "ID")]
+    pub job: Option<String>,
 }
 
 /// Turns 16 kHz mono samples into words, times in seconds from the first sample.
@@ -66,6 +71,9 @@ pub(crate) trait Recognize {
 struct Whisper {
     engine: Engine,
     label: String,
+    /// Which clip this is, and of how many.
+    place: (usize, usize),
+    progress: Progress,
     /// The languages whisper.cpp used, in the order first heard.
     heard: Vec<String>,
 }
@@ -77,18 +85,16 @@ impl Recognize for Whisper {
             ..engine::Options::default()
         };
         let label = self.label.clone();
+        let place = self.place;
+        let progress = self.progress.clone();
         let mut shown = -1i64;
         let transcript = self
             .engine
             .transcribe(samples, SAMPLE_RATE, &options, move |done| {
-                let percent = (done * 100.0) as i64;
-                if percent > shown {
-                    shown = percent;
-                    eprint!("\r  {label}: {percent:>3}%");
-                }
+                progress.recognizing(&label, place, done, &mut shown);
             })
             .map_err(|e| anyhow!(e))?;
-        eprintln!();
+        self.progress.recognized();
         if let Some(language) = transcript.language
             && !self.heard.contains(&language)
         {
@@ -140,32 +146,31 @@ fn model_failure(e: models::Error, downloading: bool, name: &str) -> anyhow::Err
 }
 
 /// Downloads the speech and VAD models on first use and loads them.
-fn load_whisper(speech: &models::Model) -> Result<Whisper> {
+fn load_whisper(speech: &models::Model, progress: &Progress) -> Result<Whisper> {
     let vad = models::find(VAD)?;
     let dir = models::models_dir().ok_or(models::Error::NoCacheFolder)?;
     let fetch = |m: &models::Model| -> Result<CheckedModel> {
         let downloading = models::path_in(&dir, m).is_none();
         if downloading {
-            eprintln!(
-                "Downloading the {} model ({} MB) from {}",
-                m.name,
-                models_cli::megabytes(m),
-                m.url()
-            );
+            progress.download_starts(m);
         }
         let mut shown = 0;
         let checked = models::ensure(&dir, m, &Curl::default(), &mut |bytes| {
-            shown = models_cli::report(m, bytes, shown);
+            progress.downloaded(m, bytes, &mut shown);
         });
         if downloading {
-            eprintln!();
+            progress.download_ends();
         }
         checked.map_err(|e| model_failure(e, downloading, m.name))
     };
-    let engine = Engine::load(&fetch(speech)?, &fetch(vad)?).map_err(|e| anyhow!(e))?;
+    let (speech, vad) = (fetch(speech)?, fetch(vad)?);
+    progress.loading();
+    let engine = Engine::load(&speech, &vad).map_err(|e| anyhow!(e))?;
     Ok(Whisper {
         engine,
         label: String::new(),
+        place: (1, 1),
+        progress: progress.clone(),
         heard: Vec::new(),
     })
 }
@@ -176,11 +181,15 @@ pub(crate) fn plan(
     cmd: TranscribeCmd,
     project: &Project,
     project_path: &Path,
+    progress: &Progress,
 ) -> Result<Transcription> {
     let checked = check(&cmd, project, project_path)?;
-    let mut whisper = load_whisper(checked.model)?;
+    let mut whisper = load_whisper(checked.model, progress)?;
+    let clips: Vec<&str> = checked.targets.iter().map(|t| t.clip.id.as_str()).collect();
     let mut transcription = run(&checked, project, CHUNK, &mut |clip, samples, language| {
         whisper.label = clip.to_owned();
+        let n = clips.iter().position(|c| *c == clip).map_or(1, |i| i + 1);
+        whisper.place = (n, clips.len());
         whisper.recognize(samples, language)
     })?;
     if checked.language.is_none() {
@@ -840,6 +849,7 @@ mod tests {
             language: "auto".into(),
             model: "small".into(),
             into: into.map(Into::into),
+            job: None,
         }
     }
 
@@ -1268,9 +1278,12 @@ mod tests {
             json: false,
             dry_run: false,
         };
-        let applied = crate::edit::transcribe_with(&path, &opts, |read| {
-            transcribe(read, &path, &cmd(Some("c_new"), None, None), HELLO)
-        });
+        let applied = crate::edit::transcribe_with(
+            &path,
+            &opts,
+            &crate::transcribe_job::Progress::Terminal,
+            |read| transcribe(read, &path, &cmd(Some("c_new"), None, None), HELLO),
+        );
         assert!(applied.is_ok(), "the change applies");
         let read = tandemcut_core::read_file(&path).unwrap();
         let captions: Vec<(&str, f64)> = read.tracks[1]
@@ -1337,9 +1350,12 @@ mod tests {
             dry_run: false,
         };
         let run = || {
-            crate::edit::transcribe_with(&path, &opts, |read| {
-                transcribe(read, &path, &cmd(Some("c_1"), None, None), HELLO)
-            })
+            crate::edit::transcribe_with(
+                &path,
+                &opts,
+                &crate::transcribe_job::Progress::Terminal,
+                |read| transcribe(read, &path, &cmd(Some("c_1"), None, None), HELLO),
+            )
             .is_ok()
         };
         let captions = || -> Vec<String> {

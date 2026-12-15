@@ -42,6 +42,7 @@ async fn connect(dir: &Path) -> Client {
         dir: dir.to_owned(),
         project: None,
         actor: None,
+        program: None,
     });
     tokio::spawn(async move {
         if let Ok(running) = server.serve(server_io).await {
@@ -136,6 +137,8 @@ async fn lists_every_edit_and_read_tool_with_a_schema() {
         "preview_frame",
         "contact_sheet",
         "add_media",
+        "transcribe",
+        "transcribe_status",
     ] {
         assert!(names.contains(&read), "{read} is missing");
     }
@@ -1249,4 +1252,96 @@ async fn adds_media_as_assets_and_clips_in_one_change() {
         );
         assert!(text(&result).contains(words), "{args}: {}", text(&result));
     }
+}
+
+#[tokio::test]
+async fn transcribe_checks_its_arguments_and_needs_the_tandemcut_program() {
+    let scratch = Scratch::new("transcribe-args");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    for (args, code, words) in [
+        (json!({}), "BAD_INPUT", "give clip"),
+        (
+            json!({"clip": "c_1", "track": "t_1"}),
+            "BAD_INPUT",
+            "give clip",
+        ),
+        // A server made without the program (this test's) cannot start one.
+        (json!({"clip": "c_1"}), "UNAVAILABLE", "tandemcut mcp"),
+    ] {
+        let result = call(&client, "transcribe", args.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{args}");
+        assert_eq!(data(&result)["error"]["code"], code, "{args}");
+        assert!(text(&result).contains(words), "{args}: {}", text(&result));
+    }
+    let result = call(&client, "transcribe_status", json!({})).await;
+    assert_eq!(data(&result)["error"]["code"], "NOT_FOUND");
+    assert!(
+        text(&result).contains("no transcribe jobs"),
+        "{}",
+        text(&result)
+    );
+    let result = call(&client, "transcribe_status", json!({"job": "../x"})).await;
+    assert_eq!(data(&result)["error"]["code"], "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn transcribe_status_shows_a_job_running_done_or_failed() {
+    use tandemcut_core::transcribe_job::{TranscribeJob, TranscribeJobs};
+
+    let scratch = Scratch::new("transcribe-status");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let project = scratch.path("film.tandem.json");
+    let jobs = TranscribeJobs::of(&project);
+
+    // Running: this test holds the job's lock, as its process would.
+    let hold = jobs.hold("x1").unwrap();
+    let mut running = TranscribeJob::started("x1", &project);
+    running.step = "downloading the small model (190 MB)".into();
+    running.percent = Some(40.0);
+    jobs.write(&running).unwrap();
+    let status = ok(&client, "transcribe_status", json!({"job": "x1"})).await;
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["percent"], 40.0);
+    let result = call(&client, "transcribe_status", json!({})).await;
+    assert!(
+        text(&result).contains("downloading the small model (190 MB), 40%"),
+        "{}",
+        text(&result)
+    );
+
+    let mut done = running.clone();
+    done.end(
+        json!({"ok": true, "rev": 9, "changed": true, "created_ids": ["t_subs"],
+        "warnings": [], "summary": "Transcribed c_1: 12 words into captions on t_subs"}),
+    );
+    jobs.write(&done).unwrap();
+    drop(hold);
+    let result = call(&client, "transcribe_status", json!({"job": "x1"})).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert!(
+        text(&result).contains("Transcribed c_1: 12 words into captions on t_subs (rev 9)"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(data(&result)["created_ids"], json!(["t_subs"]));
+
+    let mut failed = TranscribeJob::started("x2", &project);
+    failed.end(json!({"ok": false, "error": {"code": "MODEL_CHANGED", "message": "the downloaded file changed"}}));
+    jobs.write(&failed).unwrap();
+    let result = call(&client, "transcribe_status", json!({})).await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(data(&result)["error"]["code"], "MODEL_CHANGED");
+    assert_eq!(data(&result)["error"]["job"], "x2");
+    assert!(
+        text(&result).contains("nothing was changed"),
+        "{}",
+        text(&result)
+    );
+
+    // A record whose process is gone, with no lock held, was killed.
+    jobs.write(&TranscribeJob::started("x3", &project)).unwrap();
+    let result = call(&client, "transcribe_status", json!({"job": "x3"})).await;
+    assert_eq!(data(&result)["error"]["code"], "KILLED");
 }

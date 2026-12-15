@@ -14,6 +14,7 @@ pub mod session;
 pub mod srt;
 pub mod summary;
 pub mod time;
+pub mod transcribe_job;
 pub mod transcript;
 pub mod validate;
 

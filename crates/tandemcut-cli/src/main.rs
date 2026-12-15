@@ -17,6 +17,7 @@ mod models;
 mod render;
 mod summary;
 mod transcribe;
+mod transcribe_job;
 
 use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
 
@@ -271,6 +272,7 @@ fn mcp(project: Option<PathBuf>) -> Result<ExitCode> {
         dir,
         project,
         actor,
+        program: std::env::current_exe().ok(),
     })?;
     Ok(ExitCode::SUCCESS)
 }

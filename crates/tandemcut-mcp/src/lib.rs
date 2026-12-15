@@ -10,7 +10,9 @@
 //! `structuredContent` (`{"ok": true, ...}` or `{"ok": false, "error": {"code", "message", ...}}`).
 //! `add_media` probes files and adds them through the same planner as `tandemcut add`
 //! (`tandemcut_core::adding`). `preview_frame` and `contact_sheet` also return a JPEG, at most
-//! [`MAX_PICTURE_WIDTH`] wide, as an image the agent sees inline.
+//! [`MAX_PICTURE_WIDTH`] wide, as an image the agent sees inline. `transcribe` runs
+//! `tandemcut transcribe` ([`Options::program`]) in the background as a job, since it takes
+//! minutes, and `transcribe_status` follows it (`tandemcut_core::transcribe_job`).
 
 mod base64;
 mod lines;
@@ -30,6 +32,7 @@ use tandemcut_core::adding;
 use tandemcut_core::canonical::normalize_numbers;
 use tandemcut_core::summary::summarize;
 use tandemcut_core::time::format_time;
+use tandemcut_core::transcribe_job::{self, TranscribeJob, TranscribeJobs};
 use tandemcut_core::{
     Actor, ActorFilter, Applied, ApplyError, AssetKind, Change, Conflict, Issue, LoadError, Op,
     Preset, Project, Selector, Session, history,
@@ -130,6 +133,9 @@ pub struct Options {
     pub project: Option<PathBuf>,
     /// The author in the log. Default: `agent:<the client's name>`.
     pub actor: Option<Actor>,
+    /// The `tandemcut` program, which `transcribe` runs in the background. Without it the
+    /// server offers no transcriptions; `tandemcut mcp` passes itself.
+    pub program: Option<PathBuf>,
 }
 
 /// Serves the tools on stdin and stdout until the client disconnects.
@@ -198,6 +204,7 @@ impl Server {
                     dir: options.dir,
                     path: options.project,
                     actor: options.actor,
+                    program: options.program,
                     session: None,
                     seen_rev: None,
                 }),
@@ -323,6 +330,7 @@ struct State {
     dir: PathBuf,
     path: Option<PathBuf>,
     actor: Option<Actor>,
+    program: Option<PathBuf>,
     session: Option<Session>,
     /// The revision the agent last saw: read with `summary`, `get_project` or `open_project`, or
     /// reached by its own write when nothing else changed in between. The default `base`, so an
@@ -344,6 +352,8 @@ impl State {
             "preview_frame" => self.preview_frame(&args),
             "contact_sheet" => self.contact_sheet(&args),
             "add_media" => self.add_media(&args, client),
+            "transcribe" => self.transcribe(&args, client),
+            "transcribe_status" => self.transcribe_status(&args),
             "history" => self.history(&args, client),
             "undo" => self.undo(&args, client),
             "redo" => {
@@ -736,6 +746,86 @@ impl State {
         Ok(self
             .apply(planned.ops, base, client)?
             .with("assets", json!(assets)))
+    }
+
+    /// Starts `tandemcut transcribe` in the background as a job, in this connection's session
+    /// and under its author, and returns once it is past its checks (or has ended), at most
+    /// [`TRANSCRIBE_START_WAIT`] later.
+    fn transcribe(&mut self, args: &Args, client: Option<&str>) -> Outcome {
+        let base = args.base()?;
+        let target = match (args.string("clip")?, args.string("track")?) {
+            (Some(clip), None) => vec!["--clip".to_owned(), clip],
+            (None, Some(track)) => vec!["--track".to_owned(), track, "--all".to_owned()],
+            _ => {
+                return Err(Failure::bad_input(
+                    "give clip, to transcribe one clip, or track, for every clip with sound on it",
+                ));
+            }
+        };
+        let Some(program) = self.program.clone() else {
+            return Err(Failure::new(
+                "UNAVAILABLE",
+                "this server cannot run transcriptions: start it with `tandemcut mcp`",
+            ));
+        };
+        let seen = self.seen_rev;
+        let actor = self.actor.clone().unwrap_or_else(|| client_actor(client));
+        let session = self.session(client)?;
+        let path = std::path::absolute(session.path())
+            .map_err(|e| Failure::new("ERROR", format!("cannot find the project file: {e}")))?;
+        let session_id = session.id().to_owned();
+        let Some(base) = base.or(seen) else {
+            return Err(Failure::new("READ_FIRST", READ_FIRST));
+        };
+        let mut command = std::process::Command::new(program);
+        command
+            .arg("transcribe")
+            .args(&target)
+            .args([
+                "--language",
+                &args.string("language")?.unwrap_or("auto".into()),
+            ])
+            .args(["--model", &args.string("model")?.unwrap_or("small".into())]);
+        if let Some(into) = args.string("into")? {
+            command.args(["--into", &into]);
+        }
+        let jobs = TranscribeJobs::of(&path);
+        let id = TranscribeJobs::new_id();
+        command
+            .args([
+                "--job",
+                &id,
+                "--json",
+                "--base",
+                &base.to_string(),
+                "--project",
+            ])
+            .arg(&path)
+            .env("TANDEMCUT_ACTOR", actor.to_string())
+            .env("TANDEMCUT_SESSION", session_id);
+        let child = start_job(command, &jobs, &id)?;
+        let job = started(&jobs, &id, child)?;
+        let reply = job_reply(job)?;
+        Ok(reply)
+    }
+
+    /// Where a transcribe job is.
+    fn transcribe_status(&mut self, args: &Args) -> Outcome {
+        let path = std::path::absolute(self.path()?)
+            .map_err(|e| Failure::new("ERROR", format!("cannot find the project file: {e}")))?;
+        let jobs = TranscribeJobs::of(&path);
+        let job = match args.string("job")? {
+            Some(id) => jobs
+                .read(&id)
+                .map_err(|e| Failure::new("NOT_FOUND", e.to_string()))?,
+            None => jobs.list().pop().ok_or_else(|| {
+                Failure::new(
+                    "NOT_FOUND",
+                    "this project has no transcribe jobs; start one with transcribe",
+                )
+            })?,
+        };
+        job_reply(job)
     }
 
     /// A media file inside the server's folder, as `open_project` allows: the agent reaches no
@@ -1157,6 +1247,142 @@ fn client_actor(client: Option<&str>) -> Actor {
 }
 
 /// The probe's kind as the project's.
+/// How long `transcribe` waits for its job to get past its checks: long enough that a wrong clip
+/// or language comes back as the tool's own error.
+const TRANSCRIBE_START_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Starts job `id`'s process: its output goes to the job's `.transcribe.out`, it runs in a
+/// process group of its own, and a thread waits for it so it leaves no zombie behind.
+fn start_job(
+    mut command: std::process::Command,
+    jobs: &TranscribeJobs,
+    id: &str,
+) -> Result<std::process::Child, Failure> {
+    let cannot =
+        |e: std::io::Error| Failure::new("ERROR", format!("cannot start the transcription: {e}"));
+    std::fs::create_dir_all(jobs.dir()).map_err(cannot)?;
+    let output = std::fs::File::create(jobs.output(id)).map_err(cannot)?;
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(output)
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command.spawn().map_err(cannot)
+}
+
+/// Waits up to [`TRANSCRIBE_START_WAIT`] for job `id` to get past its checks or end, and returns
+/// its record as it stands then. The process is waited for on a thread of its own: it outlives
+/// this call.
+fn started(
+    jobs: &TranscribeJobs,
+    id: &str,
+    mut child: std::process::Child,
+) -> Result<TranscribeJob, Failure> {
+    let deadline = std::time::Instant::now() + TRANSCRIBE_START_WAIT;
+    let job = loop {
+        let exited = child.try_wait().ok().flatten();
+        if let Ok(job) = jobs.read(id)
+            && (job.ended() || job.step != transcribe_job::CHECKING || exited.is_some())
+        {
+            break job;
+        }
+        if let Some(status) = exited {
+            // It ended before it wrote a record: its result, if it printed one, says why.
+            let printed = std::fs::read_to_string(jobs.output(id))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let _ = std::fs::remove_file(jobs.output(id));
+            return Err(match printed {
+                Some(outcome) => outcome_failure(id, &outcome),
+                None => Failure::new(
+                    "ERROR",
+                    format!("the transcription stopped before it started ({status})"),
+                ),
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            // Slow to start: it writes its record as soon as it runs.
+            break jobs.read(id).unwrap_or_else(|_| {
+                let mut job = TranscribeJob::started(id, Path::new(""));
+                job.pid = child.id();
+                job
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(job)
+}
+
+/// The reply for a transcribe job: where it is while it runs, its result when done, and a tool
+/// error when it failed.
+fn job_reply(job: TranscribeJob) -> Outcome {
+    let id = job.id.clone();
+    match job.state {
+        transcribe_job::State::Running => {
+            let percent = job
+                .percent
+                .map(|p| format!(", {p:.0}%"))
+                .unwrap_or_default();
+            Ok(Reply::new(format!(
+                "Transcribe job {id} is running: {}{percent}. Follow it with transcribe_status \
+                 {{\"job\": \"{id}\"}}; it takes minutes, more the first time, while the models \
+                 download.",
+                job.step
+            ))
+            .with("job", json!(id))
+            .with("state", json!("running"))
+            .with("step", json!(job.step))
+            .with("percent", json!(job.percent)))
+        }
+        transcribe_job::State::Done => {
+            let outcome = job.outcome.unwrap_or_default();
+            let rev = outcome["rev"].as_u64().unwrap_or_default();
+            let summary = outcome["summary"].as_str().unwrap_or("Transcribed");
+            let mut reply = Reply::new(format!(
+                "Job {id} is done. {summary} (rev {rev}). Read the project again before your next \
+                 edit."
+            ))
+            .with("job", json!(id))
+            .with("state", json!("done"));
+            for key in ["rev", "changed", "created_ids", "summary", "warnings"] {
+                if let Some(value) = outcome.get(key) {
+                    reply = reply.with(key, value.clone());
+                }
+            }
+            Ok(reply)
+        }
+        transcribe_job::State::Failed => {
+            Err(outcome_failure(&id, &job.outcome.unwrap_or_default()))
+        }
+    }
+}
+
+/// The tool error for job `id` that failed with `outcome`, the command's `--json` result: its
+/// error as it is, with the job's ID added.
+fn outcome_failure(id: &str, outcome: &Value) -> Failure {
+    let mut error = match &outcome["error"] {
+        Value::Object(error) => error.clone(),
+        _ => Map::from_iter([
+            ("code".to_owned(), json!("ERROR")),
+            ("message".to_owned(), json!("the transcription failed")),
+        ]),
+    };
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the transcription failed")
+        .to_owned();
+    error.insert("job".to_owned(), json!(id));
+    Failure {
+        text: format!("Transcribe job {id} failed, and nothing was changed: {message}"),
+        error: Value::Object(error),
+    }
+}
+
 /// `path` with `.`, `..` and links resolved: the nearest part of it that exists is resolved on
 /// disk, through links, and the rest, which cannot be a link, by its names alone.
 fn resolved(path: &Path) -> PathBuf {

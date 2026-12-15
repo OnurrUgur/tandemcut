@@ -1,6 +1,6 @@
 [package]
 name = "tandemcut-mcp"
-description = "The MCP server (library, started by tandemcut mcp): every tandemcut-core operation as a tool, plus summary, history, undo and pictures of the edit."
+description = "The MCP server (library, started by tandemcut mcp): every tandemcut-core operation as a tool, plus summary, history, undo, pictures of the edit and transcription jobs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

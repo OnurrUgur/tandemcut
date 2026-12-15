@@ -209,3 +209,201 @@ fn a_real_clip_gets_captions_inside_its_range() {
         assert!(!c["text"].as_str().unwrap().trim().is_empty(), "{c}");
     }
 }
+
+/// Runs `tandemcut transcribe --job <id> --json` as the MCP server starts it, its output sent to
+/// the job's `.transcribe.out`, and returns its exit code and the job's record.
+fn run_job(dir: &std::path::Path, id: &str, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let jobs = dir.join(".p.tandem.jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let out = std::fs::File::create(jobs.join(format!("{id}.transcribe.out"))).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_tandemcut"))
+        .args(["transcribe", "--job", id, "--json"])
+        .args(args)
+        .current_dir(dir)
+        .env("TANDEMCUT_CACHE_DIR", dir.join("cache"))
+        .stdout(out)
+        .status()
+        .unwrap();
+    let record = std::fs::read_to_string(jobs.join(format!("{id}.transcribe.json"))).unwrap();
+    (status.code(), serde_json::from_str(&record).unwrap())
+}
+
+#[test]
+fn a_job_ends_its_record_with_the_commands_result() {
+    let Some(dir) = project_folder("job", true) else {
+        return;
+    };
+    let (code, job) = run_job(&dir, "x1", &["--clip", "c_9"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["outcome"]["error"]["code"], "BAD_INPUT", "{job}");
+    assert!(
+        job["outcome"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("c_9"),
+        "{job}"
+    );
+    assert!(job["ended_at"].is_string(), "{job}");
+    assert_eq!(job["project"], dir.join("p.tandem.json").to_str().unwrap());
+
+    let models = dir.join("cache").join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("ggml-small-q5_1.bin"), b"cut short").unwrap();
+    let (code, job) = run_job(&dir, "x2", &["--clip", "c_1"]);
+    assert_eq!(code, Some(2));
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["outcome"]["error"]["code"], "MODEL_CHANGED", "{job}");
+    assert!(nothing_changed(&dir), "a failed job changes nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The project still has only the track `project_folder` gave it: no captions were written.
+fn nothing_changed(dir: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(dir.join("p.tandem.json")).unwrap();
+    let project: serde_json::Value = serde_json::from_str(&text).unwrap();
+    project["tracks"].as_array().unwrap().len() == 1
+}
+
+#[test]
+fn a_job_needs_json_output() {
+    let Some(dir) = project_folder("job-json", false) else {
+        return;
+    };
+    let out = transcribe_in(&dir, &["--clip", "c_1", "--job", "x1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("give --json"), "{}", stderr(&out));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tandemcut mcp` in `dir`, with an empty model cache there, after `initialize`: sends one
+/// `tools/call` per call and returns its result.
+struct Mcp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    next: u64,
+}
+
+impl Mcp {
+    fn start(dir: &std::path::Path) -> Mcp {
+        use std::io::BufRead;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tandemcut"))
+            .arg("mcp")
+            .current_dir(dir)
+            .env("TANDEMCUT_CACHE_DIR", dir.join("cache"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut mcp = Mcp {
+            child,
+            stdin,
+            lines,
+            next: 1,
+        };
+        mcp.request(
+            "initialize",
+            serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "someone", "version": "1"}}),
+        );
+        mcp.send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        mcp
+    }
+
+    fn send(&mut self, message: serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{message}").unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        loop {
+            let line = self.lines.next().unwrap().unwrap();
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == id {
+                return message["result"].clone();
+            }
+        }
+    }
+
+    fn call(&mut self, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        self.request(
+            "tools/call",
+            serde_json::json!({"name": tool, "arguments": args}),
+        )
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn transcribe_over_mcp_runs_the_command_as_a_job_and_reports_its_failure() {
+    let Some(dir) = project_folder("mcp", true) else {
+        return;
+    };
+    let mut mcp = Mcp::start(&dir);
+    // Before a read there is no base to check the captions against.
+    let result = mcp.call("transcribe", serde_json::json!({"clip": "c_1"}));
+    assert_eq!(
+        result["structuredContent"]["error"]["code"], "READ_FIRST",
+        "{result}"
+    );
+    let rev = mcp.call("summary", serde_json::json!({}))["structuredContent"]["rev"]
+        .as_u64()
+        .unwrap();
+
+    // A clip that is not there is refused by the command's own checks, before any download,
+    // and comes back as the tool's error.
+    let result = mcp.call(
+        "transcribe",
+        serde_json::json!({"clip": "c_9", "base": rev}),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["structuredContent"]["error"]["code"], "BAD_INPUT",
+        "{result}"
+    );
+    let job = result["structuredContent"]["error"]["job"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(job.starts_with('x'), "{result}");
+    assert!(nothing_downloaded(&dir), "nothing may be downloaded");
+    let status = mcp.call("transcribe_status", serde_json::json!({"job": job}));
+    assert_eq!(
+        status["structuredContent"]["error"]["code"], "BAD_INPUT",
+        "{status}"
+    );
+
+    // A damaged model fails the job the same way the command exits.
+    let models = dir.join("cache").join("models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("ggml-small-q5_1.bin"), b"cut short").unwrap();
+    let result = mcp.call("transcribe", serde_json::json!({"clip": "c_1"}));
+    assert_eq!(
+        result["structuredContent"]["error"]["code"], "MODEL_CHANGED",
+        "{result}"
+    );
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tandemcut models download small --force"),
+        "{result}"
+    );
+    assert!(nothing_changed(&dir), "a failed job changes nothing");
+    drop(mcp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
