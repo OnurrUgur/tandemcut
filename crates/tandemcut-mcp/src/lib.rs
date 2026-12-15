@@ -16,16 +16,19 @@
 
 mod base64;
 mod lines;
+mod render;
 mod tools;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CancelTaskParams, CreateTaskResult, GetTaskParams,
+    GetTaskResult, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+    ServerConfig, Tool, UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer};
+use rmcp::task_manager::{TaskManager, TaskOptions};
 use rmcp::{ErrorData, ServerHandler, ServiceExt};
 use serde_json::{Map, Value, json};
 use tandemcut_core::adding;
@@ -121,7 +124,8 @@ edit fails with CONFLICT and shows their change: read the project again and deci
 than redoing your edit over theirs. A locked track belongs to the person; ask before unlocking \
 it. Use `apply_batch` for several edits that belong together, so they undo as one. Your changes \
 are logged under your name: `undo {}` takes back your newest change, and `undo {\"session\": \
-\"this\"}` everything you did.";
+\"this\"}` everything you did. Check the edit with `preview_frame` or `contact_sheet` before you \
+render; `render_start` renders in the background and `render_status` follows it.";
 
 /// Where the server finds its project and who it says made the changes.
 #[derive(Debug, Clone)]
@@ -197,6 +201,8 @@ pub struct Server {
 struct Inner {
     tools: Vec<Tool>,
     state: Mutex<State>,
+    /// The connection's MCP tasks: `render` for a client that declared the tasks extension.
+    tasks: TaskManager,
 }
 
 impl Server {
@@ -213,6 +219,7 @@ impl Server {
                     session: None,
                     seen_rev: None,
                 }),
+                tasks: TaskManager::new(),
             }),
         }
     }
@@ -220,9 +227,14 @@ impl Server {
 
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("tandemcut", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
+        .with_server_info(Implementation::new("tandemcut", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 
     async fn list_tools(
@@ -248,6 +260,12 @@ impl ServerHandler for Server {
         let args = request.arguments.unwrap_or_default();
         let client = context.client_info().map(|info| info.name);
         let inner = Arc::clone(&self.inner);
+        let with_tasks = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        if name == "render" && with_tasks {
+            return self.render_task(args, context).await;
+        }
         // Edits take the file lock and may wait for it, so they run off the async thread.
         let result = tokio::task::spawn_blocking(move || {
             let mut state = inner
@@ -258,26 +276,80 @@ impl ServerHandler for Server {
         })
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(match result {
-            Ok(reply) => {
-                let mut content = vec![ContentBlock::text(reply.text)];
-                if let Some(jpeg) = &reply.jpeg {
-                    content.push(ContentBlock::image(base64::encode(jpeg), "image/jpeg"));
-                }
-                let mut result = CallToolResult::success(content);
-                let mut data = Map::new();
-                data.insert("ok".into(), json!(true));
-                data.extend(reply.data);
-                result.structured_content = Some(Value::Object(data));
-                result
-            }
-            Err(failure) => {
-                let mut result = CallToolResult::error(vec![ContentBlock::text(failure.text)]);
-                result.structured_content = Some(json!({"ok": false, "error": failure.error}));
-                result
-            }
+        let jpeg = result.as_ref().ok().and_then(|reply| reply.jpeg.clone());
+        let mut result = render::tool_result(result);
+        if let Some(jpeg) = jpeg {
+            result.content.push(rmcp::model::ContentBlock::image(
+                base64::encode(&jpeg),
+                "image/jpeg",
+            ));
         }
-        .into())
+        Ok(result.into())
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        Ok(GetTaskResult::new(
+            self.inner.tasks.get_task(&request.task_id)?,
+        ))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.inner
+            .tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.inner.tasks.cancel_task(&request.task_id)
+    }
+}
+
+impl Server {
+    /// `render` for a client with MCP tasks: starts the job as `render_start` does and returns
+    /// a task that follows it to its end (#30). A render that cannot start is the tool's own
+    /// error, at once, not a task.
+    async fn render_task(
+        &self,
+        args: Map<String, Value>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let inner = Arc::clone(&self.inner);
+        let started = tokio::task::spawn_blocking(move || {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.render_start(&Args(args))
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let (job, project) = match started {
+            Ok(started) => started,
+            Err(failure) => return Ok(render::tool_result(Err(failure)).into()),
+        };
+        let status = format!("render job {} started", job.id);
+        let token = context.meta.get_progress_token();
+        let peer = context.peer.clone();
+        let options = TaskOptions::new()
+            .with_ttl_ms(render::TASK_TTL_MS)
+            .with_poll_interval_ms(1000)
+            .with_status_message(status);
+        let task = self.inner.tasks.spawn(options, move |ctx| {
+            Box::pin(render::follow(job, project, ctx, peer, token))
+        });
+        Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
     }
 }
 
@@ -360,6 +432,12 @@ impl State {
             "add_media" => self.add_media(&args, client),
             "transcribe" => self.transcribe(&args, client),
             "transcribe_status" => self.transcribe_status(&args),
+            "render" | "render_start" => {
+                let (job, _) = self.render_start(&args)?;
+                render::status_reply(&job, None)
+            }
+            "render_status" => self.render_status(&args),
+            "render_cancel" => self.render_cancel(&args),
             "history" => self.history(&args, client),
             "undo" => self.undo(&args, client),
             "redo" => {

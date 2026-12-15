@@ -299,7 +299,11 @@ fn detach(
         anyhow::Error::new(e).context("cannot start the render process")
     })?;
     let Some(job) = started(jobs, id, child)? else {
-        if !json {
+        if json {
+            // The record the job will write once it starts, so a caller learns its ID (#30).
+            let queued = jobs::queued(id, path, project, output, size(project, preset));
+            print_json(&serde_json::to_value(&queued)?);
+        } else {
             println!(
                 "Started job {id}; it has not begun rendering yet.\nFollow it: tandemcut render status {id}"
             );
