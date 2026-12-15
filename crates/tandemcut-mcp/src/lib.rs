@@ -16,7 +16,7 @@ mod base64;
 mod lines;
 mod tools;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
@@ -745,20 +745,25 @@ impl State {
             .dir
             .canonicalize()
             .map_err(|e| Failure::new("ERROR", format!("cannot read the server's folder: {e}")))?;
-        let path = self
-            .dir
-            .join(given)
-            .canonicalize()
-            .map_err(|_| Failure::new("NOT_FOUND", format!("{given} does not exist")))?;
-        if !path.starts_with(&dir) || !path.is_file() {
+        // Whether the path is inside the folder is settled before whether it exists, so the
+        // answer for a path outside is the same either way and says nothing about the disk.
+        let path = resolved(&dir.join(given));
+        if !path.starts_with(&dir) {
             return Err(Failure::bad_input(format!(
-                "{given:?} is not a file inside the folder the server runs in ({})",
+                "{given:?} is not inside the folder the server runs in ({})",
                 self.dir.display()
             )));
         }
-        // The path as given, not resolved through links, so the asset's path is relative to the
-        // project folder as the person sees it (a temporary folder on macOS is a link).
-        Ok(self.dir.join(given))
+        if !path.exists() {
+            return Err(Failure::new("NOT_FOUND", format!("{given} does not exist")));
+        }
+        if !path.is_file() {
+            return Err(Failure::bad_input(format!("{given:?} is not a file")));
+        }
+        // The folder as the person sees it, not resolved through links, so the asset's path is
+        // relative to the project folder as they know it (a temporary folder on macOS is a link).
+        let inside = path.strip_prefix(&dir).unwrap_or(&path);
+        Ok(self.dir.join(inside))
     }
 
     /// The project file as it is now, the folder its media paths start from, and which state it
@@ -1152,6 +1157,28 @@ fn client_actor(client: Option<&str>) -> Actor {
 }
 
 /// The probe's kind as the project's.
+/// `path` with `.`, `..` and links resolved: the nearest part of it that exists is resolved on
+/// disk, through links, and the rest, which cannot be a link, by its names alone.
+fn resolved(path: &Path) -> PathBuf {
+    let parts: Vec<Component> = path.components().collect();
+    for known in (0..=parts.len()).rev() {
+        let Ok(mut out) = parts[..known].iter().collect::<PathBuf>().canonicalize() else {
+            continue;
+        };
+        for part in &parts[known..] {
+            match part {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(name) => out.push(name),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        return out;
+    }
+    path.to_path_buf()
+}
+
 fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {
     match kind {
         tandemcut_media::Kind::Video => AssetKind::Video,
@@ -1396,5 +1423,51 @@ fn shown(v: &Value) -> String {
         "nothing".to_owned()
     } else {
         v.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolved;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// An empty folder of the system's temporary folder, resolved through links.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tandemcut-mcp-unit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn resolves_dots_through_parts_that_do_not_exist() {
+        let dir = scratch("dots");
+        fs::create_dir(dir.join("media")).unwrap();
+        assert_eq!(
+            resolved(&dir.join("media/gone/../clip.mp4")),
+            dir.join("media/clip.mp4")
+        );
+        assert_eq!(
+            resolved(&dir.join("media/gone/../../../x.mp4")),
+            dir.parent().unwrap().join("x.mp4")
+        );
+        assert_eq!(resolved(&dir.join("./media/.")), dir.join("media"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_a_link_to_where_it_points() {
+        let dir = scratch("link");
+        let outside = scratch("link-target");
+        std::os::unix::fs::symlink(&outside, dir.join("away")).unwrap();
+        assert_eq!(
+            resolved(&dir.join("away/none.mp4")),
+            outside.join("none.mp4")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 }

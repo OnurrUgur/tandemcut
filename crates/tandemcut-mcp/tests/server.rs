@@ -1196,14 +1196,31 @@ async fn adds_media_as_assets_and_clips_in_one_change() {
 
     for (args, code, words) in [
         (
-            json!({"files": ["../clip.mp4"]}),
+            json!({"files": ["media/none.mp4"]}),
             "NOT_FOUND",
             "does not exist",
         ),
+        (json!({"files": ["media"]}), "BAD_INPUT", "is not a file"),
+        // Outside the folder, a file that exists and one that does not get the same answer.
         (
             json!({"files": [concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]}),
             "BAD_INPUT",
-            "inside the folder",
+            "is not inside the folder",
+        ),
+        (
+            json!({"files": [concat!(env!("CARGO_MANIFEST_DIR"), "/none.mp4")]}),
+            "BAD_INPUT",
+            "is not inside the folder",
+        ),
+        (
+            json!({"files": ["../clip.mp4"]}),
+            "BAD_INPUT",
+            "is not inside the folder",
+        ),
+        (
+            json!({"files": ["media/gone/../../../clip.mp4"]}),
+            "BAD_INPUT",
+            "is not inside the folder",
         ),
         (
             json!({"files": ["media/notes.txt"]}),
