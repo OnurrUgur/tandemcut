@@ -416,12 +416,8 @@ fn transcribe(
     opts: &EditOpts,
 ) -> Result<ExitCode, Failure> {
     let Some(id) = cmd.job.clone() else {
-        // A dry run recognizes nothing, so it does not wait for another transcription.
-        let _running = if opts.dry_run {
-            None
-        } else {
-            Some(crate::transcribe_job::take(path, "")?)
-        };
+        // A dry run recognizes the speech too, loading a model, so it takes its turn as well.
+        let _running = crate::transcribe_job::take(path, "")?;
         let progress = Progress::Terminal;
         return transcribe_with(path, opts, &progress, |project| {
             crate::transcribe::plan(cmd, project, path, &progress)

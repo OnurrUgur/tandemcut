@@ -290,12 +290,14 @@ fn one_transcription_runs_per_project_at_a_time() {
             .contains("one transcription per project at a time"),
         "{job}"
     );
-    // From a terminal too; a dry run does not wait.
+    // From a terminal too, a dry run included: it loads a model as well.
     let out = transcribe_in(&dir, &["--clip", "c_9"]);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
     assert!(stderr(&out).contains("is running"), "{}", stderr(&out));
-    let out = transcribe_in(&dir, &["--clip", "c_9", "--dry-run"]);
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let out = transcribe_in(&dir, &["--clip", "c_9", "--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "TRANSCRIBE_BUSY", "{json}");
     drop(running);
     let out = transcribe_in(&dir, &["--clip", "c_9"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));

@@ -225,7 +225,7 @@ impl TranscribeJobs {
                 job.id, job.step
             ),
             _ => format!(
-                "another transcription of this project is running: {ONE}; wait for it to end"
+                "another transcription of this project is running (`tandemcut transcribe` from a terminal): {ONE}; wait for it to end"
             ),
         }
     }
