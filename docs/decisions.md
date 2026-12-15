@@ -11,7 +11,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D3 | Composition | wgpu; FFmpeg filtergraph render as Demo 1 insurance only | Accepted |
 | D4 | Text and subtitles | libass with our own bindings | Accepted |
 | D5 | Speech to text | whisper.cpp through `whisper-rs` 0.16, behind our own thin crate; `small`, DTW word times, our own VAD step | Accepted; spike passed on synthetic speech, real recordings pending |
-| D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | Accepted, spike in weeks 1–2 |
+| D6 | Desktop app and preview | Native Rust app with GPUI; same renderer for preview and export; audio clock in Rust | Accepted; spike passed, go (2026-12-15) |
 | D7 | Sync between app and agent | `rev` + content hash + operation log with preconditions | Accepted |
 | D8 | Undo of agent changes | From the operation log, works across processes | Accepted |
 | D9 | Agent interface | CLI + MCP (`rmcp`), preview frame tool, render jobs with progress | Accepted |
@@ -106,8 +106,10 @@ How preview works:
 - under 1% dropped frames over 60 seconds at 540p (and try 1080p),
 - audio and video within ±1 frame (33 ms),
 - scrub, click to correct frame on screen: p95 under 120 ms,
-- CPU under 35%, memory under 600 MB,
+- CPU under 35% (the app's own process: see the result below), memory under 600 MB,
 - cold start under 1 second.
+
+**Result (2026-12-15): go with GPUI.** The spike ([docs/spikes/preview.md](spikes/preview.md)) met every target at 540p, and 1080p behaved the same. CPU met its target only when counted for the app alone. The app's own process used 24–30% of one core at every render rate. Adding WindowServer and coreaudiod (macOS's screen and sound) gave about 44% at 30 Hz, 58% at 60 Hz and 73% at 120 Hz. By that count FFmpeg's own player, `ffplay`, used 72% for the same clip, so the all-process count is strict for any player with sound. The CPU target is therefore counted for the app's own process. The preview (#35) draws at the video's own frame rate, at most 60 Hz, not at GPUI's default 120 Hz. WindowServer's share and a zero-copy path stay as goals for #35. Onur left this call to Claude, which made it for him.
 
 **If it fails:** the same spike with **egui** (mature, draws wgpu textures directly through paint callbacks). Tauri stays a last resort.
 
