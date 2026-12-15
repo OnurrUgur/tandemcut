@@ -166,10 +166,11 @@ below, or the background color, show through the picture as it fades. A fade las
 `clip set <id> --transition fade:0.5` cross-fades it from the clip before it on its track and moves
 it, if it must, to overlap that clip by 0.5 seconds; the line it prints says where it went and any
 gap that opened after it. `--transition none` removes the cross-fade and puts the clip where the one
-before it ends. A transition lasts no longer than the clip itself and less than the clip before it,
-and a clip overlaps only the clip right before it. Over MCP, `set_clip` sets `transition_in` but
-doesn't move the clip: send `move_clip` (to where the clip before it ends, minus the duration) and
-then `set_clip`, in that order, in one `apply_batch`.
+before it ends. A transition lasts no longer than either clip, and a clip overlaps only the clip
+right before it. As the CLI overlaps the two clips by the whole transition, it also needs the
+transition to be shorter than the clip before it, which would otherwise start together with this
+one. Over MCP, `set_clip` sets `transition_in` but doesn't move the clip: send it with `move_clip`
+(to where the clip before it ends, minus the duration) in one `apply_batch`, in either order.
 
 ## Titles
 
