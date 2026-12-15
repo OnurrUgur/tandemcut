@@ -8,9 +8,10 @@
 //!
 //! Tool results stay small: a line or two of text for the model, and the same facts as
 //! `structuredContent` (`{"ok": true, ...}` or `{"ok": false, "error": {"code", "message", ...}}`).
-//! Media tools (`add_media`, `transcribe`, `preview_frame`, `contact_sheet`) come with the media
-//! and render crates.
+//! `preview_frame` and `contact_sheet` also return a JPEG, at most [`MAX_PICTURE_WIDTH`] wide, as
+//! an image the agent sees inline.
 
+mod base64;
 mod lines;
 mod tools;
 
@@ -26,10 +27,13 @@ use rmcp::{ErrorData, ServerHandler, ServiceExt};
 use serde_json::{Map, Value, json};
 use tandemcut_core::canonical::normalize_numbers;
 use tandemcut_core::summary::summarize;
+use tandemcut_core::time::format_time;
 use tandemcut_core::{
     Actor, ActorFilter, Applied, ApplyError, Change, Conflict, Issue, LoadError, Op, Preset,
     Project, Selector, Session, history,
 };
+use tandemcut_media::encode_jpeg;
+use tandemcut_render::{MOST_ON_A_SHEET, contact_sheet, size_for_width, still};
 
 pub use tools::OP_TOOLS;
 
@@ -44,6 +48,13 @@ pub const MAX_ARG_NUMBER: f64 = 1e9;
 
 /// The end of an undo conflict whose later change is not listed.
 const UNDO_LATER_FIRST: &str = "Nothing was changed. Undo the later change first, or keep both.";
+
+/// Widest picture `preview_frame` and `contact_sheet` return: Claude Code limits how much a
+/// tool's result may hold, and a frame this wide shows an edit clearly.
+pub const MAX_PICTURE_WIDTH: u32 = 960;
+
+/// Narrowest picture they return: the narrowest the render makes.
+const MIN_PICTURE_WIDTH: u32 = 16;
 
 /// What `READ_FIRST` says, for edits, undo and redo alike: every way the agent can read the
 /// project counts.
@@ -235,7 +246,11 @@ impl ServerHandler for Server {
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(match result {
             Ok(reply) => {
-                let mut result = CallToolResult::success(vec![ContentBlock::text(reply.text)]);
+                let mut content = vec![ContentBlock::text(reply.text)];
+                if let Some(jpeg) = &reply.jpeg {
+                    content.push(ContentBlock::image(base64::encode(jpeg), "image/jpeg"));
+                }
+                let mut result = CallToolResult::success(content);
                 let mut data = Map::new();
                 data.insert("ok".into(), json!(true));
                 data.extend(reply.data);
@@ -252,10 +267,12 @@ impl ServerHandler for Server {
     }
 }
 
-/// A successful tool call: text for the model and the same facts as structured content.
+/// A successful tool call: text for the model and the same facts as structured content, and a
+/// picture from the picture tools.
 struct Reply {
     text: String,
     data: Map<String, Value>,
+    jpeg: Option<Vec<u8>>,
 }
 
 impl Reply {
@@ -263,11 +280,17 @@ impl Reply {
         Reply {
             text: text.into(),
             data: Map::new(),
+            jpeg: None,
         }
     }
 
     fn with(mut self, key: &str, value: Value) -> Reply {
         self.data.insert(key.to_owned(), value);
+        self
+    }
+
+    fn picture(mut self, jpeg: Vec<u8>) -> Reply {
+        self.jpeg = Some(jpeg);
         self
     }
 }
@@ -316,6 +339,8 @@ impl State {
             "summary" => self.summary(client),
             "get_project" => self.get_project(&args, client),
             "validate" => self.validate(),
+            "preview_frame" => self.preview_frame(&args),
+            "contact_sheet" => self.contact_sheet(&args),
             "history" => self.history(&args, client),
             "undo" => self.undo(&args, client),
             "redo" => {
@@ -644,6 +669,99 @@ impl State {
             .with("issues", json!(issues)))
     }
 
+    /// The project file as it is now, the folder its media paths start from, and which state it
+    /// shows, in words. The picture tools read it as the render does, without the session:
+    /// looking changes nothing.
+    fn project_on_disk(&self) -> Result<(Project, PathBuf, String), Failure> {
+        let path = self.path()?;
+        let project = match tandemcut_core::read_file(&path) {
+            Ok(project) => project,
+            Err(LoadError::Io { source, .. }) => {
+                return Err(Failure::new(
+                    "ERROR",
+                    format!("cannot read {}: {source}", file_name(&path)),
+                ));
+            }
+            Err(e) => {
+                return Err(issues_failure(
+                    "INVALID",
+                    "the project file has problems; fix them before looking at the edit:",
+                    vec![e.to_issue()],
+                ));
+            }
+        };
+        let base = path.parent().unwrap_or(Path::new("")).to_owned();
+        // A hand edit not logged yet is in the picture, but not in `rev`: say so, as `summary`
+        // does, so the agent does not take the picture for that revision.
+        let shown = match tandemcut_core::unlogged_edit(&path, &project) {
+            Ok(Some(edit)) => format!("rev {} and a hand edit not logged yet", edit.since),
+            _ => format!("rev {}", project.rev),
+        };
+        Ok((project, base, shown))
+    }
+
+    fn preview_frame(&mut self, args: &Args) -> Outcome {
+        let at = args
+            .number("time")?
+            .ok_or_else(|| Failure::bad_input("time is required: seconds from the start"))?;
+        if at < 0.0 {
+            return Err(Failure::bad_input("time must be 0 or later"));
+        }
+        let width = args.picture_width()?;
+        let (project, base, shown) = self.project_on_disk()?;
+        let size = size_for_width(&project, width);
+        let frame = still(&project, &base, at, Some(size)).map_err(picture_failure)?;
+        let jpeg = encode_jpeg(&frame.picture).map_err(picture_failure)?;
+        let (w, h) = size;
+        let text = format!(
+            "Frame {} at {} ({shown}), {w}x{h}.",
+            frame.frame,
+            format_time(frame.time),
+        );
+        Ok(Reply::new(text)
+            .with("rev", json!(project.rev))
+            .with("frame", json!(frame.frame))
+            .with("time", json!(frame.time))
+            .with("width", json!(w))
+            .with("height", json!(h))
+            .picture(jpeg))
+    }
+
+    fn contact_sheet(&mut self, args: &Args) -> Outcome {
+        let count = args
+            .whole("n", 1, u64::from(MOST_ON_A_SHEET))?
+            .ok_or_else(|| {
+                Failure::bad_input(format!(
+                    "n is required: how many frames, 1 to {MOST_ON_A_SHEET}"
+                ))
+            })?;
+        let width = args.picture_width()?;
+        let (project, base, shown) = self.project_on_disk()?;
+        let sheet = contact_sheet(&project, &base, count, width).map_err(picture_failure)?;
+        let jpeg = encode_jpeg(&sheet.picture).map_err(picture_failure)?;
+        let (w, h) = (sheet.picture.width, sheet.picture.height);
+        let times: Vec<String> = sheet.times.iter().map(|t| format_time(*t)).collect();
+        let frames = match times.len() {
+            1 => "1 frame".to_owned(),
+            n => format!("{n} frames"),
+        };
+        let text = format!(
+            "{frames} of {shown}, {} across and {} down, {w}x{h}. Times, left to right and top \
+             to bottom: {}",
+            sheet.columns,
+            sheet.rows,
+            times.join(", ")
+        );
+        Ok(Reply::new(text)
+            .with("rev", json!(project.rev))
+            .with("times", json!(sheet.times))
+            .with("columns", json!(sheet.columns))
+            .with("rows", json!(sheet.rows))
+            .with("width", json!(w))
+            .with("height", json!(h))
+            .picture(jpeg))
+    }
+
     fn history(&mut self, args: &Args, client: Option<&str>) -> Outcome {
         let by = args.actor_filter("by")?;
         let last = match args.0.get("last") {
@@ -799,6 +917,46 @@ impl Args {
         }
     }
 
+    fn number(&self, key: &str) -> Result<Option<f64>, Failure> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                check_number(v, key)?;
+                v.as_f64()
+                    .map(Some)
+                    .ok_or_else(|| Failure::bad_input(format!("{key} must be a number")))
+            }
+        }
+    }
+
+    /// A whole number from `least` to `most`, when given.
+    fn whole(&self, key: &str, least: u64, most: u64) -> Result<Option<u32>, Failure> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (least..=most).contains(n))
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| {
+                    Failure::bad_input(format!(
+                        "{key} must be a whole number from {least} to {most}"
+                    ))
+                }),
+        }
+    }
+
+    /// `width` of a picture tool: [`MAX_PICTURE_WIDTH`] when not given.
+    fn picture_width(&self) -> Result<u32, Failure> {
+        Ok(self
+            .whole(
+                "width",
+                u64::from(MIN_PICTURE_WIDTH),
+                u64::from(MAX_PICTURE_WIDTH),
+            )?
+            .unwrap_or(MAX_PICTURE_WIDTH))
+    }
+
     fn actor_filter(&self, key: &str) -> Result<Option<ActorFilter>, Failure> {
         self.string(key)?
             .map(|s| s.parse().map_err(Failure::bad_input))
@@ -899,6 +1057,12 @@ fn client_actor(client: Option<&str>) -> Actor {
     } else {
         name
     })
+}
+
+/// A picture that could not be made: a time past the end, a media file that is missing or
+/// unreadable.
+fn picture_failure(e: tandemcut_media::Error) -> Failure {
+    Failure::new("PICTURE_FAILED", e.to_string())
 }
 
 fn file_name(path: &Path) -> String {

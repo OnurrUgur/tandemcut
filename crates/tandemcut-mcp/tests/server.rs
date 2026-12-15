@@ -133,6 +133,8 @@ async fn lists_every_edit_and_read_tool_with_a_schema() {
         "history",
         "undo",
         "redo",
+        "preview_frame",
+        "contact_sheet",
     ] {
         assert!(names.contains(&read), "{read} is missing");
     }
@@ -868,4 +870,222 @@ async fn unknown_fields_keep_any_number() {
         "transform.scale is -2e9, out of range: numbers must be between -1e9 and 1e9"
     );
     client.cancel().await.unwrap();
+}
+
+/// `film.tandem.json` in `dir`: 640 × 360 at 30 fps, two seconds of captions in the DejaVu font
+/// the libass bindings test with, so the pictures need no media made by the `ffmpeg` command.
+fn captions_project(dir: &Path) {
+    std::fs::create_dir_all(dir.join("fonts")).unwrap();
+    let font =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf");
+    std::fs::copy(font, dir.join("fonts/DejaVuSans.ttf")).unwrap();
+    let project = json!({
+        "tandemcut": "0.1",
+        "rev": 0,
+        "head": "0000000000000000",
+        "settings": {"width": 640, "height": 360, "fps": 30.0, "background": "#203040"},
+        "assets": [{"id": "a_font", "kind": "font", "path": "fonts/DejaVuSans.ttf"}],
+        "tracks": [{"id": "t_s", "kind": "subtitle",
+                    "style": {"font": "a_font", "size": 48, "color": "#FFFFFF"},
+                    "captions": [
+                        {"id": "s_1", "start": 0.0, "end": 1.0, "text": "Bir"},
+                        {"id": "s_2", "start": 1.0, "end": 2.0, "text": "İki"}
+                    ]}]
+    });
+    std::fs::write(
+        dir.join("film.tandem.json"),
+        serde_json::to_string_pretty(&project).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The one image of a result: its MIME type and base64 data.
+fn image(result: &CallToolResult) -> (String, String) {
+    let images: Vec<_> = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_image())
+        .map(|i| (i.mime_type.clone(), i.data.clone()))
+        .collect();
+    assert_eq!(images.len(), 1, "{}", text(result));
+    images.into_iter().next().unwrap()
+}
+
+/// Width and height from the start-of-frame marker of a base64 JPEG.
+fn jpeg_size(data: &str) -> (u32, u32) {
+    let bytes = decode_base64(data);
+    assert_eq!(&bytes[..2], &[0xFF, 0xD8], "not a JPEG");
+    let mut i = 2;
+    while i + 9 < bytes.len() {
+        assert_eq!(bytes[i], 0xFF);
+        let marker = bytes[i + 1];
+        let length = usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+        if (0xC0..=0xC3).contains(&marker) {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+            return (u32::from(w), u32::from(h));
+        }
+        i += 2 + length;
+    }
+    panic!("no start-of-frame marker");
+}
+
+fn decode_base64(data: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for c in data.bytes().filter(|&c| c != b'=') {
+        let value = ALPHABET.iter().position(|&a| a == c).expect("base64") as u32;
+        bits = bits << 6 | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn shows_a_frame_and_a_contact_sheet_as_images() {
+    let scratch = Scratch::new("pictures");
+    captions_project(&scratch.0);
+    let before = std::fs::read(scratch.path("film.tandem.json")).unwrap();
+    let client = connect(&scratch.0).await;
+
+    let frame = call(&client, "preview_frame", json!({"time": 1.5, "width": 320})).await;
+    assert_ne!(frame.is_error, Some(true), "{}", text(&frame));
+    let (mime, jpeg) = image(&frame);
+    assert_eq!(mime, "image/jpeg");
+    assert_eq!(jpeg_size(&jpeg), (320, 180));
+    assert_eq!(text(&frame), "Frame 45 at 0:01.500 (rev 0), 320x180.");
+    let facts = data(&frame);
+    assert_eq!(facts["frame"], 45);
+    assert_eq!(facts["rev"], 0);
+
+    // Without a width: the widest the server returns.
+    let frame = call(&client, "preview_frame", json!({"time": 0})).await;
+    assert_eq!(jpeg_size(&image(&frame).1), (960, 540));
+
+    let sheet = call(&client, "contact_sheet", json!({"n": 4, "width": 640})).await;
+    assert_ne!(sheet.is_error, Some(true), "{}", text(&sheet));
+    let (_, jpeg) = image(&sheet);
+    let facts = data(&sheet);
+    assert_eq!(
+        jpeg_size(&jpeg),
+        (
+            facts["width"].as_u64().unwrap() as u32,
+            facts["height"].as_u64().unwrap() as u32
+        )
+    );
+    assert_eq!(facts["width"], 640);
+    assert_eq!(facts["times"].as_array().unwrap().len(), 4);
+    assert!(
+        text(&sheet).starts_with("4 frames of rev 0,"),
+        "{}",
+        text(&sheet)
+    );
+
+    // Looking changes nothing: no log, the same file.
+    assert!(!tandemcut_core::log::log_path(&scratch.path("film.tandem.json")).exists());
+    assert_eq!(
+        std::fs::read(scratch.path("film.tandem.json")).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn refuses_a_picture_it_cannot_make_with_the_reason() {
+    let scratch = Scratch::new("pictures-bad");
+    captions_project(&scratch.0);
+    let client = connect(&scratch.0).await;
+    for (tool, args, code, words) in [
+        (
+            "preview_frame",
+            json!({"time": 9}),
+            "PICTURE_FAILED",
+            "past the end",
+        ),
+        ("preview_frame", json!({}), "BAD_INPUT", "time is required"),
+        (
+            "preview_frame",
+            json!({"time": -1}),
+            "BAD_INPUT",
+            "0 or later",
+        ),
+        (
+            "preview_frame",
+            json!({"time": 1, "width": 2000}),
+            "BAD_INPUT",
+            "16 to 960",
+        ),
+        ("contact_sheet", json!({"n": 0}), "BAD_INPUT", "1 to 100"),
+        (
+            "contact_sheet",
+            json!({"n": 100, "width": 16}),
+            "PICTURE_FAILED",
+            "too narrow",
+        ),
+    ] {
+        let result = call(&client, tool, args.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{tool} {args}");
+        assert_eq!(
+            data(&result)["error"]["code"],
+            code,
+            "{tool} {args}: {}",
+            text(&result)
+        );
+        assert!(
+            text(&result).contains(words),
+            "{tool} {args}: {}",
+            text(&result)
+        );
+        assert!(result.content.iter().all(|c| c.as_image().is_none()));
+    }
+}
+
+#[tokio::test]
+async fn a_picture_of_a_logged_project_with_a_hand_edit_says_so_and_logs_nothing() {
+    let scratch = Scratch::new("pictures-logged");
+    captions_project(&scratch.0);
+    let file = scratch.path("film.tandem.json");
+    let client = connect(&scratch.0).await;
+    ok(&client, "summary", json!({})).await;
+    ok(&client, "set_caption", json!({"id": "s_1", "text": "Bir!"})).await;
+    // The person edits the file by hand; nothing has logged it yet.
+    let mut project: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let rev = project["rev"].as_u64().unwrap();
+    project["tracks"][0]["captions"][1]["text"] = json!("Üç");
+    std::fs::write(&file, serde_json::to_string_pretty(&project).unwrap()).unwrap();
+    let log = tandemcut_core::log::log_path(&file);
+    let last = tandemcut_core::log::last_path(&file);
+    let before: Vec<Vec<u8>> = [&file, &log, &last]
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+
+    let frame = call(&client, "preview_frame", json!({"time": 1.5, "width": 320})).await;
+    assert_eq!(
+        text(&frame),
+        format!("Frame 45 at 0:01.500 (rev {rev} and a hand edit not logged yet), 320x180.")
+    );
+    let sheet = call(&client, "contact_sheet", json!({"n": 1, "width": 320})).await;
+    assert!(
+        text(&sheet).starts_with(&format!(
+            "1 frame of rev {rev} and a hand edit not logged yet,"
+        )),
+        "{}",
+        text(&sheet)
+    );
+
+    let after: Vec<Vec<u8>> = [&file, &log, &last]
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    assert_eq!(
+        before, after,
+        "looking changed the file, the log or the last state"
+    );
 }

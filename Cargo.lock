@@ -1071,6 +1071,8 @@ dependencies = [
  "schemars",
  "serde_json",
  "tandemcut-core",
+ "tandemcut-media",
+ "tandemcut-render",
  "tokio",
 ]
 

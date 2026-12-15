@@ -13,6 +13,9 @@ use tandemcut_core::ops::{
     CAPTION_FIELDS, CLIP_FIELDS, SETTINGS_FIELDS, TEXT_FIELDS, TRACK_FIELDS, TRIM_FIELDS,
 };
 use tandemcut_core::{Asset, Caption, Clip, Marker, Settings, Track};
+use tandemcut_render::MOST_ON_A_SHEET;
+
+use crate::{MAX_PICTURE_WIDTH, MIN_PICTURE_WIDTH};
 
 /// The operation tools, by the operation names of `tandemcut-core`.
 pub const OP_TOOLS: &[&str] = &[
@@ -71,6 +74,15 @@ impl Schema {
             "id",
             json!({"type": "string", "description": format!("The {what} ID.")}),
             true,
+        )
+    }
+
+    /// `width` of `preview_frame` and `contact_sheet`.
+    fn picture_width(self) -> Schema {
+        self.prop(
+            "width",
+            json!({"type": "integer", "minimum": MIN_PICTURE_WIDTH, "maximum": MAX_PICTURE_WIDTH, "description": format!("Width of the picture in pixels; the height keeps the project's shape. Default {MAX_PICTURE_WIDTH}.")}),
+            false,
         )
     }
 
@@ -312,6 +324,31 @@ pub fn all() -> Vec<Tool> {
             "validate",
             "Check the project file and list its problems, if any. Example: {}",
             Schema::new(),
+        )),
+        read_only(tool(
+            "preview_frame",
+            "Look at one frame of the edit as it renders, captions included: returns a JPEG \
+             image and a line with the frame's time. Use it to check what an edit did, without a \
+             render. Example: {\"time\": 12.5}",
+            Schema::new()
+                .prop(
+                    "time",
+                    json!({"type": "number", "minimum": 0, "description": "Seconds from the start of the timeline; the frame this time falls on."}),
+                    true,
+                )
+                .picture_width(),
+        )),
+        read_only(tool(
+            "contact_sheet",
+            "Look at the whole edit at once: n frames spread evenly across it, in a grid, each \
+             labelled with its time; returns a JPEG image and the times. Example: {\"n\": 12}",
+            Schema::new()
+                .prop(
+                    "n",
+                    json!({"type": "integer", "minimum": 1, "maximum": MOST_ON_A_SHEET, "description": "How many frames."}),
+                    true,
+                )
+                .picture_width(),
         )),
         read_only(tool(
             "history",
