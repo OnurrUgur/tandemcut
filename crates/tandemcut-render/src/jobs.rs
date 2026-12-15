@@ -41,6 +41,10 @@ const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// How many ended jobs are kept.
 pub const KEEP: usize = 20;
 
+/// How old a snapshot or cancel file of a job that never wrote its record must be before
+/// [`Jobs`] removes it: no job is still starting after this.
+const ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The error of a job whose process ended without saying how the render went.
 pub const KILLED: &str = "the render process ended before the render finished (killed or crashed)";
 
@@ -269,6 +273,29 @@ impl Jobs {
             let _ = fs::remove_file(self.cancel_file(&job.id));
             let _ = fs::remove_file(self.snapshot(&job.id));
         }
+        // A job whose process never wrote its record leaves its snapshot, and maybe a cancel,
+        // behind: after a day no job is still starting.
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = name
+                .strip_suffix(".project.json")
+                .or_else(|| name.strip_suffix(".cancel"))
+            else {
+                continue;
+            };
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > ORPHAN_AGE);
+            if old && check_id(id).is_ok() && !self.record(id).exists() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Writes a job's record whole: to a temporary file, then renamed onto the record.
@@ -288,12 +315,7 @@ impl Jobs {
     /// The record of job `id`, as it stands: a job that has not ended but that no process holds
     /// the render for is reported `failed`, with [`KILLED`].
     pub fn read(&self, id: &str) -> std::io::Result<Job> {
-        if id.is_empty() || id.contains(['/', '\\', '.']) {
-            return Err(std::io::Error::new(
-                ErrorKind::NotFound,
-                format!("{id:?} is not a job ID"),
-            ));
-        }
+        check_id(id)?;
         let text = fs::read_to_string(self.record(id)).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 std::io::Error::new(
@@ -332,8 +354,22 @@ impl Jobs {
 
     /// Asks job `id` to stop. Returns its record as it stands; one that has already ended is
     /// left as it is. One whose process is gone is recorded as cancelled here.
+    ///
+    /// A job whose process has not written its record yet, but whose snapshot is there, is
+    /// asked all the same, so it ends as cancelled when it starts: the answer is then the
+    /// `NotFound` error of a job not yet started (#30).
     pub fn cancel(&self, id: &str) -> std::io::Result<Job> {
-        let mut job = self.read(id)?;
+        let mut job = match self.read(id) {
+            Ok(job) => job,
+            Err(e) if e.kind() == ErrorKind::NotFound && self.starting(id) => {
+                fs::write(self.cancel_file(id), b"")?;
+                return Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("job {id} has not started yet; it is asked to stop when it does"),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         if job.state.ended() {
             if job.error.as_deref() == Some(KILLED) {
                 job.state = State::Cancelled;
@@ -346,6 +382,31 @@ impl Jobs {
         }
         fs::write(self.cancel_file(id), b"")?;
         Ok(job)
+    }
+
+    /// Whether job `id` was started and has not written its record yet: its snapshot is there.
+    pub fn starting(&self, id: &str) -> bool {
+        self.starting_for(id).is_some()
+    }
+
+    /// How long job `id` has been starting, from when its snapshot was written, while it has no
+    /// record yet; `None` once it has one, or for no such job.
+    pub fn starting_for(&self, id: &str) -> Option<Duration> {
+        check_id(id).ok()?;
+        if self.record(id).exists() {
+            return None;
+        }
+        let written = fs::metadata(self.snapshot(id)).ok()?;
+        if !written.is_file() {
+            return None;
+        }
+        Some(
+            written
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .unwrap_or_default(),
+        )
     }
 
     /// Whether someone asked job `id` to stop.
@@ -364,6 +425,17 @@ impl Jobs {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Refuses what is not a job ID, so no ID makes a path outside the jobs folder.
+fn check_id(id: &str) -> std::io::Result<()> {
+    if id.is_empty() || id.contains(['/', '\\', '.']) {
+        return Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            format!("{id:?} is not a job ID"),
+        ));
+    }
+    Ok(())
 }
 
 /// A new job's record, `queued`, for this process.
@@ -409,8 +481,19 @@ pub fn run(
     base: &Path,
     mut each: impl FnMut(&Job),
 ) -> Job {
-    job.state = State::Running;
     job.pid = std::process::id();
+    // Cancelled before it began (a cancel can come before the record does, #30).
+    if jobs.cancel_asked(&job.id) {
+        job.state = State::Cancelled;
+        job.ended_at = Some(tandemcut_core::log::now());
+        let _ = jobs.write(&job);
+        let _ = fs::remove_file(jobs.cancel_file(&job.id));
+        let _ = fs::remove_file(jobs.snapshot(&job.id));
+        drop(hold);
+        each(&job);
+        return job;
+    }
+    job.state = State::Running;
     let _ = jobs.write(&job);
     each(&job);
     let options = RenderOptions {
@@ -655,6 +738,70 @@ mod tests {
         jobs.write(&job("j4", State::Done)).unwrap();
         assert_eq!(jobs.cancel("j4").unwrap().state, State::Done);
         assert!(!jobs.cancel_asked("j4"));
+    }
+
+    #[test]
+    fn files_of_jobs_that_never_started_go_after_a_day() {
+        let t = temp("orphans");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        fs::create_dir_all(jobs.dir()).unwrap();
+        let day_ago = SystemTime::now() - ORPHAN_AGE - Duration::from_secs(60);
+        for id in ["j1", "j2"] {
+            fs::write(jobs.snapshot(id), "{}").unwrap();
+            fs::write(jobs.cancel_file(id), b"").unwrap();
+        }
+        for file in [jobs.snapshot("j1"), jobs.cancel_file("j1")] {
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(day_ago)
+                .unwrap();
+        }
+        assert!(jobs.starting_for("j1").unwrap() > ORPHAN_AGE);
+        assert!(jobs.starting_for("j2").unwrap() < Duration::from_secs(60));
+        drop(jobs.lock("j3").unwrap());
+        assert!(!jobs.snapshot("j1").exists());
+        assert!(!jobs.cancel_asked("j1"));
+        // One that may still be starting stays.
+        assert!(jobs.starting("j2"));
+        assert!(jobs.cancel_asked("j2"));
+    }
+
+    #[test]
+    fn a_job_cancelled_before_its_record_ends_cancelled_when_it_starts() {
+        let t = temp("cancel-early");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        fs::create_dir_all(jobs.dir()).unwrap();
+        // Nothing to ask for a job that was never started, nor for what is not an ID.
+        assert!(jobs.cancel("j9").is_err());
+        assert!(!jobs.cancel_asked("j9"));
+        assert!(jobs.cancel("../j9").is_err());
+
+        fs::write(jobs.snapshot("j9"), "{}").unwrap();
+        assert!(jobs.starting("j9"));
+        let e = jobs.cancel("j9").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(e.to_string().contains("not started yet"), "{e}");
+        assert!(jobs.cancel_asked("j9"));
+
+        let hold = jobs.lock("j9").unwrap();
+        let project = Project::new(tandemcut_core::Preset::Horizontal, 30.0);
+        let queued = queued(
+            "j9",
+            &t.0.join("film.tandem.json"),
+            &project,
+            &t.0.join("film.mp4"),
+            (64, 36),
+        );
+        let mut seen = Vec::new();
+        let ended = run(&jobs, hold, queued, &project, &t.0, |j| seen.push(j.state));
+        assert_eq!(ended.state, State::Cancelled);
+        assert_eq!(seen, [State::Cancelled]);
+        assert_eq!(jobs.read("j9").unwrap().state, State::Cancelled);
+        assert!(!jobs.cancel_asked("j9"));
+        assert!(!jobs.snapshot("j9").exists());
+        assert!(!t.0.join("film.mp4").exists());
     }
 
     #[test]

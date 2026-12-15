@@ -240,6 +240,21 @@ fn read_only(mut tool: Tool) -> Tool {
     tool
 }
 
+/// The arguments of `render` and `render_start`.
+fn render_schema() -> Schema {
+    Schema::new()
+        .prop(
+            "output",
+            json!({"type": "string", "description": "The MP4 file to write, inside the server's folder; replaced only when the render succeeds. Default: <name>.mp4 next to the project file."}),
+            false,
+        )
+        .prop(
+            "preset",
+            json!({"type": "string", "enum": ["1080p", "720p"], "description": "Picture size: the shorter side, keeping the project's shape. Default: the project's own size."}),
+            false,
+        )
+}
+
 /// Every tool the server offers.
 pub fn all() -> Vec<Tool> {
     let mut tools = ops();
@@ -405,6 +420,45 @@ pub fn all() -> Vec<Tool> {
                 false,
             ),
         )),
+        tool(
+            "render",
+            "Render the project as it is on disk to an MP4. With a client that supports MCP \
+             tasks, this is a task: it sends progress (percent, frames, fps, time left) and ends \
+             with the output path, how long it took and the peak memory. Without tasks it \
+             starts the job and returns its ID, as render_start does. One render runs per \
+             project at a time (RENDER_BUSY otherwise). The render goes on if this connection \
+             closes. Example: {\"output\": \"film.mp4\", \"preset\": \"1080p\"}",
+            render_schema(),
+        ),
+        tool(
+            "render_start",
+            "Start a render of the project as it is on disk, in the background, and return \
+             its job ID at once: follow it with render_status, stop it with render_cancel. \
+             Edits made after it starts are not in it. One render runs per project at a time \
+             (RENDER_BUSY otherwise). Example: {\"output\": \"film.mp4\"}",
+            render_schema(),
+        ),
+        read_only(tool(
+            "render_status",
+            "Where a render job is: percent, frames, fps and time left while it runs; the \
+             output, size and peak memory when done; why, as a tool error, when it failed or \
+             was cancelled. Example: {\"job\": \"j19c2a0b1c2d00042\"}",
+            Schema::new().prop(
+                "job",
+                json!({"type": "string", "description": "The job ID that render or render_start returned. Default: the newest render job of the project."}),
+                false,
+            ),
+        )),
+        tool(
+            "render_cancel",
+            "Stop a render job. Nothing is written to its output; a file already there stays \
+             as it was. Example: {\"job\": \"j19c2a0b1c2d00042\"}",
+            Schema::new().prop(
+                "job",
+                json!({"type": "string", "description": "The job ID that render or render_start returned."}),
+                true,
+            ),
+        ),
         read_only(tool(
             "preview_frame",
             "Look at one frame of the edit as it renders, captions included: returns a JPEG \
