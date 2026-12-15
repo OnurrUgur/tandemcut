@@ -253,3 +253,83 @@ fn the_sum_never_passes_full_scale() {
         "{peak}"
     );
 }
+
+/// A render writes the mix: rendering needs VideoToolbox, so this runs on macOS only, like the
+/// tests in `render.rs`.
+#[cfg(target_os = "macos")]
+mod render {
+    use super::*;
+    use tandemcut_media::AudioDecoder;
+    use tandemcut_render::{RenderOptions, render};
+
+    /// Root mean square of the left channel of `samples` (interleaved stereo, starting at 0 s)
+    /// from `from` to `to` seconds.
+    fn rms(samples: &[f32], from: f64, to: f64) -> f64 {
+        let (a, b) = ((from * RATE) as usize, (to * RATE) as usize);
+        let sum: f64 = (a..b).map(|n| f64::from(left(samples, n)).powi(2)).sum();
+        (sum / (b - a) as f64).sqrt()
+    }
+
+    #[test]
+    fn a_render_writes_the_mix_with_its_tracks_volumes_fades_and_mute() {
+        let Some(dir) = fixtures() else { return };
+        // Two tracks of the same 440 Hz sine (0.25 peak), in phase, at half volume: one alone
+        // from 0 to 1 s, both from 1 to 1.5 s, then the first fades out by 2 s. A muted track
+        // holds the same sine at volume 2, which would more than quadruple every level if it
+        // were heard.
+        let p = project(json!([
+            audio_track("t_1", json!([{"id": "c_1", "asset": "a_sine", "start": 0, "in": 0, "out": 2,
+                                       "volume": 0.5, "fade_out": 0.5}])),
+            audio_track("t_2", json!([{"id": "c_2", "asset": "a_sine", "start": 1, "in": 0, "out": 1,
+                                       "volume": 0.5}])),
+            {"id": "t_3", "kind": "audio", "muted": true,
+             "clips": [{"id": "c_3", "asset": "a_sine", "start": 0, "in": 0, "out": 2, "volume": 2}]}
+        ]));
+        let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mixer-render.mp4");
+        let options = RenderOptions {
+            size: Some((320, 568)),
+            ..RenderOptions::new(&output)
+        };
+        render(&p, dir, &options, |_| {}).unwrap();
+
+        let mut decoder = AudioDecoder::open(&output, RATE as u32).unwrap();
+        let mut sound = Vec::new();
+        while let Some(block) = decoder.next_block().unwrap() {
+            if sound.is_empty() {
+                assert!(
+                    block.start.abs() < 1e-3,
+                    "the sound starts at {}",
+                    block.start
+                );
+            }
+            sound.extend(block.samples);
+        }
+        let seconds = sound.len() as f64 / 2.0 / RATE;
+        assert!((seconds - 2.0).abs() < 0.05, "{seconds} s of sound");
+
+        // A sine of peak `a` has an RMS of a / √2. AAC is lossy: within 5 %.
+        let near = |got: f64, want: f64, when: &str| {
+            assert!(
+                (got - want).abs() <= want * 0.05,
+                "{when}: RMS {got:.4}, expected {want:.4}"
+            );
+        };
+        let one = 0.125 / std::f64::consts::SQRT_2;
+        // The windows hold whole cycles of the sine.
+        near(rms(&sound, 0.1, 0.9), one, "one track at half volume");
+        near(rms(&sound, 1.1, 1.45), 2.0 * one, "two tracks, in phase");
+        // In the fade out, ten cycles either side of its middle (1.75 s): the second track, plus
+        // the first at equal_power(0.5).
+        let cycles = 10.0 / 440.0;
+        near(
+            rms(&sound, 1.75 - cycles, 1.75 + cycles),
+            one * (1.0 + equal_power(0.5)),
+            "the middle of the fade out",
+        );
+        let (early, late) = (rms(&sound, 1.55, 1.65), rms(&sound, 1.85, 1.95));
+        assert!(
+            early > late && late > one * 0.95,
+            "fade out {early:.4} then {late:.4}"
+        );
+    }
+}
