@@ -184,6 +184,11 @@ fades it in, out or both over 0.3 seconds. `--family` names a font installed on 
 `animation` as the project file has them; `set_text` replaces a whole `style`, so send the fields
 you keep too. Look at a frame in the middle of the title before you render.
 
+Captions have three looks, `clean`, `bold-highlight` and `boxed`: `tandemcut subs style --preset
+bold-highlight`, or over MCP `style_captions {"preset": "bold-highlight"}`, sizes one for the
+output and keeps the track's font. `bold-highlight` colors the spoken word, so it needs captions with word times. After a
+change of size, set the look again.
+
 ## Rules
 
 - **Prefer the CLI.** Every command checks the change and logs it under your name. Use `apply`

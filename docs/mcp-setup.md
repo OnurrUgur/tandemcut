@@ -134,10 +134,10 @@ The agent transcribes the speech on this computer, waits for the job, styles the
 and checks a frame. The first transcription downloads the speech models (about 190 MB) and takes
 minutes.
 
-Tools: `summary`, `transcribe`, `transcribe_status`, `set_track`, `preview_frame`.
+Tools: `summary`, `transcribe`, `transcribe_status`, `style_captions`, `preview_frame`.
 
-The CLI has named caption looks (`tandemcut subs style --preset bold-highlight`). Over MCP the
-agent writes the style's fields itself with `set_track`, so describe the look you want.
+`style_captions` gives the track one of the named looks (`clean`, `bold-highlight`, `boxed`), the
+same as `tandemcut subs style`; for anything else the agent writes the style with `set_track`.
 
 ### 3. A vertical short with music
 

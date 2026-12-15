@@ -371,6 +371,26 @@ pub fn all() -> Vec<Tool> {
                 .base(),
         ),
         tool(
+            "style_captions",
+            "Give a subtitle track one of the caption looks, sized for the project: clean (white \
+             with a thin outline), bold-highlight (large capitals, the spoken word in yellow; \
+             needs word times) or boxed (white on a dark box). Keeps the track's font; one change. \
+             After a change of size, call it again to rescale. Example: {\"preset\": \
+             \"bold-highlight\"}",
+            Schema::new()
+                .prop(
+                    "preset",
+                    json!({"type": "string", "enum": tandemcut_core::caption::PRESETS}),
+                    true,
+                )
+                .prop(
+                    "track",
+                    json!({"type": "string", "description": "The subtitle track. Default: the only one."}),
+                    false,
+                )
+                .base(),
+        ),
+        tool(
             "transcribe",
             "Make captions from the speech in a clip, or in every clip with sound on a track, with \
              whisper.cpp on this computer. Starts a job and returns its ID at once: follow it with \
