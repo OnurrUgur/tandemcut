@@ -96,7 +96,8 @@ fn a_cut_image_is_refused_with_a_reason() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("image-cut.jpg: it is damaged: part of the picture cannot be decoded"),
+        stderr
+            .contains("image-cut.jpg: part of the picture cannot be decoded: the file is damaged"),
         "{stderr}"
     );
     assert!(!s.0.join("frame.jpg").exists());
@@ -114,7 +115,7 @@ fn a_cut_image_is_refused_with_a_reason() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(said.contains("it is damaged"), "{said}");
+        assert!(said.contains("the file is damaged"), "{said}");
     }
 }
 
@@ -134,10 +135,14 @@ fn a_damaged_video_shows_with_a_warning() {
     let warnings = printed["warnings"].as_array().expect("a warnings list");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let warning = warnings[0].as_str().unwrap();
-    assert!(
-        warning.contains("video-damaged.mp4 is damaged from 0:02.400 in the file"),
-        "{warning}"
-    );
+    // Named as the project names it, from about 60% of the way in: libx264's output, and so
+    // the first damaged frame, can differ a little between versions.
+    let from = warning
+        .strip_prefix("the source media/video-damaged.mp4 is damaged from 0:")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|seconds| seconds.parse::<f64>().ok())
+        .unwrap_or_else(|| panic!("{warning}"));
+    assert!((2.0..3.0).contains(&from), "{warning}");
     assert!(s.0.join("late.jpg").exists());
 
     let out = s.run(&["frame", "--at", "2.8", "-o", "text.jpg"], None);
@@ -158,6 +163,9 @@ fn a_damaged_video_shows_with_a_warning() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(String::from_utf8_lossy(&out.stderr).contains("video-damaged.mp4 is damaged"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("the source media/video-damaged.mp4 is damaged")
+        );
     }
 }

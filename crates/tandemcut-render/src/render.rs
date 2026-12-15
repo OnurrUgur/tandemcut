@@ -161,7 +161,7 @@ pub fn render_until(
         duration: plan.frames as f64 / plan.fps,
         elapsed: started.elapsed(),
         peak_memory: system::memory().map(|m| m.peak),
-        warnings: damage.warnings(),
+        warnings: damage.warnings(base),
     })
 }
 
@@ -318,6 +318,7 @@ impl Shown {
 
     /// For a still picture, an error when it gave no frame: the file holds no picture FFmpeg
     /// can decode.
+    ///
     /// `damaged` is the decoder's [`VideoDecoder::damaged`]: a damaged picture is an error too,
     /// since what FFmpeg could not decode would show as a flat block (#106). A damaged video
     /// goes on, and is reported by [`Damage`].
@@ -328,7 +329,8 @@ impl Shown {
     ) -> Result<Option<VideoFrame>, Error> {
         match frame {
             _ if self.image && damaged.is_some() => Err(self.in_file(Error::Media(
-                "it is damaged: part of the picture cannot be decoded (a file cut short?)"
+                "part of the picture cannot be decoded: the file is damaged or cut short, or a \
+                 kind of picture FFmpeg cannot read whole"
                     .to_owned(),
             ))),
             None if self.image => Err(self.in_file(Error::Media(
@@ -765,6 +767,7 @@ pub(crate) fn compose_at(
                 }
                 let reading = open.as_mut().expect("opened above");
                 let at = (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
+                reading.latest = reading.latest.max(at);
                 let frame = reading
                     .decoder
                     .frames(at - reading.shift + SAME_TIME, f64::INFINITY)
@@ -812,8 +815,10 @@ impl Damage {
         }
     }
 
-    /// One line for each damaged file, in the order they were met.
-    pub(crate) fn warnings(&self) -> Vec<String> {
+    /// One line for each damaged file, in the order they were met, naming it as the project
+    /// does: relative to `base`, the project's folder, so a reply does not show where that
+    /// folder is.
+    pub(crate) fn warnings(&self, base: &Path) -> Vec<String> {
         let seen = self
             .0
             .lock()
@@ -822,7 +827,7 @@ impl Damage {
             .map(|(path, at)| {
                 format!(
                     "the source {} is damaged from {} in the file: FFmpeg filled in what it could not decode",
-                    path.display(),
+                    path.strip_prefix(base).unwrap_or(path).display(),
                     tandemcut_core::time::format_time(*at)
                 )
             })
@@ -840,13 +845,17 @@ struct Reading {
     /// For a preview copy, the source's damage found when the copy was made: the copy itself
     /// decodes cleanly. `None` when `decoder` reads the source.
     copied_damage: Option<Option<f64>>,
+    /// The latest source time read.
+    latest: f64,
 }
 
 impl Reading {
-    /// Notes the source's damage, as read or as the copy's maker found it.
+    /// Notes the source's damage, as read or as the copy's maker found it. For a copy, only once
+    /// a time at or past the damage was read, as reading the source would find it: a frame
+    /// before the damage says nothing whether or not the copy is ready.
     fn note(&self, damage: &Damage) {
         match self.copied_damage {
-            Some(at) => damage.note_at(&self.path, at),
+            Some(at) => damage.note_at(&self.path, at.filter(|&at| self.latest >= at)),
             None => damage.note(&self.path, &self.decoder),
         }
     }
@@ -872,6 +881,7 @@ fn open_for_preview(
             decoder,
             shift: copy.shift,
             copied_damage: Some(copy.damaged),
+            latest: f64::NEG_INFINITY,
         });
     }
     let decoder = VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?;
@@ -880,6 +890,7 @@ fn open_for_preview(
         decoder,
         shift: 0.0,
         copied_damage: None,
+        latest: f64::NEG_INFINITY,
     })
 }
 
@@ -1225,17 +1236,30 @@ mod tests {
         // itself decodes cleanly (#106).
         let clean = Damage::default();
         compose_at(&plan, &wanted, Some(&copies), &clean).unwrap();
-        assert!(clean.warnings().is_empty(), "{:?}", clean.warnings());
+        assert!(
+            clean.warnings(&dir).is_empty(),
+            "{:?}",
+            clean.warnings(&dir)
+        );
         text["damaged"] = json!(2.5);
         std::fs::write(&note, text.to_string()).unwrap();
-        let damage = Damage::default();
-        compose_at(&plan, &[3], Some(&copies), &damage).unwrap();
-        let warnings = damage.warnings();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // Before the damage nothing is said, as reading the source would say nothing.
+        let before = Damage::default();
+        compose_at(&plan, &[3, 24], Some(&copies), &before).unwrap();
         assert!(
-            warnings[0].contains("long-gop.mp4 is damaged from 0:02.500"),
-            "{}",
-            warnings[0]
+            before.warnings(&dir).is_empty(),
+            "{:?}",
+            before.warnings(&dir)
+        );
+        // At 3 s, past it, the damage is named, by the file's path in the project's folder.
+        let damage = Damage::default();
+        compose_at(&plan, &[3, 30], Some(&copies), &damage).unwrap();
+        assert_eq!(
+            damage.warnings(&dir),
+            [
+                "the source long-gop.mp4 is damaged from 0:02.500 in the file: FFmpeg filled in \
+              what it could not decode"
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

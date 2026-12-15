@@ -1545,8 +1545,6 @@ fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {
     }
 }
 
-/// A picture that could not be made: a time past the end, a media file that is missing or
-/// unreadable.
 /// `warnings` (damaged sources a picture was read from, #106) as lines after a reply's text.
 fn warning_lines(warnings: &[String]) -> String {
     warnings
@@ -1555,6 +1553,8 @@ fn warning_lines(warnings: &[String]) -> String {
         .collect()
 }
 
+/// A picture that could not be made: a time past the end, a media file that is missing or
+/// unreadable.
 fn picture_failure(e: tandemcut_media::Error) -> Failure {
     Failure::new("PICTURE_FAILED", e.to_string())
 }

@@ -129,7 +129,8 @@ ff -itsoffset 0.5 -f lavfi \
     -map 0:v -map 1:a -fps_mode vfr -c:v libx264 -profile:v high -qp 8 -g 1000 -keyint_min 1000 \
     -sc_threshold 0 -pix_fmt yuv420p -c:a aac -ac 2 -b:a 96k "$OUT/index-long-gop.mp4"
 
-# Damaged files (#106). Cut and overwritten with head and dd, so any FFmpeg makes the same damage.
+# Damaged files (#106), cut and overwritten with head and dd. The bytes overwritten are the same
+# with any FFmpeg, but libx264's output, and so which frame they hit, can differ a little.
 ff -f lavfi -i "testsrc2=size=640x480:rate=1" -frames:v 1 -q:v 3 "$OUT/image-whole.jpg"
 SIZE=$(wc -c < "$OUT/image-whole.jpg")
 head -c $((SIZE * 2 / 5)) "$OUT/image-whole.jpg" > "$OUT/image-cut.jpg"

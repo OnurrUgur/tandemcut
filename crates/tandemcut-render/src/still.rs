@@ -116,7 +116,7 @@ pub fn still(
         time: plan.time(n),
         frame,
         picture: Arc::unwrap_or_clone(picture),
-        warnings: damage.warnings(),
+        warnings: damage.warnings(base),
     })
 }
 
@@ -185,7 +185,7 @@ pub fn contact_sheet(
         rows,
         tile,
         picture,
-        warnings: damage.warnings(),
+        warnings: damage.warnings(base),
     })
 }
 
