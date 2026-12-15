@@ -16,7 +16,7 @@
 //!
 //! The folder is kept in check each time a copy is made ([`prune_previews_in`]): notes and
 //! copies of sources that changed or are gone are deleted, and past [`MOST_BYTES`] the copies
-//! used longest ago go too.
+//! used longest ago go too, apart from those read in the last [`IN_USE`].
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -43,8 +43,14 @@ pub const KEY_INTERVAL: f64 = 0.5;
 pub const LONGEST_SIDE: u32 = 1920;
 
 /// The copies of all sources together are kept under this many bytes; past it, the copies used
-/// longest ago are deleted. A 1080p copy is about 1.6 times its source.
+/// longest ago are deleted, but never one read in the last [`IN_USE`]. A 1080p copy is about
+/// 1.6 times its source.
 pub const MOST_BYTES: u64 = 10 << 30;
+
+/// A copy read this recently, or just made, is never deleted to make room: deleting a copy that
+/// is in use would only make it again on the next read, the whole source re-encoded each time.
+/// So copies in use can pass [`MOST_BYTES`] together, or one alone, until they go unused.
+pub const IN_USE: Duration = Duration::from_secs(3600);
 
 /// Bumped when how copies are made changes, so old ones are not used.
 const VERSION: u32 = 2;
@@ -475,7 +481,8 @@ pub struct Pruned {
 
 /// Keeps the folder of copies in check: deletes every file of a source whose note is unreadable
 /// or from another version, whose source changed or is gone, or that has no note at all; then,
-/// while the copies add up to more than `most_bytes`, the copy whose note was read longest ago.
+/// while the copies add up to more than `most_bytes`, the copy whose note was read longest ago,
+/// as long as that was more than [`IN_USE`] ago.
 /// A source whose lock another process holds (its copy is being made) is left alone.
 pub fn prune_previews_in(dir: &Path, most_bytes: u64) -> Result<Pruned, Error> {
     let mut pruned = Pruned::default();
@@ -513,8 +520,11 @@ pub fn prune_previews_in(dir: &Path, most_bytes: u64) -> Result<Pruned, Error> {
     }
     let mut total: u64 = kept.iter().map(|(_, size, _)| size).sum();
     kept.sort();
-    for (_, size, key) in kept {
-        if total <= most_bytes {
+    let in_use_since = SystemTime::now()
+        .checked_sub(IN_USE)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    for (used, size, key) in kept {
+        if total <= most_bytes || used > in_use_since {
             break;
         }
         if let Some(bytes) = delete_key(dir, &key, &by_key[&key])? {

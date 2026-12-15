@@ -28,7 +28,7 @@ pub use ffmpeg_next as ffmpeg;
 pub use frame::{Framer, Framing, Yuv};
 pub use jpeg::encode_jpeg;
 pub use preview::{
-    KEY_INTERVAL, LONGEST_SIDE, MOST_BYTES, MOST_GAP_WORK, Preview, PreviewCopy, Pruned,
+    IN_USE, KEY_INTERVAL, LONGEST_SIDE, MOST_BYTES, MOST_GAP_WORK, Preview, PreviewCopy, Pruned,
     longest_keyframe_gap, make_preview, make_preview_in, preview, preview_dir, preview_in,
     prune_previews_in, start_previews,
 };

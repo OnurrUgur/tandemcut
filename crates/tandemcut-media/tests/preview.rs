@@ -340,7 +340,7 @@ fn pruning_deletes_copies_of_changed_and_gone_sources_and_the_oldest_past_the_si
     std::fs::copy(dir.join("index.mp4"), &copies[1].0).unwrap();
     // `d` was read long ago, `c` just now.
     let note = |copy: &tandemcut_media::PreviewCopy| copy.path.with_extension("json");
-    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let long_ago = std::time::SystemTime::now() - tandemcut_media::IN_USE * 2;
     std::fs::File::options()
         .write(true)
         .open(note(&copies[3].1))
@@ -377,4 +377,37 @@ fn pruning_deletes_copies_of_changed_and_gone_sources_and_the_oldest_past_the_si
         .into_owned();
     // Only `c`'s files are left, its lock file among them.
     assert!(left.iter().all(|f| f.starts_with(&key)), "{left:?}");
+}
+
+/// A copy in use is never deleted to make room, even when it alone passes the size: deleting it
+/// would only make it again on the next read, the whole source each time (#122 review).
+#[test]
+fn copies_in_use_stay_past_the_size_and_are_not_made_again() {
+    let Some(dir) = fixtures() else { return };
+    let cache = cache("in-use");
+    let work = cache.parent().unwrap().join("files");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut copies = Vec::new();
+    for name in ["a", "b"] {
+        let source = work.join(format!("{name}.mp4"));
+        std::fs::copy(dir.join("index-long-gop.mp4"), &source).unwrap();
+        let Preview::Ready(copy) = make_preview_in(&source, &cache, ANY).unwrap() else {
+            panic!("a copy is made");
+        };
+        copies.push((source, copy));
+    }
+    // Room for less than one copy, but both were just made.
+    assert_eq!(prune_previews_in(&cache, 1).unwrap(), Pruned::default());
+    for (source, copy) in &copies {
+        let made = std::fs::metadata(&copy.path).unwrap().modified().unwrap();
+        assert_eq!(
+            make_preview_in(source, &cache, ANY).unwrap(),
+            Preview::Ready(copy.clone())
+        );
+        assert_eq!(
+            std::fs::metadata(&copy.path).unwrap().modified().unwrap(),
+            made,
+            "the copy was not made again"
+        );
+    }
 }

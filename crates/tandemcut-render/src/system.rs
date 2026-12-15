@@ -38,10 +38,11 @@ pub fn lower_priority() -> bool {
 }
 
 /// Lowers this process's priority for work nobody waits for, such as a preview copy (D10):
-/// `nice` 10, and on macOS the background policy, which runs every thread of the process after
-/// the work a person waits for, on the efficiency cores, with its disk access held back. On
-/// Linux `nice` holds for the calling thread and the threads it starts afterwards, so call it
-/// before starting any. False where neither could be set.
+/// `nice` 10, so the work a person waits for runs first. Not macOS's background policy, which
+/// made a 4K copy about 9 times slower by holding back its decoding and disk access while the
+/// hardware encoder kept its priority (#122 review). On Linux `nice` holds for the calling
+/// thread and the threads it starts afterwards, so call it before starting any. False where it
+/// could not be set.
 pub fn lower_process_priority() -> bool {
     #[cfg(unix)]
     {
@@ -50,19 +51,7 @@ pub fn lower_process_priority() -> bool {
         }
         const PRIO_PROCESS: i32 = 0;
         // SAFETY: changes only this process's (on Linux, this thread's) priority; no pointers.
-        let nice = unsafe { setpriority(PRIO_PROCESS, 0, 10) } == 0;
-        #[cfg(target_os = "macos")]
-        {
-            const PRIO_DARWIN_PROCESS: i32 = 4;
-            const PRIO_DARWIN_BG: i32 = 0x1000;
-            // SAFETY: as above; `PRIO_DARWIN_BG` is documented in macOS's setpriority(2).
-            let background = unsafe { setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG) } == 0;
-            nice || background
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            nice
-        }
+        unsafe { setpriority(PRIO_PROCESS, 0, 10) == 0 }
     }
     #[cfg(not(unix))]
     {
