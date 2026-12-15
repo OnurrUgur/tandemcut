@@ -325,6 +325,36 @@ pub fn all() -> Vec<Tool> {
             "Check the project file and list its problems, if any. Example: {}",
             Schema::new(),
         )),
+        tool(
+            "add_media",
+            "Add media files to the project: probes each file and lists it as an asset (video, \
+             audio, image or font, found from the file), and with track also puts each on that \
+             track as a clip covering the whole file, one after another; images get 5 seconds. \
+             One change, one undo step. Files must be inside the folder the server runs in. \
+             Example: {\"files\": [\"media/talk.mp4\"], \"track\": \"t_main\"}",
+            Schema::new()
+                .prop(
+                    "files",
+                    json!({"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Paths relative to the folder the server runs in, or absolute."}),
+                    true,
+                )
+                .prop(
+                    "track",
+                    json!({"type": "string", "description": "Also put each file on this track (video or audio, matching the file)."}),
+                    false,
+                )
+                .prop(
+                    "at",
+                    json!({"type": "number", "minimum": 0, "description": "Where the first clip begins, in seconds. Default: the end of the track."}),
+                    false,
+                )
+                .prop(
+                    "id",
+                    json!({"type": "string", "description": "The asset ID, with one file. Default: from the file name, such as a_talk."}),
+                    false,
+                )
+                .base(),
+        ),
         read_only(tool(
             "preview_frame",
             "Look at one frame of the edit as it renders, captions included: returns a JPEG \
