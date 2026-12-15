@@ -247,6 +247,7 @@ pub struct Style {
     /// A font installed on the computer, by family name (`Helvetica`), used when `font` is not
     /// set. A family the computer does not have falls back to its default font.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
     pub family: Option<String>,
     /// Font size in pixels at the project's output size.
     #[serde(default, skip_serializing_if = "Option::is_none")]

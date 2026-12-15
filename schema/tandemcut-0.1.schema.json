@@ -253,7 +253,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "minLength": 1
         },
         "size": {
           "description": "Font size in pixels at the project's output size.",

@@ -461,7 +461,7 @@ pub fn all() -> Vec<Tool> {
         ),
         read_only(tool(
             "preview_frame",
-            "Look at one frame of the edit as it renders, captions included: returns a JPEG \
+            "Look at one frame of the edit as it renders, titles and captions included: returns a JPEG \
              image and a line with the frame's time. Use it to check what an edit did, without a \
              render. Example: {\"time\": 12.5}",
             Schema::new()

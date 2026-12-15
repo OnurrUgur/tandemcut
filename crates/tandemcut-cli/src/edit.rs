@@ -1094,9 +1094,18 @@ fn look_fields(look: &TextLook, current: Option<&tandemcut_core::Clip>) -> Map<S
         out.insert("style".into(), Value::Object(style));
     }
     if look.x.is_some() || look.y.is_some() {
-        let was = current.and_then(|c| c.position.as_ref());
-        let x = look.x.or(was.map(|p| p.x)).unwrap_or(0.5);
-        let y = look.y.or(was.map(|p| p.y)).unwrap_or(0.5);
+        // Where the title is drawn now, on the axis not given: `position`, else the transform's
+        // x and y, else the middle, the order `tandemcut_core::text` draws in.
+        let (was_x, was_y) = match current {
+            Some(c) => match (&c.position, &c.transform) {
+                (Some(p), _) => (Some(p.x), Some(p.y)),
+                (None, Some(t)) => (t.x, t.y),
+                (None, None) => (None, None),
+            },
+            None => (None, None),
+        };
+        let x = look.x.or(was_x).unwrap_or(0.5);
+        let y = look.y.or(was_y).unwrap_or(0.5);
         out.insert("position".into(), json!({"x": x, "y": y}));
     }
     if let Some(fade) = look.fade {

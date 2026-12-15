@@ -1138,3 +1138,37 @@ fn text_add_makes_the_title_track_and_text_set_keeps_what_it_leaves_out() {
         "error: several text tracks (t_text, t_2); choose one with --track\n"
     );
 }
+
+/// `text set --x` keeps the title where `transform` draws it on the other axis: `position`,
+/// else the transform's x and y, else the middle, the order titles are drawn in.
+#[test]
+fn text_set_keeps_the_axis_it_is_not_given() {
+    let dir = Scratch::project("text-axis");
+    ok(&dir.0, &["text", "add", "Placed", "--duration", "2"]);
+    ok(
+        &dir.0,
+        &[
+            "clip",
+            "set",
+            "c_1",
+            "--set",
+            r#"transform={"x":0.2,"y":0.8}"#,
+        ],
+    );
+    ok(&dir.0, &["text", "set", "c_1", "--x", "0.6"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["clips"][0]["position"],
+        json!({"x": 0.6, "y": 0.8})
+    );
+    ok(&dir.0, &["text", "set", "c_1", "--y", "0.1"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["clips"][0]["position"],
+        json!({"x": 0.6, "y": 0.1})
+    );
+}

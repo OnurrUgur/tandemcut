@@ -198,7 +198,7 @@ Clips on the same track must not overlap, except during a transition (see below)
 
 A text clip is drawn as one line of an ASS script, as captions are (D4), over every video track; text and subtitle tracks are drawn in the order of the track list, so a later one covers an earlier one.
 
-- `text`: lines break where it has a line break (`\n` in JSON) and nowhere else.
+- `text`: lines break where it has a line break (`\n` in JSON) and nowhere else. A line wider than the frame is cut at its edges: break it with a line break and check a frame. `{` and `}` show as `(` and `)`, and `\` as `⧵`, so no text can change how the clip is drawn.
 - `style`: `font` (a font asset) or `family` (a font installed on the computer, by name; one it does not have falls back to its default font), default Arial; `size` in pixels at the output size, default 1/20 of the output height; `color`, default white; `outline`, the width of a black edge in pixels, default none. `y`, `box`, `uppercase`, `highlight` and `max_chars` are for subtitle tracks and do nothing here.
 - `position`: the center of the text, from 0 (left/top) to 1 (right/bottom). Without it, `transform.x` and `transform.y` place the text, and the default is the middle of the frame. `transform.scale` scales it and `transform.rotation` turns it clockwise.
 - `animation`: `fade` takes 0.3 seconds, at most half the clip. `opacity` applies to the text and its outline.

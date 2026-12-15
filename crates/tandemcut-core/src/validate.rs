@@ -447,7 +447,7 @@ impl<'a> Validator<'a> {
             ),
             Some(_) => {}
         }
-        if clip.text.as_deref().is_none_or(str::is_empty) {
+        if clip.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
             self.push(
                 format!("{path}.text"),
                 "MISSING_FIELD",

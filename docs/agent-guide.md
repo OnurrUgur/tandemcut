@@ -164,8 +164,9 @@ tandemcut text add "3 tips for\nfaster edits" --at 0.5 --duration 2.5 --size 72 
 tandemcut text set c_7 --color "#FFD400" --outline 3     # what you leave out stays as it is
 ```
 
-`\n` starts a new line; lines break nowhere else. By default the text is centered, white, 1/20 of
-the output height (96 px on a vertical video) and has no outline; `--x` and `--y` put its center,
+`\n` starts a new line; lines break nowhere else, and a line wider than the frame is cut at
+its edges. By default the text is centered, white, 1/20 of the output height (96 px on a
+vertical video) and has no outline; `--x` and `--y` put its center,
 from 0 (left/top) to 1 (right/bottom). `--fade` fades it in, out or both over 0.3 seconds.
 `--family` names a font installed on the computer, `--font` a font asset. Over MCP, `add_text` and
 `set_text` take `text`, `style`, `position` and `animation` as the project file has them;
