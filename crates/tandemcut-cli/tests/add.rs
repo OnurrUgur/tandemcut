@@ -226,3 +226,39 @@ fn probe_prints_the_info_and_the_second_read_comes_from_the_cache() {
         cached
     );
 }
+
+/// The notes in the scratch folder's preview cache, once there are `count` of them, waiting up
+/// to 30 seconds for the background process that writes them.
+fn preview_notes(s: &Scratch, count: usize) -> Vec<Value> {
+    let dir = s.0.join("cache/preview");
+    for _ in 0..300 {
+        let notes: Vec<Value> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "json"))
+            .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+            .collect();
+        if notes.len() >= count {
+            return notes;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("no preview note after 30 seconds in {}", dir.display());
+}
+
+#[test]
+fn add_starts_the_preview_copies_of_videos_in_the_background() {
+    let Some(media) = fixtures() else { return };
+    let s = Scratch::new("preview", media);
+    s.ok(&["add", "media/index-long-gop.mp4", "media/audio.wav"]);
+    // The long-gap fixture is small, so its gap holds little decoding: the note says it needs
+    // no copy (#122). The audio file gets no note at all.
+    let notes = preview_notes(&s, 1);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["needed"], false);
+    // A second add of the same file starts nothing new: its note is there.
+    s.ok(&["add", "media/index-long-gop.mp4"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(preview_notes(&s, 1).len(), 1);
+}

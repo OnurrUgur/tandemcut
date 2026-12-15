@@ -10,6 +10,7 @@ mod exif;
 mod frame;
 mod jpeg;
 mod log;
+mod preview;
 mod probe;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
@@ -26,6 +27,10 @@ pub use encode::{EncodeOptions, Mp4Writer};
 pub use ffmpeg_next as ffmpeg;
 pub use frame::{Framer, Framing, Yuv};
 pub use jpeg::encode_jpeg;
+pub use preview::{
+    KEY_INTERVAL, LONGEST_SIDE, MOST_GAP_WORK, Preview, PreviewCopy, longest_keyframe_gap,
+    make_preview, make_preview_in, preview, preview_dir, preview_in, start_previews,
+};
 pub use probe::{Kind, MediaInfo, Probed, cache_dir, probe, probe_cached, probe_cached_in};
 
 /// Everything that can go wrong in this crate.

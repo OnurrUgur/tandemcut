@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use tandemcut_core::{AssetKind, Project, TrackKind};
 use tandemcut_media::{
-    EncodeOptions, Error, Framer, Framing, Hardware, Mp4Writer, PixelFormat, VideoDecoder,
+    EncodeOptions, Error, Framer, Framing, Hardware, Mp4Writer, PixelFormat, Preview, VideoDecoder,
     VideoFrame, VideoOptions, Yuv, default_threads,
 };
 
@@ -679,7 +679,17 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
 ///
 /// The seeks decode on VideoToolbox where the render does: software and VideoToolbox can give a
 /// 10-bit source different pictures, and the frame must be the render's (#100).
-pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFrame>>, Error> {
+///
+/// With `copies` (the folder of [`tandemcut_media::preview_dir`]), a source with a ready preview
+/// copy large enough for the plan is read from the copy instead (#122, D17): its keyframes are
+/// half a second apart, so a frame far from the source's keyframes comes fast. The copy's
+/// pictures are the source's frames encoded again, so they can differ from the render's by a
+/// little. Without `copies`, every frame is the render's own.
+pub(crate) fn compose_at(
+    plan: &Plan,
+    wanted: &[u64],
+    copies: Option<&Path>,
+) -> Result<Vec<Arc<VideoFrame>>, Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
         // On the caller's thread, which waits for this frame alone.
@@ -688,7 +698,8 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
     };
     let library = plan.subtitles.library()?;
     let mut composer = Composer::new(plan, library.as_ref())?;
-    let mut open: Option<(PathBuf, VideoDecoder)> = None;
+    // The decoder of the last clip's file, and how far the file it reads is shifted from it.
+    let mut open: Option<(PathBuf, VideoDecoder, f64)> = None;
     let mut composed = Vec::with_capacity(wanted.len());
     for &n in wanted {
         let segment = plan
@@ -704,17 +715,15 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
         let picture = match &segment.clip {
             None => Picture::Background,
             Some(shown) => {
-                if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
+                if open.as_ref().is_none_or(|(path, _, _)| *path != shown.path) {
                     drop(open.take());
-                    open = Some((
-                        shown.path.clone(),
-                        VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
-                    ));
+                    let (decoder, shift) = open_for_preview(shown, plan, copies, options)?;
+                    open = Some((shown.path.clone(), decoder, shift));
                 }
-                let decoder = &mut open.as_mut().expect("opened above").1;
+                let (_, decoder, shift) = open.as_mut().expect("opened above");
                 let at = (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
                 let frame = decoder
-                    .frames(at + SAME_TIME, f64::INFINITY)
+                    .frames(at - *shift + SAME_TIME, f64::INFINITY)
                     .next()
                     .transpose()
                     .map_err(|e| shown.in_file(e))?;
@@ -727,6 +736,28 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
         composed.push(composer.frame_at(n, picture)?);
     }
     Ok(composed)
+}
+
+/// A decoder for `shown`'s frames, and the seconds to take off a source time to find its frame in
+/// what it reads: the preview copy in `copies` when it is ready and holds at least the plan's
+/// size (or the source's whole size), otherwise the source with no shift. A copy that does not
+/// open is passed over for the source.
+fn open_for_preview(
+    shown: &Shown,
+    plan: &Plan,
+    copies: Option<&Path>,
+    options: VideoOptions,
+) -> Result<(VideoDecoder, f64), Error> {
+    if !shown.image
+        && let Some(copies) = copies
+        && let Preview::Ready(copy) = tandemcut_media::preview_in(&shown.path, Some(copies))
+        && (!copy.scaled || copy.width.max(copy.height) >= plan.width.max(plan.height))
+        && let Ok(decoder) = VideoDecoder::open(&copy.path, options)
+    {
+        return Ok((decoder, copy.shift));
+    }
+    let decoder = VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?;
+    Ok((decoder, 0.0))
 }
 
 /// The compose stage: places each picture on an output frame, then draws the subtitles on it.
@@ -954,6 +985,121 @@ mod tests {
         frames
     }
 
+    /// The mean luma of a frame's picture.
+    fn luma(frame: &VideoFrame) -> f64 {
+        let plane = &frame.planes[0];
+        let sum: u64 = (0..frame.height as usize)
+            .flat_map(|row| &plane.data[row * plane.stride..][..frame.width as usize])
+            .map(|&y| u64::from(y))
+            .sum();
+        sum as f64 / (f64::from(frame.width) * f64::from(frame.height))
+    }
+
+    #[test]
+    fn a_frame_on_its_own_reads_the_preview_copy_when_it_is_ready() {
+        let dir = std::env::temp_dir().join(format!("tandemcut-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("long-gop.mp4");
+        // One keyframe in 6 s; each frame's luma is 16 + 2 × its index.
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("color=c=gray:s=128x96:r=10:d=6,format=yuv420p,geq=lum='16+2*N':cb=128:cr=128")
+            .args([
+                "-c:v",
+                "libx264",
+                "-qp",
+                "8",
+                "-bf",
+                "2",
+                "-g",
+                "1000",
+                "-sc_threshold",
+                "0",
+            ])
+            .arg(&path)
+            .output();
+        match made {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => panic!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr)),
+            Err(_) => {
+                eprintln!("skipped: the ffmpeg command is not installed");
+                return;
+            }
+        }
+        let mut p = captions_only(&[]);
+        p.settings.width = 128;
+        p.settings.height = 96;
+        p.settings.fps = 10.0;
+        p.assets.push(
+            serde_json::from_value(
+                json!({"id": "a_v", "kind": "video", "path": path.to_str().unwrap()}),
+            )
+            .unwrap(),
+        );
+        p.tracks.insert(
+            0,
+            serde_json::from_value(json!({"id": "t_v", "kind": "video", "clips": [
+                {"id": "c_1", "asset": "a_v", "start": 0.0, "in": 0.0, "out": 6.0}
+            ]}))
+            .unwrap(),
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let wanted: Vec<u64> = (0..plan.frames).collect();
+        let source = compose_at(&plan, &wanted, None).unwrap();
+
+        // No copy yet: the source is read.
+        let copies = dir.join("cache/preview");
+        let missing = compose_at(&plan, &wanted, Some(&copies)).unwrap();
+        assert!(
+            missing
+                .iter()
+                .zip(&source)
+                .all(|(a, b)| a.planes == b.planes)
+        );
+
+        let Preview::Ready(copy) = tandemcut_media::make_preview_in(&path, &copies, 0.0).unwrap()
+        else {
+            panic!("a copy is made");
+        };
+        let from_copy = compose_at(&plan, &wanted, Some(&copies)).unwrap();
+        for (n, (ours, theirs)) in from_copy.iter().zip(&source).enumerate() {
+            assert!(
+                (luma(ours) - luma(theirs)).abs() < 2.0,
+                "frame {n}: luma {} from the copy, {} from the source",
+                luma(ours),
+                luma(theirs)
+            );
+        }
+
+        // The frames do come from the copy: moved by a second in its note, they are 10 frames on.
+        let note = copy.path.with_extension("json");
+        let mut text: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&note).unwrap()).unwrap();
+        text["shift"] = json!(copy.shift - 1.0);
+        std::fs::write(&note, text.to_string()).unwrap();
+        let moved = compose_at(&plan, &wanted, Some(&copies)).unwrap();
+        for n in 0..source.len() - 10 {
+            assert!(
+                (luma(&moved[n]) - luma(&source[n + 10])).abs() < 2.0,
+                "frame {n}: luma {}, frame {} of the source has {}",
+                luma(&moved[n]),
+                n + 10,
+                luma(&source[n + 10])
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_frame_on_its_own_is_the_frame_the_render_shows() {
         let (Some(wide), Some(square)) = (
@@ -993,7 +1139,7 @@ mod tests {
         let backward: Vec<u64> = forward.iter().rev().copied().collect();
         let scattered = [40, 3, 77, 33, 34, 0, 62, 20];
         for wanted in [&forward[..], &backward[..], &scattered[..]] {
-            let alone = compose_at(&plan, wanted).unwrap();
+            let alone = compose_at(&plan, wanted, None).unwrap();
             for (frame, &n) in alone.iter().zip(wanted) {
                 assert!(
                     frame.planes == all[n as usize].planes,

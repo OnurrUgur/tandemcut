@@ -22,6 +22,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D14 | Positioning | Our own editor, not a contribution to OpenCut; see Landscape | Accepted |
 | D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | Accepted |
 | D16 | Canonical file layout | Tools always write the project file in one fixed layout | Proposed (2026-12-12) |
+| D17 | Fast frames from sparse keyframes | Previews read a cached copy with a keyframe every 0.5 s; renders read the source | Proposed (2026-12-15) |
 
 ---
 
@@ -203,6 +204,18 @@ Rules:
 **Alternatives.** Plain `serde_json` pretty output (simpler, but about three times longer for captions, and `11.0` instead of `11`). Keeping each file's own layout (impossible to do reliably while also guaranteeing a stable hash).
 
 **Would change it.** If people find one-line objects harder to diff than one field per line, drop the one-line rule; the hash changes once.
+
+## D17. Preview copies for sources with sparse keyframes
+
+**Decision (proposed 2026-12-15, issues #100 and #122).** A video whose longest keyframe gap holds a lot of decoding gets a preview copy: the same frames at the same times, turned upright, at most 1920 pixels on the long side, with a keyframe every 0.5 s and no B-frames. "A lot" is the gap's length × the frame rate × the pixels of a frame, over what 2 s of 1080p at 30 fps holds. The copy is H.264 from VideoToolbox; where there is no VideoToolbox (Linux development builds) it is MJPEG, every frame a keyframe; with neither, no copy is made. Copies and a small note per source live in `<cache>/preview/`, named like probe results by path, size and modification time, so an edited file gets a new copy. `add`, `frame` and the MCP `add_asset` and picture tools start the copy in a background process (`tandemcut preview-copy`); a copy is written under another name and renamed, the note last, and a second process leaves a copy in progress alone. `frame`, `contact_sheet` and the MCP picture tools read the copy once its note says it is ready, and the source until then. **A render always reads the source.**
+
+**Why.** Decoding a frame starts at the keyframe before it. Screen recordings and some phone video put keyframes 10 s or more apart, so a frame near the end of a gap took about 2 s in the cloud test (#100), four times the 500 ms target of #18. Skipping non-reference frames while seeking saved about 25%, and only with B-frames; jumping to the nearest keyframe was fast but showed the wrong frame. Only a copy with short gaps met the target: 67 ms at 540p and 124 ms at 1080p in the worst place. Measured in `tandemcut-research/100-ilk-kare-denemesi.md`.
+
+**Cost.** Disk: a 1080p MJPEG copy of a 10 s test source was 61 MB; H.264 at 0.5 s keyframes is expected to be close to the source's size, which the Mac review measures. Time: the copy decodes and encodes the whole source once, in the background. A copy is not bit for bit the source, so a preview frame of such a source can differ slightly from the render's (within a few levels of brightness in the tests). The render stays exact.
+
+**Alternatives.** Making the copy on the first `frame` call and waiting for it (the first frame would take as long as the copy). Copies for every video (disk for sources that are already fast). A fixed 2 s gap threshold, as first proposed on #122 (it copies small screen recordings that decode fast anyway, and misses 4K video with 1 s gaps).
+
+**Would change it.** If copies use too much disk, cap the cache size and drop the oldest copies. If the threshold copies too much or too little on real footage, change the constant (`MOST_GAP_WORK`).
 
 ## D12. Licenses we accept
 
