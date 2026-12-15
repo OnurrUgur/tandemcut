@@ -1491,8 +1491,9 @@ fn outcome_failure(id: &str, outcome: &Value) -> Failure {
 /// `path` with `.`, `..` and links resolved, one name at a time from the start: each part that
 /// exists is resolved on disk, through links, and `..` steps back from what the path reached so
 /// far. So `missing/../link/x` follows `link` wherever it points, as the agent's later reads would
-/// (#117). `None` when a part exists but cannot be resolved (a dangling link, a link loop, a path
-/// too long to resolve): only a part that does not exist goes on by its name alone.
+/// (#117). `None` when a part cannot be resolved for any reason but not existing (a dangling link,
+/// a link loop, a name past the system's path length, a file in the middle of the path): only a
+/// part that is truly missing goes on by its name alone.
 fn resolved(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -1506,7 +1507,13 @@ fn resolved(path: &Path) -> Option<PathBuf> {
         }
         match out.canonicalize() {
             Ok(real) => out = real,
-            Err(_) if out.symlink_metadata().is_err() => {}
+            // Only a name that is truly missing goes on by its name. A name too long to look up,
+            // a loop, a folder that cannot be read or a file in the middle of the path cannot be
+            // checked, so they count as unresolved.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && matches!(out.symlink_metadata(),
+                        Err(m) if m.kind() == std::io::ErrorKind::NotFound) => {}
             Err(_) => return None,
         }
     }
@@ -1835,6 +1842,47 @@ mod tests {
             "this system resolves the whole path, so it tests nothing"
         );
         assert_eq!(resolved(&dir.join("s/linkout/secret.mp4")), None);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// The reviewer's exact shape on #119: the link to the deep folder resolves, to a path just
+    /// under the system's limit, and only the next name, a link outside, crosses it. Looking that
+    /// name up fails with a name too long, not with "not found", so it must not be trusted.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_link_whose_name_crosses_the_path_limit_is_not_trusted() {
+        const PATH_MAX: usize = if cfg!(target_os = "macos") {
+            1024
+        } else {
+            4096
+        };
+        let dir = scratch("limit");
+        let outside = scratch("limit-target");
+        // The deep folder's whole path: short enough to resolve, too short to add "/linkout".
+        let wanted = PATH_MAX - 4;
+        let mut left = wanted - dir.as_os_str().len();
+        let mut deep = PathBuf::new();
+        let mut letter = b'a';
+        while left > 0 {
+            let mut step = left.min(241);
+            if left - step == 1 {
+                step -= 1;
+            }
+            deep.push(char::from(letter).to_string().repeat(step - 1));
+            letter += 1;
+            left -= step;
+        }
+        fs::create_dir_all(dir.join(&deep)).unwrap();
+        assert_eq!(dir.join(&deep).as_os_str().len(), wanted);
+        std::os::unix::fs::symlink(&deep, dir.join("s")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("s/linkout")).unwrap();
+        assert!(dir.join("s").canonicalize().is_ok(), "s must resolve");
+        assert!(dir.join("s/linkout").exists(), "the short path opens");
+        assert_eq!(resolved(&dir.join("s/linkout/secret.mp4")), None);
+        // A file in the middle of a path cannot be opened either.
+        fs::write(dir.join("file"), "").unwrap();
+        assert_eq!(resolved(&dir.join("file/x.mp4")), None);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
     }
