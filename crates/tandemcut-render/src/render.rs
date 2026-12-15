@@ -1,15 +1,20 @@
-//! The first streaming render (#12): a project's video track and its sound, to an MP4, on the
+//! The first streaming render (#12): a project's picture tracks and its sound, to an MP4, on the
 //! CPU. It stays as the reference the GPU compositor is tested against (D3).
 //!
 //! Stages, each on its own thread at QoS "utility" and joined by queues of a few frames, so
 //! nothing holds the whole video (D10):
 //!
-//! 1. **Decode**: for output frame `n` at time `t`, the clip on the video track there, and its
-//!    frame showing at source time `in + (t − start)`. Each clip decodes straight through
-//!    ([`Hardware::Ranges`]: on VideoToolbox where it can); only a cut seeks.
-//! 2. **Compose**: the frame scaled onto the output size ([`Framing`]: `fill` crops the edges,
-//!    `fit` shows bars), or the background colour where no clip is; then the captions of the
-//!    subtitle tracks drawn on it with libass ([`Overlay`], #16).
+//! 1. **Decode**: for output frame `n` at time `t`, the clip showing there on each video track,
+//!    and its frame showing at source time `in + (t − start)`. Each clip decodes straight through
+//!    ([`Hardware::Ranges`]: on VideoToolbox where it can), with a decoder of its own per track,
+//!    so several clips decode at once; only a cut seeks. Video decodes to NV12, images to RGBA,
+//!    which keeps their alpha.
+//! 2. **Compose**: the layers, bottom track first, on the background colour ([`crate::compose`], #22):
+//!    each placed by its framing ([`Framing`]: `fill` crops the edges, `fit` shows bars) and its
+//!    transform, and blended by its opacity and alpha. A frame whose only layer is a video clip
+//!    with no transform and opacity 1 takes the single-clip path instead: the frame scaled onto
+//!    the output size in NV12 ([`Framer`]), with no blending. Then the captions of the subtitle
+//!    tracks are drawn on top with libass ([`Overlay`], #16).
 //! 3. **Mix**: the project's sound, from the [`Mixer`].
 //! 4. **Write**: H.264 on VideoToolbox and AAC, to MP4 with the index first ([`Mp4Writer`]).
 //!
@@ -20,8 +25,9 @@
 //! QoS whatever its creator's.
 //!
 //! Clips and captions start and end on the output's frame grid ([`frame_of`]): each covers
-//! frames `round(start × fps)` up to, not including, `round(end × fps)`. Where clips overlap, the
-//! later one shows from its start.
+//! frames `round(start × fps)` up to, not including, `round(end × fps)`. Where clips on one track
+//! overlap, the later one shows from its start. A video clip with no transform, opacity 1 and
+//! `fill` covers the whole frame, so the tracks below it are neither decoded nor drawn there.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
@@ -39,6 +45,7 @@ use tandemcut_media::{
 
 use crate::audio::{BLOCK_FRAMES, DEFAULT_SAMPLE_RATE, Mixer};
 use crate::captions::{Overlay, Subtitles};
+use crate::compose::{Compositor, Layer, Look};
 use crate::system::{self, Memory};
 
 /// Frames each queue between two stages holds.
@@ -292,29 +299,35 @@ pub(crate) struct Plan {
     pub(crate) first: i64,
     /// Frames to write.
     pub(crate) frames: u64,
-    /// Runs of output frames with one clip, or none, in order; they cover every frame.
-    segments: Vec<Segment>,
+    /// Runs of output frames with the same layers showing, in order; they cover every frame.
+    runs: Vec<Run>,
+    /// Video tracks: layers name theirs by its place among them, 0 at the bottom.
+    tracks: usize,
     /// What the compose stage draws over every frame.
     subtitles: Subtitles,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Segment {
+struct Run {
     /// Output frames `[from, to)`, counted from the first one written.
     from: u64,
     to: u64,
-    /// The clip showing there; `None` for the background.
-    clip: Option<Shown>,
+    /// The clips showing there, bottom to top; none for the background alone.
+    layers: Vec<Shown>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Shown {
+    /// Its video track's place among the video tracks, 0 at the bottom.
+    track: usize,
     path: PathBuf,
-    /// Timeline time of the clip's start, and the source time shown then.
+    /// Timeline time of the clip's start and end, and the source time shown at its start.
     start: f64,
+    end: f64,
     source_in: f64,
-    framing: Framing,
-    /// A still picture: it decodes to one frame, so none is an error.
+    look: Look,
+    /// A still picture: it decodes to one frame, so none is an error. It decodes to RGBA, with
+    /// its alpha; video decodes to NV12.
     image: bool,
 }
 
@@ -355,6 +368,35 @@ impl Shown {
             frame => Ok(frame),
         }
     }
+
+    /// The source time showing at timeline time `t`.
+    fn source(&self, t: f64) -> f64 {
+        (self.source_in + t - self.start).max(self.source_in)
+    }
+
+    /// The source time from which no frame shows on the timeline at `fps`: the time of the first
+    /// frame of the grid after the clip.
+    fn source_end(&self, fps: f64) -> f64 {
+        self.source(frame_of(self.end, fps) as f64 / fps)
+    }
+
+    /// How its file is decoded: video as NV12, images as RGBA.
+    fn options(&self, threads: usize) -> VideoOptions {
+        VideoOptions {
+            format: if self.image {
+                PixelFormat::Rgba
+            } else {
+                PixelFormat::Nv12
+            },
+            threads,
+            hardware: Hardware::Ranges,
+        }
+    }
+
+    /// Whether it hides everything below it, wherever it is.
+    fn covers(&self) -> bool {
+        !self.image && self.look.covers()
+    }
 }
 
 impl Plan {
@@ -383,27 +425,24 @@ impl Plan {
             .as_deref()
             .map_or(Ok(Yuv::from_rgb(0, 0, 0)), parse_color)?;
 
-        // Picture clips of the video track: (start, end, what shows).
-        let mut tracks = project
+        // Picture clips of each video track, bottom to top: (start, end, what shows).
+        let tracks: Vec<Vec<(f64, f64, Shown)>> = project
             .tracks
             .iter()
             .filter(|t| t.kind == TrackKind::Video)
-            .map(|t| picture_clips(project, base, t))
-            .filter(|clips| !clips.is_empty());
-        let clips = tracks.next().unwrap_or_default();
-        if tracks.next().is_some() {
-            return Err(Error::Media(
-                "this render takes one video track with clips; more come with the GPU compositor \
-                 (D3)"
-                    .into(),
-            ));
-        }
+            .enumerate()
+            .map(|(i, t)| picture_clips(project, base, t, i))
+            .collect();
 
         let subtitles = Subtitles::new(project, base)?;
         let (from, to) = match options.range {
             Some(range) => range,
             None => {
-                let video_end = clips.iter().map(|c| c.1).fold(subtitles.end, f64::max);
+                let video_end = tracks
+                    .iter()
+                    .flatten()
+                    .map(|c| c.1)
+                    .fold(subtitles.end, f64::max);
                 (0.0, video_end.max(Mixer::new(project, base).duration()))
             }
         };
@@ -416,23 +455,59 @@ impl Plan {
         }
         let frames = (last - first) as u64;
 
-        // The clip showing at each output frame: the last one, by start, covering it.
-        let mut showing: Vec<Option<usize>> = vec![None; frames as usize];
-        for (i, (start, end, _)) in clips.iter().enumerate() {
-            let (a, b) = (grid(*start).max(first), grid(*end).min(last));
-            for n in a..b {
-                showing[(n - first) as usize] = Some(i);
+        // Each track's runs of one clip, or none: the clip showing at each output frame is the
+        // last one, by start, covering it.
+        let showing: Vec<Vec<(u64, u64, Option<usize>)>> = tracks
+            .iter()
+            .map(|clips| {
+                let mut showing: Vec<Option<usize>> = vec![None; frames as usize];
+                for (i, (start, end, _)) in clips.iter().enumerate() {
+                    let (a, b) = (grid(*start).max(first), grid(*end).min(last));
+                    for n in a..b {
+                        showing[(n - first) as usize] = Some(i);
+                    }
+                }
+                let mut runs: Vec<(u64, u64, Option<usize>)> = Vec::new();
+                for (n, clip) in showing.into_iter().enumerate() {
+                    let n = n as u64;
+                    match runs.last_mut() {
+                        Some(run) if run.2 == clip => run.1 = n + 1,
+                        _ => runs.push((n, n + 1, clip)),
+                    }
+                }
+                runs
+            })
+            .collect();
+
+        // Where any track changes, the layers do.
+        let mut cuts: Vec<u64> = showing.iter().flatten().map(|run| run.0).collect();
+        cuts.extend([0, frames]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut at = vec![0; tracks.len()];
+        let mut runs: Vec<Run> = Vec::new();
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let mut layers: Vec<Shown> = Vec::new();
+            for (track, track_runs) in showing.iter().enumerate() {
+                while track_runs[at[track]].1 <= a {
+                    at[track] += 1;
+                }
+                if let Some(i) = track_runs[at[track]].2 {
+                    layers.push(tracks[track][i].2.clone());
+                }
             }
-        }
-        let mut segments: Vec<Segment> = Vec::new();
-        for (n, clip) in showing.iter().enumerate() {
-            let n = n as u64;
-            match segments.last_mut() {
-                Some(s) if s.clip.as_ref() == clip.map(|i| &clips[i].2) => s.to = n + 1,
-                _ => segments.push(Segment {
-                    from: n,
-                    to: n + 1,
-                    clip: clip.map(|i| clips[i].2.clone()),
+            // What a covering layer hides is never decoded; what cannot show is left out.
+            if let Some(top) = layers.iter().rposition(Shown::covers) {
+                layers.drain(..top);
+            }
+            layers.retain(|layer| layer.look.is_visible());
+            match runs.last_mut() {
+                Some(run) if run.layers == layers => run.to = b,
+                _ => runs.push(Run {
+                    from: a,
+                    to: b,
+                    layers,
                 }),
             }
         }
@@ -444,7 +519,8 @@ impl Plan {
             background,
             first,
             frames,
-            segments,
+            runs,
+            tracks: tracks.len(),
             subtitles,
         })
     }
@@ -452,6 +528,19 @@ impl Plan {
     /// Timeline time of output frame `n`.
     pub(crate) fn time(&self, n: u64) -> f64 {
         (self.first + n as i64) as f64 / self.fps
+    }
+
+    /// The run holding output frame `n`.
+    fn run(&self, n: u64) -> Result<&Run, Error> {
+        self.runs
+            .iter()
+            .find(|r| r.from <= n && n < r.to)
+            .ok_or_else(|| {
+                Error::Media(format!(
+                    "frame {n} is past the end ({} frames)",
+                    self.frames
+                ))
+            })
     }
 }
 
@@ -461,12 +550,14 @@ pub(crate) fn frame_of(seconds: f64, fps: f64) -> i64 {
     (seconds * fps).round() as i64
 }
 
-/// The clips of `track` that show a picture (video and images), sorted by start, as
-/// `(start, end, what shows)`. Text clips are left out: text comes later.
+/// The clips of `track`, the video track at place `index` among them, that show a picture
+/// (video and images), sorted by start, as `(start, end, what shows)`. Text clips are left out:
+/// text comes later.
 fn picture_clips(
     project: &Project,
     base: &Path,
     track: &tandemcut_core::Track,
+    index: usize,
 ) -> Vec<(f64, f64, Shown)> {
     let mut clips: Vec<_> = track
         .clips()
@@ -489,10 +580,12 @@ fn picture_clips(
                 clip.start,
                 end,
                 Shown {
+                    track: index,
                     path: base.join(&asset.path),
                     start: clip.start,
+                    end,
                     source_in: clip.source_in.unwrap_or(0.0),
-                    framing,
+                    look: Look::of(clip, framing),
                     image,
                 },
             ))
@@ -515,12 +608,9 @@ fn parse_color(color: &str) -> Result<Yuv, Error> {
     }
 }
 
-/// A picture on its way from decode to compose.
-enum Picture {
-    Background,
-    /// A decoded frame, shared while it shows for several output frames.
-    Frame(Arc<VideoFrame>, Framing),
-}
+/// A picture on its way from decode to compose: the decoded frame of each layer showing, bottom
+/// to top, each shared while it shows for several output frames. None: the background alone.
+struct Picture(Vec<(Arc<VideoFrame>, Look)>);
 
 /// Starts the stages and waits for them.
 /// Writes to `part`; errors name `output`.
@@ -649,75 +739,127 @@ fn sample_rate(project: &Project) -> u32 {
         .max(1)
 }
 
-/// Decodes the frame showing at each output frame, in order, and hands it to `sink`, which says
-/// whether to go on.
+/// Decodes the layers showing at each output frame, in order, and hands them to `sink`, which
+/// says whether to go on.
 fn decode(
     plan: &Plan,
     damage: &Damage,
     sink: &mut dyn FnMut(Picture) -> bool,
 ) -> Result<(), Error> {
-    let mut open: Option<(PathBuf, VideoDecoder)> = None;
-    let result = decode_with(plan, &mut open, damage, sink);
-    // The last file's damage: each earlier one's was noted when the next file opened.
-    if let Some((path, decoder)) = &open {
-        damage.note(path, decoder);
+    let mut slots: Vec<Option<Slot>> = (0..plan.tracks).map(|_| None).collect();
+    let result = decode_with(plan, &mut slots, damage, sink);
+    // The last files' damage: each earlier one's was noted when the next file on its track opened.
+    for slot in slots.iter().flatten() {
+        damage.note(&slot.path, &slot.decoder);
     }
     result
 }
 
-/// [`decode`], with the decoder of the file read last left in `open`.
+/// What one video track reads, for [`decode`]: the decoder of the last clip's file, which the next
+/// clip from the same file seeks in, and where it is in the clip.
+struct Slot {
+    path: PathBuf,
+    image: bool,
+    decoder: VideoDecoder,
+    /// The clip read, and the output frame after the last one it gave: a run that starts there
+    /// with the same clip reads on without a seek.
+    clip: Shown,
+    upto: u64,
+    /// Source times the frames are read between, as [`VideoDecoder::frames`] takes them.
+    from: f64,
+    end: f64,
+    /// The frame showing, and the next one, read ahead.
+    showing: Option<Arc<VideoFrame>>,
+    next: Option<VideoFrame>,
+}
+
+impl Slot {
+    /// Starts reading `layer` from output frame `n`, in `slot`'s decoder when it has the same
+    /// file, else in a new one.
+    fn start(
+        slot: &mut Option<Slot>,
+        layer: &Shown,
+        plan: &Plan,
+        n: u64,
+        damage: &Damage,
+    ) -> Result<(), Error> {
+        let (from, end) = (layer.source(plan.time(n)), layer.source_end(plan.fps));
+        let decoder = match slot.take() {
+            Some(old) if old.path == layer.path && old.image == layer.image => old.decoder,
+            old => {
+                // The old file's decoder goes before the new one opens.
+                if let Some(old) = old {
+                    damage.note(&old.path, &old.decoder);
+                }
+                // On this thread, at utility (see the module's notes).
+                VideoDecoder::open(&layer.path, layer.options(1)).map_err(|e| layer.in_file(e))?
+            }
+        };
+        let mut s = Slot {
+            path: layer.path.clone(),
+            image: layer.image,
+            decoder,
+            clip: layer.clone(),
+            upto: n,
+            from,
+            end,
+            showing: None,
+            next: None,
+        };
+        let mut frames = s.decoder.frames(from, end);
+        let first = frames.next().transpose().map_err(|e| layer.in_file(e))?;
+        s.next = layer.check_some(first, frames.damaged())?;
+        *slot = Some(s);
+        Ok(())
+    }
+
+    /// The frame showing at output frame `n`, reading on as far as it needs; `None` for a file
+    /// with no frames there.
+    fn at(&mut self, plan: &Plan, n: u64) -> Result<Option<Arc<VideoFrame>>, Error> {
+        let at = self.clip.source(plan.time(n));
+        // The last frame that starts by `at`; the first one even if it starts later.
+        while let Some(frame) = self
+            .next
+            .take_if(|f| self.showing.is_none() || f.pts <= at + SAME_TIME)
+        {
+            self.showing = Some(Arc::new(frame));
+            self.next = match self.decoder.next_frame() {
+                // Past the clip, as `VideoDecoder::frames` would stop.
+                Ok(Some(f)) if f.pts >= self.end - 1e-9 && f.pts > self.from + 1e-9 => None,
+                next => next.map_err(|e| self.clip.in_file(e))?,
+            };
+        }
+        self.upto = n + 1;
+        Ok(self.showing.clone())
+    }
+}
+
+/// [`decode`], with what each track reads left in `slots`.
 fn decode_with(
     plan: &Plan,
-    open: &mut Option<(PathBuf, VideoDecoder)>,
+    slots: &mut [Option<Slot>],
     damage: &Damage,
     sink: &mut dyn FnMut(Picture) -> bool,
 ) -> Result<(), Error> {
-    let options = VideoOptions {
-        format: PixelFormat::Nv12,
-        // On this thread, at utility (see the module's notes).
-        threads: 1,
-        hardware: Hardware::Ranges,
-    };
-    // The decoder of the last clip's file: the next clip from the same file seeks in it.
-    for segment in &plan.segments {
-        let Some(shown) = &segment.clip else {
-            for _ in segment.from..segment.to {
-                if !sink(Picture::Background) {
-                    return Ok(());
+    for run in &plan.runs {
+        for layer in &run.layers {
+            let slot = &mut slots[layer.track];
+            let goes_on = slot
+                .as_ref()
+                .is_some_and(|s| s.clip == *layer && s.upto == run.from);
+            if !goes_on {
+                Slot::start(slot, layer, plan, run.from, damage)?;
+            }
+        }
+        for n in run.from..run.to {
+            let mut shown = Vec::with_capacity(run.layers.len());
+            for layer in &run.layers {
+                let slot = slots[layer.track].as_mut().expect("started above");
+                if let Some(frame) = slot.at(plan, n)? {
+                    shown.push((frame, layer.look));
                 }
             }
-            continue;
-        };
-        if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
-            // The old file's decoder goes before the new one opens.
-            if let Some((path, decoder)) = open.take() {
-                damage.note(&path, &decoder);
-            }
-            *open = Some((
-                shown.path.clone(),
-                VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
-            ));
-        }
-        let decoder = &mut open.as_mut().expect("opened above").1;
-        let source = |n: u64| (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
-        let end = source(segment.to - 1) + 1.0 / plan.fps;
-        let mut frames = decoder.frames(source(segment.from), end);
-        let mut showing: Option<Arc<VideoFrame>> = None;
-        let first = frames.next().transpose().map_err(|e| shown.in_file(e))?;
-        let mut next = shown.check_some(first, frames.damaged())?;
-        for n in segment.from..segment.to {
-            let at = source(n);
-            // The last frame that starts by `at`; the first one even if it starts later.
-            while let Some(frame) = next.take_if(|f| showing.is_none() || f.pts <= at + SAME_TIME) {
-                showing = Some(Arc::new(frame));
-                next = frames.next().transpose().map_err(|e| shown.in_file(e))?;
-            }
-            let picture = match &showing {
-                Some(frame) => Picture::Frame(Arc::clone(frame), shown.framing),
-                // A file with no frames there.
-                None => Picture::Background,
-            };
-            if !sink(picture) {
+            if !sink(Picture(shown)) {
                 return Ok(());
             }
         }
@@ -726,9 +868,10 @@ fn decode_with(
 }
 
 /// Output frames `wanted` (in any order) of `plan`, each decoded and composed on its own, as the
-/// render would show them: what [`crate::still`] is made of. Each is found by a seek to the
-/// source frame showing at its time, where [`decode`] reads on from the last one; both take the
-/// last frame that starts by that time.
+/// render would show them, with the same [`Composer`]: what [`crate::still`] is made of. Each
+/// layer's frame is found by a seek to the source frame showing at its time, in a decoder of its
+/// own for each track, where [`decode`] reads on from the last one; both take the last frame
+/// that starts by that time.
 ///
 /// The seeks decode on VideoToolbox where the render does: software and VideoToolbox can give a
 /// 10-bit source different pictures, and the frame must be the render's (#100).
@@ -747,58 +890,48 @@ pub(crate) fn compose_at(
     copies: Option<&Path>,
     damage: &Damage,
 ) -> Result<Vec<Arc<VideoFrame>>, Error> {
-    let options = VideoOptions {
-        format: PixelFormat::Nv12,
-        // On the caller's thread, which waits for this frame alone.
-        threads: default_threads(),
-        hardware: Hardware::Ranges,
-    };
+    // On the caller's thread, which waits for this frame alone.
+    let threads = default_threads();
     let library = plan.subtitles.library()?;
     let mut composer = Composer::new(plan, library.as_ref())?;
-    // What the last clip's file is read from.
-    let mut open: Option<Reading> = None;
+    // What each track's last clip's file is read from.
+    let mut open: Vec<Option<Reading>> = (0..plan.tracks).map(|_| None).collect();
     let mut composed = Vec::with_capacity(wanted.len());
     for &n in wanted {
-        let segment = plan
-            .segments
-            .iter()
-            .find(|s| s.from <= n && n < s.to)
-            .ok_or_else(|| {
-                Error::Media(format!(
-                    "frame {n} is past the end ({} frames)",
-                    plan.frames
-                ))
-            })?;
-        let picture = match &segment.clip {
-            None => Picture::Background,
-            Some(shown) => {
-                if open
-                    .as_ref()
-                    .is_none_or(|reading| reading.path != shown.path)
-                {
-                    if let Some(reading) = open.take() {
-                        reading.note(damage);
-                    }
-                    open = Some(open_for_preview(shown, plan, copies, options)?);
+        let run = plan.run(n)?;
+        let mut layers = Vec::with_capacity(run.layers.len());
+        for shown in &run.layers {
+            let slot = &mut open[shown.track];
+            if slot
+                .as_ref()
+                .is_none_or(|reading| reading.path != shown.path || reading.image != shown.image)
+            {
+                if let Some(reading) = slot.take() {
+                    reading.note(damage);
                 }
-                let reading = open.as_mut().expect("opened above");
-                let at = (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
-                reading.latest = reading.latest.max(at);
-                let frame = reading
-                    .decoder
-                    .frames(at - reading.shift + SAME_TIME, f64::INFINITY)
-                    .next()
-                    .transpose()
-                    .map_err(|e| shown.in_file(e))?;
-                match shown.check_some(frame, reading.decoder.damaged())? {
-                    Some(frame) => Picture::Frame(Arc::new(frame), shown.framing),
-                    None => Picture::Background,
-                }
+                *slot = Some(open_for_preview(
+                    shown,
+                    plan,
+                    copies,
+                    shown.options(threads),
+                )?);
             }
-        };
-        composed.push(composer.frame_at(n, picture)?);
+            let reading = slot.as_mut().expect("opened above");
+            let at = shown.source(plan.time(n));
+            reading.latest = reading.latest.max(at);
+            let frame = reading
+                .decoder
+                .frames(at - reading.shift + SAME_TIME, f64::INFINITY)
+                .next()
+                .transpose()
+                .map_err(|e| shown.in_file(e))?;
+            if let Some(frame) = shown.check_some(frame, reading.decoder.damaged())? {
+                layers.push((Arc::new(frame), shown.look));
+            }
+        }
+        composed.push(composer.frame_at(n, Picture(layers))?);
     }
-    if let Some(reading) = &open {
+    for reading in open.iter().flatten() {
         reading.note(damage);
     }
     Ok(composed)
@@ -855,6 +988,8 @@ impl Damage {
 struct Reading {
     /// The source.
     path: PathBuf,
+    /// Decoded as an image, to RGBA.
+    image: bool,
     decoder: VideoDecoder,
     /// Seconds to take off a source time to find its frame in what `decoder` reads.
     shift: f64,
@@ -894,6 +1029,7 @@ fn open_for_preview(
     {
         return Ok(Reading {
             path: shown.path.clone(),
+            image: shown.image,
             decoder,
             shift: copy.shift,
             copied_damage: Some(copy.damaged),
@@ -903,6 +1039,7 @@ fn open_for_preview(
     let decoder = VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?;
     Ok(Reading {
         path: shown.path.clone(),
+        image: shown.image,
         decoder,
         shift: 0.0,
         copied_damage: None,
@@ -911,16 +1048,19 @@ fn open_for_preview(
 }
 
 /// The compose stage: places each picture on an output frame, then draws the subtitles on it.
-/// Frames are shared, not copied: a decoded frame of the output's size goes on as it is, and a
-/// frame that shows again, or the background, is the same frame each time, as long as the
+/// Frames are shared, not copied: a lone decoded frame of the output's size goes on as it is, and
+/// a picture that shows again, or the background, is the same frame each time, as long as the
 /// subtitles over it do not change.
 struct Composer<'a> {
     plan: &'a Plan,
     framer: Framer,
+    compositor: Compositor,
     size: (u32, u32),
     background: Arc<VideoFrame>,
-    /// The last decoded frame and what it became.
+    /// The last lone plain frame and what it became.
     last: Option<(Arc<VideoFrame>, Framing, Arc<VideoFrame>)>,
+    /// The last layers composed and what they became.
+    last_layers: Option<(Picture, Arc<VideoFrame>)>,
     /// `None` without subtitles.
     overlay: Option<Overlay<'a>>,
     /// The output frame the next picture is for.
@@ -942,7 +1082,9 @@ impl<'a> Composer<'a> {
             background: Arc::new(framer.blank()),
             size: (plan.width, plan.height),
             framer,
+            compositor: Compositor::new(plan.width, plan.height, plan.background),
             last: None,
+            last_layers: None,
             overlay,
             next: 0,
         })
@@ -964,22 +1106,53 @@ impl<'a> Composer<'a> {
     }
 
     fn place(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
-        match picture {
-            Picture::Background => Ok(Arc::clone(&self.background)),
-            // Already the output's size: fill and fit both show all of it.
-            Picture::Frame(frame, _) if (frame.width, frame.height) == self.size => Ok(frame),
-            Picture::Frame(frame, framing) => {
-                if let Some((last, f, done)) = &self.last
-                    && Arc::ptr_eq(last, &frame)
-                    && *f == framing
+        let Picture(layers) = picture;
+        match &layers[..] {
+            [] => Ok(Arc::clone(&self.background)),
+            [(frame, look)] if frame.format == PixelFormat::Nv12 && look.is_plain() => {
+                self.place_plain(Arc::clone(frame), look.framing)
+            }
+            _ => {
+                if let Some((Picture(last), done)) = &self.last_layers
+                    && last.len() == layers.len()
+                    && last
+                        .iter()
+                        .zip(&layers)
+                        .all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1)
                 {
                     return Ok(Arc::clone(done));
                 }
-                let done = Arc::new(self.framer.place(&frame, framing)?);
-                self.last = Some((frame, framing, Arc::clone(&done)));
+                let drawn: Vec<Layer<'_>> = layers
+                    .iter()
+                    .map(|(frame, look)| Layer { frame, look: *look })
+                    .collect();
+                let done = Arc::new(self.compositor.compose(&drawn));
+                self.last_layers = Some((Picture(layers), Arc::clone(&done)));
                 Ok(done)
             }
         }
+    }
+
+    /// One video frame with no transform and opacity 1: scaled onto the output in NV12, with no
+    /// blending, as the render always did (and as fast).
+    fn place_plain(
+        &mut self,
+        frame: Arc<VideoFrame>,
+        framing: Framing,
+    ) -> Result<Arc<VideoFrame>, Error> {
+        // Already the output's size: fill and fit both show all of it.
+        if (frame.width, frame.height) == self.size {
+            return Ok(frame);
+        }
+        if let Some((last, f, done)) = &self.last
+            && Arc::ptr_eq(last, &frame)
+            && *f == framing
+        {
+            return Ok(Arc::clone(done));
+        }
+        let done = Arc::new(self.framer.place(&frame, framing)?);
+        self.last = Some((frame, framing, Arc::clone(&done)));
+        Ok(done)
     }
 }
 
@@ -1083,7 +1256,7 @@ mod tests {
         let library = plan.subtitles.library().unwrap();
         let mut composer = Composer::new(plan, library.as_ref()).unwrap();
         (0..plan.frames)
-            .map(|_| composer.frame(Picture::Background).unwrap())
+            .map(|_| composer.frame(Picture(Vec::new())).unwrap())
             .collect()
     }
 
@@ -1434,10 +1607,10 @@ mod tests {
         );
         let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
         let cut = plan
-            .segments
+            .runs
             .iter()
-            .find(|s| s.clip.is_some())
-            .map(|s| s.from)
+            .find(|r| !r.layers.is_empty())
+            .map(|r| r.from)
             .unwrap();
         assert_eq!(cut, 37);
         // Composed from the background alone: only the caption tells the frames apart.
@@ -1446,5 +1619,469 @@ mod tests {
             .find(|&n| !Arc::ptr_eq(&frames[n], &frames[0]))
             .unwrap();
         assert_eq!(caption as u64, cut);
+    }
+
+    /// A one-frame PNG made with the ffmpeg command from the lavfi filter graph `graph`, in a
+    /// folder of this test run. `None` without the command.
+    fn png(name: &str, graph: &str) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("tandemcut-layers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                graph,
+                "-frames:v",
+                "1",
+            ])
+            .arg(&path)
+            .output();
+        match made {
+            Ok(out) if out.status.success() => Some(path),
+            Ok(out) => panic!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr)),
+            Err(_) => {
+                eprintln!("skipped: the ffmpeg command is not installed");
+                None
+            }
+        }
+    }
+
+    /// The 320 × 180, 30 fps project of [`captions_only`] on `background`, with `captions`, the
+    /// files `assets` as `(id, kind, path)`, and one video track for each list of clips in
+    /// `tracks`, in order: the first at the bottom.
+    fn layered(
+        background: &str,
+        captions: &[(f64, f64)],
+        assets: &[(&str, &str, &Path)],
+        tracks: &[serde_json::Value],
+    ) -> Project {
+        let mut p = captions_only(captions);
+        p.settings.background = Some(background.to_owned());
+        for (id, kind, path) in assets {
+            p.assets.push(
+                serde_json::from_value(
+                    json!({"id": id, "kind": kind, "path": path.to_str().unwrap()}),
+                )
+                .unwrap(),
+            );
+        }
+        for (i, clips) in tracks.iter().enumerate() {
+            p.tracks.insert(
+                i,
+                serde_json::from_value(json!({"id": format!("t_{i}"), "kind": "video",
+                    "clips": clips}))
+                .unwrap(),
+            );
+        }
+        p
+    }
+
+    /// Output frame `n` of `p`, as a frame or a still shows it.
+    fn frame_of_project(p: &Project, n: u64) -> Arc<VideoFrame> {
+        let plan = Plan::new(p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        compose_at(&plan, &[n], None, &Damage::default())
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    /// The colour of pixel `(x, y)` of an NV12 frame.
+    fn colour(frame: &VideoFrame, x: usize, y: usize) -> Yuv {
+        let (luma, chroma) = (&frame.planes[0], &frame.planes[1]);
+        let at = (y / 2) * chroma.stride + x / 2 * 2;
+        Yuv {
+            y: luma.data[y * luma.stride + x],
+            u: chroma.data[at],
+            v: chroma.data[at + 1],
+        }
+    }
+
+    /// Whether two colours are within `by` of each other in each component.
+    fn near(a: Yuv, b: Yuv, by: u8) -> bool {
+        a.y.abs_diff(b.y) <= by && a.u.abs_diff(b.u) <= by && a.v.abs_diff(b.v) <= by
+    }
+
+    fn rgb(r: u8, g: u8, b: u8) -> Yuv {
+        Yuv::from_rgb(r, g, b)
+    }
+
+    #[test]
+    fn every_picture_track_shows_at_once_the_first_at_the_bottom() {
+        let (Some(red), Some(blue)) = (
+            png("red.png", "color=c=red:s=64x36,format=rgb24"),
+            png("blue.png", "color=c=blue:s=64x36,format=rgb24"),
+        ) else {
+            return;
+        };
+        let assets = [
+            ("a_red", "image", red.as_path()),
+            ("a_blue", "image", blue.as_path()),
+        ];
+        let full = |asset: &str| {
+            json!([{"id": format!("c_{asset}"), "asset": asset,
+            "start": 0, "duration": 1.0}])
+        };
+        let half = |asset: &str| {
+            json!([{"id": format!("c_{asset}"), "asset": asset,
+            "start": 0, "duration": 1.0, "transform": {"scale": 0.5}}])
+        };
+        // Blue at half size over red: blue in the middle, red around it.
+        let p = layered("#000000", &[], &assets, &[full("a_red"), half("a_blue")]);
+        let frame = frame_of_project(&p, 0);
+        assert!(near(colour(&frame, 160, 90), rgb(0, 0, 255), 1));
+        assert!(near(colour(&frame, 20, 20), rgb(255, 0, 0), 1));
+        // The other way round, the whole red picture hides the small blue one.
+        let p = layered("#000000", &[], &assets, &[half("a_blue"), full("a_red")]);
+        let frame = frame_of_project(&p, 0);
+        assert!(near(colour(&frame, 160, 90), rgb(255, 0, 0), 1));
+        // Both still decode and draw: neither is a video that hides what is below for sure.
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        assert_eq!(plan.runs[0].layers.len(), 2);
+    }
+
+    #[test]
+    fn a_transform_scales_moves_and_turns_a_picture_clockwise() {
+        // Red over green, square: fitted into 320 × 180 it is 180 × 180 in the middle.
+        let Some(halves) = png(
+            "halves.png",
+            "color=c=red:s=64x32[a];color=c=lime:s=64x32[b];[a][b]vstack,format=rgb24",
+        ) else {
+            return;
+        };
+        let background = rgb(0x33, 0x44, 0x55);
+        let clip = |transform: serde_json::Value| {
+            json!([{"id": "c_1", "asset": "a_img", "start": 0, "duration": 1.0,
+                "transform": transform}])
+        };
+        let assets = [("a_img", "image", halves.as_path())];
+        let (red, green) = (rgb(255, 0, 0), rgb(0, 255, 0));
+
+        // Half size, centred at a quarter of the width and height: 90 × 90 around (80, 45).
+        let p = layered(
+            "#334455",
+            &[],
+            &assets,
+            &[clip(json!({"scale": 0.5, "x": 0.25, "y": 0.25}))],
+        );
+        let frame = frame_of_project(&p, 0);
+        assert!(near(colour(&frame, 80, 20), red, 1));
+        assert!(near(colour(&frame, 80, 70), green, 1));
+        assert!(near(colour(&frame, 140, 45), background, 1));
+        assert!(near(colour(&frame, 240, 135), background, 1));
+        // Its edges, 35 and 125 across, cut through a 2 × 2 chroma block: the colours are whole
+        // a block away from them.
+        assert!(near(colour(&frame, 33, 20), background, 1));
+        assert!(near(colour(&frame, 37, 20), red, 1));
+        assert!(near(colour(&frame, 122, 70), green, 1));
+        assert!(near(colour(&frame, 127, 70), background, 1));
+        // On the edge itself, luma is whole on either side; the shared chroma is half and half.
+        let edge = colour(&frame, 34, 20);
+        assert_eq!(edge.y, background.y);
+        assert!(
+            edge.v
+                .abs_diff(((u16::from(background.v) + u16::from(red.v)) / 2) as u8)
+                <= 1
+        );
+
+        // A quarter turn clockwise: the top half (red) goes to the right, the bottom to the left.
+        let p = layered("#334455", &[], &assets, &[clip(json!({"rotation": 90}))]);
+        let frame = frame_of_project(&p, 0);
+        assert!(near(colour(&frame, 200, 90), red, 1));
+        assert!(near(colour(&frame, 120, 90), green, 1));
+        assert!(near(colour(&frame, 20, 90), background, 1));
+    }
+
+    #[test]
+    fn opacity_and_an_images_own_alpha_blend_it_over_what_is_below() {
+        let (Some(white), Some(half), Some(clear)) = (
+            png("white.png", "color=c=white:s=64x36,format=rgb24"),
+            png("half-white.png", "color=c=white@0.5:s=64x36,format=rgba"),
+            png("clear.png", "color=c=white@0.0:s=64x36,format=rgba"),
+        ) else {
+            return;
+        };
+        let clip = |asset: &str, opacity: f64| {
+            json!([{"id": format!("c_{asset}"), "asset": asset, "start": 0,
+                "duration": 1.0, "opacity": opacity}])
+        };
+        let assets = [
+            ("a_white", "image", white.as_path()),
+            ("a_half", "image", half.as_path()),
+            ("a_clear", "image", clear.as_path()),
+        ];
+        // White (Y 235) at half opacity on black (Y 16): 125.5, so 126, within 1 for rounding.
+        let p = layered("#000000", &[], &assets, &[clip("a_white", 0.5)]);
+        let at = colour(&frame_of_project(&p, 0), 100, 100);
+        assert!(
+            near(
+                at,
+                Yuv {
+                    y: 126,
+                    u: 128,
+                    v: 128
+                },
+                1
+            ),
+            "{at:?}"
+        );
+        // White with alpha 127 of 255 in the file: 16 + 219 × 127 / 255 = 125.07.
+        let p = layered("#000000", &[], &assets, &[clip("a_half", 1.0)]);
+        let at = colour(&frame_of_project(&p, 0), 100, 100);
+        assert!(
+            near(
+                at,
+                Yuv {
+                    y: 125,
+                    u: 128,
+                    v: 128
+                },
+                1
+            ),
+            "{at:?}"
+        );
+        // Both: a quarter of white, about. And a picture with no alpha at all shows nothing.
+        let p = layered("#000000", &[], &assets, &[clip("a_half", 0.5)]);
+        let at = colour(&frame_of_project(&p, 0), 100, 100);
+        assert!(
+            near(
+                at,
+                Yuv {
+                    y: 71,
+                    u: 128,
+                    v: 128
+                },
+                1
+            ),
+            "{at:?}"
+        );
+        let p = layered(
+            "#000000",
+            &[],
+            &assets,
+            &[clip("a_white", 1.0), clip("a_clear", 1.0)],
+        );
+        let at = colour(&frame_of_project(&p, 0), 100, 100);
+        assert_eq!(at, rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn captions_are_drawn_over_every_layer() {
+        let (Some(red), Some(blue)) = (
+            png("red-captions.png", "color=c=red:s=64x36,format=rgb24"),
+            png("blue-captions.png", "color=c=blue:s=64x36,format=rgb24"),
+        ) else {
+            return;
+        };
+        let assets = [
+            ("a_red", "image", red.as_path()),
+            ("a_blue", "image", blue.as_path()),
+        ];
+        let p = layered(
+            "#000000",
+            &[(0.0, 0.5)],
+            &assets,
+            &[
+                json!([{"id": "c_1", "asset": "a_red", "start": 0, "duration": 1.0}]),
+                json!([{"id": "c_2", "asset": "a_blue", "start": 0, "duration": 1.0,
+                    "transform": {"scale": 0.8, "y": 0.6}}]),
+            ],
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let [with, without] = compose_at(&plan, &[0, 20], None, &Damage::default())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        // The caption's white letters show over the layers; without it the same frame is the
+        // layers alone.
+        let white = with.planes[0].data.iter().filter(|&&y| y > 200).count();
+        assert!(white > 50, "{white} white pixels");
+        assert!(!without.planes[0].data.iter().any(|&y| y > 200));
+        assert!(near(colour(&without, 160, 110), rgb(0, 0, 255), 1));
+        assert!(near(colour(&with, 4, 4), rgb(255, 0, 0), 1));
+    }
+
+    #[test]
+    fn a_video_that_covers_the_frame_hides_the_tracks_below_it() {
+        let mut p = layered(
+            "#000000",
+            &[],
+            &[
+                ("a_img", "image", Path::new("still.png")),
+                ("a_v", "video", Path::new("talk.mp4")),
+            ],
+            &[
+                json!([{"id": "c_1", "asset": "a_img", "start": 0, "duration": 3.0}]),
+                json!([{"id": "c_2", "asset": "a_v", "start": 1.0, "in": 0, "out": 1.0}]),
+            ],
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let layers: Vec<(u64, u64, Vec<usize>)> = plan
+            .runs
+            .iter()
+            .map(|r| (r.from, r.to, r.layers.iter().map(|l| l.track).collect()))
+            .collect();
+        // The video, plain and filling the frame, is the only layer while it shows.
+        assert_eq!(
+            layers,
+            [(0, 30, vec![0]), (30, 60, vec![1]), (60, 90, vec![0])]
+        );
+        // Made smaller or see-through, it no longer hides the picture; at opacity 0 it is gone.
+        for (set, want) in [
+            (json!({"transform": {"scale": 0.5}}), vec![0, 1]),
+            (json!({"opacity": 0.5}), vec![0, 1]),
+            (json!({"opacity": 0.0}), vec![0]),
+            (json!({"framing": "fit"}), vec![0, 1]),
+        ] {
+            let mut clip = serde_json::to_value(&p.tracks[1].clips()[0]).unwrap();
+            for (k, v) in set.as_object().unwrap() {
+                clip[k] = v.clone();
+            }
+            let mut q = p.clone();
+            q.tracks[1] =
+                serde_json::from_value(json!({"id": "t_1", "kind": "video", "clips": [clip]}))
+                    .unwrap();
+            let plan = Plan::new(&q, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+            let tracks: Vec<usize> = plan
+                .run(45)
+                .unwrap()
+                .layers
+                .iter()
+                .map(|l| l.track)
+                .collect();
+            assert_eq!(tracks, want, "{set}");
+        }
+        // A track with nothing on it changes nothing.
+        p.tracks.insert(
+            2,
+            serde_json::from_value(json!({"id": "t_2", "kind": "video", "clips": []})).unwrap(),
+        );
+        assert_eq!(
+            Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4"))
+                .unwrap()
+                .runs,
+            plan.runs
+        );
+    }
+
+    #[test]
+    fn a_lone_plain_video_frame_takes_the_single_clip_path() {
+        let Some(path) = source("plain.mp4", "480x360", 25, 1) else {
+            return;
+        };
+        let p = layered(
+            "#000000",
+            &[],
+            &[("a_v", "video", path.as_path())],
+            &[json!([{"id": "c_1", "asset": "a_v", "start": 0, "in": 0, "out": 1.0}])],
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let frame = VideoDecoder::open(&path, plan.runs[0].layers[0].options(1))
+            .unwrap()
+            .seek(0.0)
+            .unwrap()
+            .unwrap();
+        let frame = Arc::new(frame);
+        let mut composer = Composer::new(&plan, None).unwrap();
+        let plain = composer
+            .frame(Picture(vec![(
+                Arc::clone(&frame),
+                Look::plain(Framing::Fill),
+            )]))
+            .unwrap();
+        // Exactly what the framer makes of it: scaled in NV12, nothing blended.
+        let framed = Framer::new(320, 180, plan.background)
+            .unwrap()
+            .place(&frame, Framing::Fill)
+            .unwrap();
+        assert_eq!(plain.planes, framed.planes);
+        // A frame of the output's own size goes on as it is, not copied.
+        let full = Arc::new(framed);
+        let same = composer
+            .frame(Picture(vec![(
+                Arc::clone(&full),
+                Look::plain(Framing::Fill),
+            )]))
+            .unwrap();
+        assert!(Arc::ptr_eq(&same, &full));
+        // Barely see-through, it is blended: the layered path, close to the same picture.
+        let faint = Look {
+            opacity: 0.999,
+            ..Look::plain(Framing::Fill)
+        };
+        let blended = composer
+            .frame(Picture(vec![(Arc::clone(&frame), faint)]))
+            .unwrap();
+        assert_ne!(blended.planes, plain.planes);
+        let differ = blended.planes[0]
+            .data
+            .iter()
+            .zip(&plain.planes[0].data)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum::<u64>() as f64
+            / blended.planes[0].data.len() as f64;
+        assert!(differ < 3.0, "luma differs by {differ} on average");
+    }
+
+    #[test]
+    fn layers_streamed_are_the_layers_a_frame_on_its_own_shows() {
+        let (Some(wide), Some(square), Some(badge)) = (
+            source("wide-layers.mp4", "640x360", 30, 3),
+            source("square-layers.mp4", "240x240", 25, 2),
+            png(
+                "badge.png",
+                "color=c=yellow@0.6:s=80x40,format=rgba,drawbox=x=10:y=10:w=20:h=20:c=red@1:t=fill",
+            ),
+        ) else {
+            return;
+        };
+        // A video all along, an image with alpha over part of it, turned and moved, and another
+        // video, small and see-through, over both for a while; then a cut on the bottom track.
+        let mut p = layered(
+            "#102030",
+            &[(0.3, 1.2)],
+            &[
+                ("a_wide", "video", wide.as_path()),
+                ("a_square", "video", square.as_path()),
+                ("a_badge", "image", badge.as_path()),
+            ],
+            &[
+                json!([
+                    {"id": "c_1", "asset": "a_wide", "start": 0.0, "in": 0.2, "out": 1.7},
+                    {"id": "c_2", "asset": "a_wide", "start": 1.5, "in": 2.0, "out": 2.5}
+                ]),
+                json!([{"id": "c_3", "asset": "a_badge", "start": 0.5, "duration": 1.0,
+                    "transform": {"scale": 0.5, "x": 0.3, "y": 0.3, "rotation": 15}}]),
+                json!([{"id": "c_4", "asset": "a_square", "start": 1.0, "in": 0.3, "out": 1.1,
+                    "framing": "fit", "opacity": 0.8,
+                    "transform": {"scale": 0.4, "x": 0.75, "y": 0.6}}]),
+            ],
+        );
+        p.settings.fps = 24.0;
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        assert!(plan.runs.iter().any(|r| r.layers.len() == 3));
+        let all = rendered(&plan);
+        assert_eq!(all.len() as u64, plan.frames);
+        let forward: Vec<u64> = (0..plan.frames).collect();
+        let scattered = [30, 5, 47, 12, 0, 40, 26];
+        for wanted in [&forward[..], &scattered[..]] {
+            let alone = compose_at(&plan, wanted, None, &Damage::default()).unwrap();
+            for (frame, &n) in alone.iter().zip(wanted) {
+                assert!(
+                    frame.planes == all[n as usize].planes,
+                    "frame {n} at {} s differs from the render's",
+                    plan.time(n)
+                );
+            }
+        }
+        // The layers do show: the badge's red square, the small video's place.
+        assert_ne!(all[10].planes, all[14].planes);
+        assert_ne!(all[30].planes, all[22].planes);
     }
 }

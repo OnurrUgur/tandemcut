@@ -58,6 +58,13 @@ As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFm
 
 **Why.** One renderer for preview and export, so what you see is what you get. Metal on macOS, Vulkan and DirectX 12 later.
 
+**The CPU reference and its blend rule (#22, 2026-12-15).** The CPU render composes every video track and stays the reference the wgpu path is tested against: same frames to PSNR ≥ 40 dB. The rule both follow, exactly (formulas in `crates/tandemcut-render/src/compose.rs`):
+
+- **Colour.** Blend in gamma-encoded BT.709 Y'CbCr, limited range: the output's own code values, as floats. That is the same as blending in gamma-encoded R'G'B' (one is an affine map of the other). Not linear light: it is what editors do by default and what libass does for our captions, and it needs no transfer functions or wide intermediates, so two paths can follow it closely. Video comes as NV12 in limited range (FFmpeg turns a full-range source into it when it decodes; the source's matrix is used as it is, as before). Images come as full-range RGBA, keep their alpha, and are turned into Y'CbCr with the BT.709 matrix after sampling.
+- **Where and how.** Luma at each pixel's centre, chroma at the centre of each 2 × 2 block, each from its own bilinear sample, clamped to the edge (chroma planes sited at the centre of their block; images premultiplied before filtering). Placement: framing, then `scale` about the centre, `rotation` clockwise, centre at `x`, `y`. A layer's edge ramps over one sample, centred on the edge.
+- **Blend.** Premultiplied "over", first video track at the bottom, on the background colour; round to the nearest code value, clamp to 0 to 255. Captions go on top.
+- **Fast path.** A frame whose only layer is a video clip with no transform and opacity 1 is scaled in NV12 by swscale and not blended, as before #22, so a single-track render is unchanged; at the output's own size both paths give the same picture. Tracks under a `fill` video with no transform and opacity 1 are not decoded there.
+
 ## D4. libass for text and subtitles
 
 **Decision.** libass 0.17.5 (ISC) draws subtitles and text layers. We write our own small `bindgen` bindings: the only Rust crate (`libass` 0.2) was last released in 2020.

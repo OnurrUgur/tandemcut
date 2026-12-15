@@ -165,7 +165,7 @@ Probe data (duration, size, codecs) is not stored here; tools read it from the f
 
 ### Tracks
 
-Tracks are drawn in order: the first video track is at the bottom, later tracks are on top. Audio from all tracks is mixed.
+Tracks are drawn in order: the first video track is at the bottom, later tracks are on top. Every video track shows at once: at each frame, the clip each track shows there is a layer, placed by its `framing` and `transform` and blended over the layers below by its `opacity` and, for an image, its own alpha (a PNG's transparent parts show what is below; video is opaque). The background color is below every layer and shows where none covers the frame, and the captions of subtitle tracks are drawn over all of them. A video clip with `fill`, no `transform` and opacity 1 covers the whole frame, so the tracks below it do not show (and are not decoded) while it does. Audio from all tracks is mixed.
 
 | `kind` | Contains | Notes |
 |---|---|---|
@@ -188,9 +188,9 @@ Clips on the same track must not overlap, except during a transition (see below)
 | `start`, `duration` | text, image clips | See Time. |
 | `volume` | video, audio | 0 to 2, default 1. |
 | `fade_in`, `fade_out` | video, audio | Seconds, default 0. |
-| `transform` | video, text | `{ "scale", "x", "y", "rotation" }`. `x` and `y` are the clip's center, from 0 (left/top) to 1 (right/bottom). Default: full frame, centered. |
-| `framing` | video, image | When the picture has another shape than the project: `fill` covers the frame and crops the edges (default for video), `fit` shows the whole picture with bars in the background color (default for images). `transform` still applies on top, so changing the project's size keeps every clip on screen. |
-| `opacity` | video, text | 0 to 1, default 1. |
+| `transform` | video, text | `{ "scale", "x", "y", "rotation" }`, applied after `framing`: `scale` sizes the framed picture about its center (default 1), `rotation` turns it clockwise, in degrees (default 0), and `x` and `y` put its center, from 0 (left/top) to 1 (right/bottom) of the frame (default 0.5). Outside the picture the layer is transparent. Default: full frame, centered. |
+| `framing` | video, image | When the picture has another shape than the project: `fill` covers the frame and crops the edges (default for video), `fit` shows the whole picture, with bars where the tracks below, or the background color, show through (default for images). `transform` still applies on top, so changing the project's size keeps every clip on screen. |
+| `opacity` | video, text | 0 to 1, default 1. An image's own alpha applies too. |
 | `transition_in` | video | `{ "type", "duration" }`, type `fade` in v1. The clip starts `duration` seconds before the previous clip on the same track ends, and the two are blended. |
 | `text`, `style`, `position`, `animation` | text | `animation.in` / `animation.out`: `none` or `fade` in v1. |
 
