@@ -96,7 +96,9 @@ jobs:
       # The Linux build's libraries, plus the `ffmpeg` command for the test media and the Vulkan
       # loader with lavapipe (mesa-vulkan-drivers).
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev libass-dev pkg-config clang ffmpeg libvulkan1 mesa-vulkan-drivers
-      - run: cargo test -p tandemcut-render --locked gpu
+      # The whole crate, not a name filter: a test that also checks the GPU half of a CPU rule
+      # (such as letting images go) need not have "gpu" in its name.
+      - run: cargo test -p tandemcut-render --locked
         env:
           WGPU_BACKEND: vulkan
           TANDEMCUT_GPU_TESTS: require
