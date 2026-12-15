@@ -18,6 +18,10 @@ first section on the two are the same, and a test keeps it that way.
 - The skill, for Claude Code: copy the repository's `skills/tandemcut` folder to
   `~/.claude/skills/tandemcut` (for every project) or to `.claude/skills/tandemcut` in one
   project's folder. Claude Code then uses it when you ask it to cut a video with TandemCut.
+- The MCP server, for Claude Code: `claude mcp add tandemcut -- tandemcut mcp`, then start
+  `claude` in the video's folder (`tandemcut mcp --help` lists the server's options).
+  [MCP setup](https://github.com/OnurrUgur/tandemcut/blob/main/docs/mcp-setup.md) says when to add
+  `--project` or `--allow-media`, where the files go and what to ask.
 
 ## Before you start
 
