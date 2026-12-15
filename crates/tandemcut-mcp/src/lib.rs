@@ -980,11 +980,13 @@ impl State {
         let jpeg = encode_jpeg(&frame.picture).map_err(picture_failure)?;
         let (w, h) = size;
         let text = format!(
-            "Frame {} at {} ({shown}), {w}x{h}.",
+            "Frame {} at {} ({shown}), {w}x{h}.{}",
             frame.frame,
             format_time(frame.time),
+            warning_lines(&frame.warnings),
         );
         Ok(Reply::new(text)
+            .with("warnings", json!(frame.warnings))
             .with("rev", json!(project.rev))
             .with("frame", json!(frame.frame))
             .with("time", json!(frame.time))
@@ -1018,9 +1020,10 @@ impl State {
              to bottom: {}",
             sheet.columns,
             sheet.rows,
-            times.join(", ")
-        );
+            times.join(", "),
+        ) + &warning_lines(&sheet.warnings);
         Ok(Reply::new(text)
+            .with("warnings", json!(sheet.warnings))
             .with("rev", json!(project.rev))
             .with("times", json!(sheet.times))
             .with("columns", json!(sheet.columns))
@@ -1540,6 +1543,14 @@ fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {
         tandemcut_media::Kind::Image => AssetKind::Image,
         tandemcut_media::Kind::Font => AssetKind::Font,
     }
+}
+
+/// `warnings` (damaged sources a picture was read from, #106) as lines after a reply's text.
+fn warning_lines(warnings: &[String]) -> String {
+    warnings
+        .iter()
+        .map(|w| format!("\nWarning: {w}."))
+        .collect()
 }
 
 /// A picture that could not be made: a time past the end, a media file that is missing or

@@ -411,3 +411,31 @@ fn copies_in_use_stay_past_the_size_and_are_not_made_again() {
         );
     }
 }
+
+/// The copy of a damaged source decodes cleanly, so its note keeps where the source is damaged
+/// (#106); a whole source's copy notes none.
+#[test]
+fn a_copy_keeps_where_its_source_is_damaged() {
+    let Some(dir) = fixtures() else { return };
+    let copies = cache("damaged");
+    let Preview::Ready(copy) =
+        make_preview_in(&dir.join("video-damaged.mp4"), &copies, ANY).unwrap()
+    else {
+        panic!("a copy is made");
+    };
+    let at = copy.damaged.expect("the damage is kept");
+    assert!((2.0..3.0).contains(&at), "damaged from {at}");
+    let mut decoder = VideoDecoder::open(&copy.path, VideoOptions::default()).unwrap();
+    while decoder.next_frame().unwrap().is_some() {}
+    assert_eq!(decoder.damaged(), None, "the copy itself is whole");
+    assert_eq!(
+        preview_in(&dir.join("video-damaged.mp4"), Some(&copies)),
+        Preview::Ready(copy)
+    );
+
+    let Preview::Ready(whole) = make_preview_in(&dir.join("index.mp4"), &copies, ANY).unwrap()
+    else {
+        panic!("a copy is made");
+    };
+    assert_eq!(whole.damaged, None);
+}

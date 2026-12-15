@@ -865,3 +865,34 @@ fn measure(path: &Path, format: PixelFormat, hardware: Hardware) {
     assert!(frames >= 17_990, "{frames} frames");
     assert!(growth < 20, "memory grew by {growth} MB");
 }
+
+/// A damaged source decodes as far as it can, and the decoder says from when it was damaged
+/// (#106): a video goes on past the damage, a cut JPEG gives no picture at all.
+#[test]
+fn damage_is_noted_with_its_time() {
+    let Some(dir) = fixtures() else { return };
+    let mut whole = VideoDecoder::open(&dir.join("video.mp4"), nv12()).unwrap();
+    while whole.next_frame().unwrap().is_some() {}
+    assert_eq!(whole.damaged(), None);
+
+    let path = dir.join("video-damaged.mp4");
+    let mut damaged = VideoDecoder::open(&path, nv12()).unwrap();
+    let mut frames = 0;
+    while damaged.next_frame().unwrap().is_some() {
+        frames += 1;
+    }
+    assert_eq!(frames, 100, "every frame comes out, damaged or not");
+    let at = damaged.damaged().expect("the overwritten frames are noted");
+    assert!((2.0..3.0).contains(&at), "damaged from {at}");
+    // A seek past the damaged keyframe interval never meets it.
+    let mut later = VideoDecoder::open(&path, nv12()).unwrap();
+    later.seek(3.5).unwrap().unwrap();
+    assert_eq!(later.damaged(), None);
+
+    let mut image = VideoDecoder::open(&dir.join("image.jpg"), nv12()).unwrap();
+    assert!(image.seek(0.0).unwrap().is_some());
+    assert_eq!(image.damaged(), None);
+    let mut cut = VideoDecoder::open(&dir.join("image-cut.jpg"), nv12()).unwrap();
+    assert!(cut.seek(0.0).unwrap().is_none(), "no half picture");
+    assert_eq!(cut.damaged(), Some(0.0));
+}

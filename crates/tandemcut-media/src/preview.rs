@@ -52,8 +52,9 @@ pub const MOST_BYTES: u64 = 10 << 30;
 /// So copies in use can pass [`MOST_BYTES`] together, or one alone, until they go unused.
 pub const IN_USE: Duration = Duration::from_secs(3600);
 
-/// Bumped when how copies are made changes, so old ones are not used.
-const VERSION: u32 = 2;
+/// Bumped when how copies are made changes, so old ones are not used. 3: the note keeps the
+/// source's damage (#106).
+const VERSION: u32 = 3;
 
 /// The H.264 encoder of the release build (D2), as for renders.
 const H264: &str = "h264_videotoolbox";
@@ -80,6 +81,10 @@ pub struct PreviewCopy {
     /// Seconds to add to a time in the copy to get the same time in the source: `seek(t - shift)`
     /// on the copy finds the source's frame at `t`.
     pub shift: f64,
+    /// Where the source is damaged, in its own seconds, as [`VideoDecoder::damaged`] found when
+    /// the copy was made from it: the copy decodes cleanly, so a frame read from it cannot tell
+    /// (#106).
+    pub damaged: Option<f64>,
 }
 
 /// Where a source stands.
@@ -112,6 +117,9 @@ struct Note {
     scaled: bool,
     #[serde(default)]
     shift: f64,
+    /// The source's damage, as [`PreviewCopy::damaged`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    damaged: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codec: Option<String>,
     /// The source, canonical, so pruning can tell whether it changed or is gone.
@@ -131,6 +139,7 @@ impl Note {
             height: 0,
             scaled: false,
             shift: 0.0,
+            damaged: None,
             codec: None,
             source: source.to_owned(),
             failed: None,
@@ -285,7 +294,7 @@ fn make_copy(
     let path = dir.join(&file);
     let part = dir.join(format!("{key}.{}.part", std::process::id()));
     let made = write_copy(source, &part, codec, fps);
-    let (width, height, scaled, first) = match made {
+    let (width, height, scaled, first, damaged) = match made {
         Ok(made) => made,
         Err(e) => {
             let _ = std::fs::remove_file(&part);
@@ -301,6 +310,7 @@ fn make_copy(
         height,
         scaled,
         shift,
+        damaged,
         codec: Some(codec.name().to_owned()),
         ..Note::new(canonical)
     };
@@ -400,6 +410,7 @@ fn read_note(dir: &Path, key: &str) -> Preview {
                 height: note.height,
                 scaled: note.scaled,
                 shift: note.shift,
+                damaged: note.damaged,
             })
         }
         // The copy was deleted, as by someone emptying the cache: make it again.
@@ -601,13 +612,13 @@ fn copy_size(width: u32, height: u32) -> (u32, u32) {
 }
 
 /// Decodes every frame of `source` and writes the copy to `path`. Gives the copy's size, whether
-/// it is smaller than the source, and the source's first frame time.
+/// it is smaller than the source, the source's first frame time and where it is damaged.
 fn write_copy(
     source: &Path,
     path: &Path,
     codec: Codec,
     fps: f64,
-) -> Result<(u32, u32, bool, f64), Error> {
+) -> Result<(u32, u32, bool, f64, Option<f64>), Error> {
     let mut decoder = VideoDecoder::open(
         source,
         VideoOptions {
@@ -633,7 +644,7 @@ fn write_copy(
     }
     writer.finish()?;
     let scaled = (width, height) != (first.width, first.height);
-    Ok((width, height, scaled, start))
+    Ok((width, height, scaled, start, decoder.damaged()))
 }
 
 /// The time of the first frame of `path`, as a [`VideoDecoder`] gives it.
