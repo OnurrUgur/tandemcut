@@ -60,15 +60,16 @@ As **insurance for Demo 1 only**, the CLI can compile a simple project to an FFm
 
 **The CPU reference and its blend rule (#22, 2026-12-15).** The CPU render composes every video track and stays the reference the wgpu path is tested against: same frames to PSNR ≥ 40 dB. The rule both follow, exactly (formulas in `crates/tandemcut-render/src/compose.rs`):
 
-- **Colour.** Blend in gamma-encoded BT.709 Y'CbCr, limited range: the output's own code values, as floats. That is the same as blending in gamma-encoded R'G'B' (one is an affine map of the other). Not linear light: it is what editors do by default and what libass does for our captions, and it needs no transfer functions or wide intermediates, so two paths can follow it closely. Video comes as NV12 in limited range (FFmpeg turns a full-range source into it when it decodes; the source's matrix is used as it is, as before). Images come as full-range RGBA, keep their alpha, and are turned into Y'CbCr with the BT.709 matrix after sampling.
-- **Where and how.** Luma at each pixel's centre, chroma at the centre of each 2 × 2 block, each from its own bilinear sample, clamped to the edge (chroma planes sited at the centre of their block; images premultiplied before filtering). Placement: framing, then `scale` about the centre, `rotation` clockwise, centre at `x`, `y`. A layer's edge ramps over one sample, centred on the edge.
-- **Blend.** Premultiplied "over", first video track at the bottom, on the background colour; round to the nearest code value, clamp to 0 to 255. Captions go on top.
-- **Fast path.** A frame whose only layer is a video clip with no transform and opacity 1 is scaled in NV12 by swscale and not blended, as before #22, so a single-track render is unchanged; at the output's own size both paths give the same picture. Tracks under a `fill` video with no transform and opacity 1 are not decoded there.
+- **Colour.** Blend in gamma-encoded BT.709 Y'CbCr, limited range: the output's own code values, as floats. That is the same as blending in gamma-encoded R'G'B' (one is an affine map of the other), sample by sample: with 4:2:0, chroma blends with the alpha at the block's centre. Not linear light: it is what editors do by default and what libass does for our captions, and it needs no transfer functions or wide intermediates, so two paths can follow it closely. Video comes as NV12 in limited range (FFmpeg turns a full-range source into it when it decodes; the source's matrix is used as it is, as before). Images come as full-range RGBA, keep their alpha, and are turned into Y'CbCr with the BT.709 matrix after sampling.
+- **Where and how.** Luma at each pixel's centre, chroma at the centre of each 2 × 2 block, each from its own bilinear sample, clamped to the edge (images premultiplied before filtering). Placement: framing, then `scale` about the centre, `rotation` clockwise, centre at `x`, `y`. A layer's edge ramps over one sample, centred on the edge.
+- **Chroma siting.** For now chroma is taken as sited at the centre of its 2 × 2 block, in every source and in the output. H.264 and HEVC sources are usually left-sited, so a transformed layer's chroma lands a quarter pixel off; the GPU path (`compose.wgsl`) does the same, on purpose. Honouring the source's chroma location can come later, in both paths at once.
+- **Blend.** Premultiplied "over", first video track at the bottom, on the background colour; round to the nearest code value, clamp to 0 to 255. Captions go on top. The CPU path works in `f32` planes (images are made ready in `f32` too), as a GPU does, so a value within about 10⁻⁵ of an exact .5 tie may round either way; neither path needs to match the other there.
+- **Fast path.** On either engine, a frame whose only layer is a video clip with no transform and opacity 1 is scaled in NV12 by swscale on the CPU and not blended, as before #22, only when swscale puts the picture exactly where the rule does: the frame is already the output's size, or the part shown and where it lands come out whole and even with no rounding (1280 × 720 or 3840 × 2160 on 1920 × 1080). So a single-track render of those is unchanged. Any other lone frame (a phone clip held upright, 4:3 filled into 16:9, an odd size) is composed, because swscale's even-pixel rounding would shift it by up to a few pixels, and the picture would jump when a logo comes in. A frame that switches between the two paths still keeps its place, but its scaling filter changes (bicubic in swscale, bilinear in the rule: about 44 dB apart); at the output's own size both paths give the same picture. Both engines decide with the same test (`framer_places_exactly` in `compose.rs`), so every frame the GPU composes is one the CPU would compose too. Tracks under a `fill` video with no transform and opacity 1 are not decoded there.
 
 **The wgpu compositor (#22, 2026-12-15).** `render --engine gpu|cpu`; the default is the GPU when the computer has a hardware adapter, else the CPU with a one-line note (a software adapter such as lavapipe is no faster than the CPU path, so the default leaves it alone). How it works (`crates/tandemcut-render/src/gpu.rs`, `compose.wgsl`):
 
 - **Same rule, in compute shaders.** NV12 frames go up as two integer textures (luma, chroma), images as one RGBA texture; the shaders read raw texels and do the bilinear sampling, premultiplying and blending of the CPU rule themselves, in `f32` Y'CbCr, then round and pack NV12 bytes on the GPU. Hardware filtering is not used: its weights are coarser and it cannot premultiply before mixing. Only 1.5 bytes a pixel come back, through a ring of 3 staging buffers mapped asynchronously, so up to three frames are on the GPU while the encoder takes the oldest.
-- **What stays on the CPU, on both engines.** The single-clip fast path, the background alone, and the captions: libass bitmaps are blended onto the frame after it comes back, as before, so both engines draw captions exactly the same. Moving captions to the GPU is left for when the preview needs it.
+- **What stays on the CPU, on both engines.** The single-clip fast path (where the rule above takes it), the background alone, and the captions: libass bitmaps are blended onto the frame after it comes back, as before, so both engines draw captions exactly the same. Moving captions to the GPU is left for when the preview needs it.
 - **Tests.** Golden frames composed on both engines must reach PSNR ≥ 40 dB on each plane. They skip where wgpu finds no adapter; CI runs them on Linux with Mesa's lavapipe (Vulkan on the CPU), because macOS runners may have no Metal device. wgpu's noop backend checks the API use, and naga the shaders, without a GPU.
 - **Dependencies.** wgpu 31 with only the `metal`, `vulkan`, `dx12` and `wgsl` features (no GLES, no WebGPU); naga for the shader test. No new licenses.
 
@@ -133,14 +134,17 @@ How preview works:
 
 The product rule: **nobody's work is silently overwritten; a conflict is visible.** The first draft ("if `rev` moved, re-read and re-apply") breaks that rule: it replays an edit that was computed against a clip the other side just changed.
 
-**Decision.** Three files next to each other:
+**Decision.** These files next to each other:
 
 | File | What it is |
 |---|---|
 | `film.tandem.json` | Current state. People and agents read it. Holds `rev` and a content hash of the last logged state. |
 | `film.tandem.log.jsonl` | Append-only history, one operation per line. Written in the same step as the JSON. |
-| `.film.tandem.lock` | OS lock held during one read-check-write. |
+| `.film.tandem.lock` | OS lock held during one read-check-write. A writer gives up after waiting 5 s. |
+| `.film.tandem.turn` | OS lock held by the writer waiting for `.film.tandem.lock`, until it has it. A writer takes it before the lock, so one that just let go of the lock cannot take it straight back while another waits (#115). |
 | `.film.tandem.last` | Copy of the last logged state, written with every change. A direct edit is diffed against it (#25). |
+
+A writer suspended while it waits for the lock (Ctrl-Z, a debugger) keeps holding the turn, so until it resumes every other editor gives up after 5 s with `LOCK_TIMEOUT`. This is narrow, and accepted.
 
 One operation in the log:
 
