@@ -412,4 +412,46 @@ mod on_macos {
         }
         assert_eq!(files(&p.0), ["film.tandem.json"]);
     }
+
+    /// A cancel that reaches a render task after its job wrote `done` ends the task with the
+    /// job's result: the file was written, so the render is not cancelled.
+    #[test]
+    fn a_cancel_after_the_job_is_done_leaves_the_task_completed() {
+        let p = project("done-cancel", 1, Value::Null);
+        let mut mcp = Mcp::start(&p.0, true);
+        let created = mcp.call("render", json!({"output": "film.mp4"}));
+        let id = created["taskId"].as_str().unwrap().to_owned();
+        // The task reads the record twice a second: cancel as soon as it says `done`.
+        let jobs = p.0.join(".film.tandem.jobs");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let done = std::fs::read_dir(&jobs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".json")
+                        && !name.ends_with(".project.json")
+                        && std::fs::read_to_string(e.path())
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                            .is_some_and(|job| job["state"] == "done")
+                });
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the job never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The task may have ended already, which refuses the cancel: either way it is complete.
+        mcp.request("tasks/cancel", json!({"taskId": id}));
+        let task = mcp.finished_task(&id);
+        assert_eq!(task["status"], "completed", "{task}");
+        assert_eq!(
+            task["result"]["structuredContent"]["state"], "done",
+            "{task}"
+        );
+        assert_eq!(files(&p.0), ["film.mp4", "film.tandem.json"]);
+    }
 }

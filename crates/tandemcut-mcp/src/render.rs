@@ -23,6 +23,9 @@ pub(crate) const POLL: Duration = Duration::from_millis(500);
 /// which goes on without it.
 pub(crate) const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// How long `tandemcut render --detach` waits for its job to start before it answers `queued`.
+const START_WAIT: Duration = Duration::from_secs(15);
+
 /// How long a render task waits for its job's record, past the CLI's own wait for it, before
 /// it takes the job as never started.
 const NEVER_STARTED: Duration = Duration::from_secs(30);
@@ -118,9 +121,14 @@ impl State {
     pub(crate) fn render_status(&mut self, args: &Args) -> Outcome {
         let jobs = self.render_jobs()?;
         let job = match args.string("job")? {
-            Some(id) => jobs
-                .read(&id)
-                .map_err(|e| Failure::new("NOT_FOUND", e.to_string()))?,
+            Some(id) => match jobs.read(&id) {
+                Ok(job) => job,
+                // `render_start` can return a job that is still starting (#30).
+                Err(_) if let Some(waited) = jobs.starting_for(&id) => {
+                    return starting_reply(&id, waited);
+                }
+                Err(e) => return Err(Failure::new("NOT_FOUND", e.to_string())),
+            },
             None => jobs.list().pop().ok_or_else(|| {
                 Failure::new(
                     "NOT_FOUND",
@@ -137,9 +145,27 @@ impl State {
             .string("job")?
             .ok_or_else(|| Failure::bad_input("job is required: the ID render_start returned"))?;
         let jobs = self.render_jobs()?;
-        let before = jobs
-            .read(&id)
-            .map_err(|e| Failure::new("NOT_FOUND", e.to_string()))?;
+        let before = match jobs.read(&id) {
+            Ok(job) => job,
+            // A job still starting is asked to stop as it starts: it renders nothing.
+            Err(_) if jobs.starting(&id) => {
+                if let Err(e) = jobs.cancel(&id)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(Failure::new(
+                        "ERROR",
+                        format!("cannot cancel job {id}: {e}"),
+                    ));
+                }
+                return Ok(Reply::new(format!(
+                    "Asked render job {id} to stop: it has not started yet, and it stops as it \
+                     starts, without rendering. Check with render_status {{\"job\": \"{id}\"}}."
+                ))
+                .with("job", json!(id))
+                .with("state", json!(JobState::Queued)));
+            }
+            Err(e) => return Err(Failure::new("NOT_FOUND", e.to_string())),
+        };
         if before.state.ended() && before.error.as_deref() != Some(jobs::KILLED) {
             return Err(Failure::new(
                 "ENDED",
@@ -189,6 +215,32 @@ impl State {
     }
 }
 
+/// The reply for job `id`, which has been starting for `waited` with no record yet: still
+/// starting, or, past the CLI's wait for it and [`NEVER_STARTED`] more, a job whose process
+/// ended before it began, as a render task takes it.
+fn starting_reply(id: &str, waited: Duration) -> Outcome {
+    if waited >= START_WAIT + NEVER_STARTED {
+        let mut failure = Failure::new(
+            "RENDER_FAILED",
+            format!(
+                "render job {id} never started: its process ended before it wrote its record. \
+                 Nothing was rendered."
+            ),
+        );
+        if let Value::Object(error) = &mut failure.error {
+            error.insert("job".into(), json!(id));
+            error.insert("state".into(), json!(JobState::Failed));
+        }
+        return Err(failure);
+    }
+    Ok(Reply::new(format!(
+        "Render job {id} is starting: its process has not begun the render yet. Follow it with \
+         render_status {{\"job\": \"{id}\"}}; stop it with render_cancel."
+    ))
+    .with("job", json!(id))
+    .with("state", json!(JobState::Queued)))
+}
+
 /// The reply for a render job as it stands: where it is while it runs, what it wrote when done,
 /// and a tool error when it failed or was cancelled. `took` is how long it rendered, when known.
 /// The data holds the job's whole record.
@@ -221,9 +273,7 @@ pub(crate) fn status_reply(job: &Job, took: Option<Duration>) -> Outcome {
             progress(job)
         ),
         JobState::Done => {
-            let took = took
-                .map(|t| format!(" in {:.1} s", t.as_secs_f64()))
-                .unwrap_or_default();
+            let took = took.map(took_words).unwrap_or_default();
             let memory = job
                 .peak_rss_mb
                 .map(|mb| format!(", peak memory {mb:.0} MB"))
@@ -286,6 +336,15 @@ fn progress(job: &Job) -> String {
         line.push_str(&format!(", about {} left", clock(eta)));
     }
     line
+}
+
+/// How long a render took, after "done": tenths of a second under a minute, a clock past it.
+fn took_words(took: Duration) -> String {
+    match took.as_secs_f64() {
+        t if t < 1.0 => " in under a second".to_owned(),
+        t if t < 60.0 => format!(" in {t:.1} s"),
+        t => format!(" in {}", clock(t)),
+    }
 }
 
 /// Seconds as people read a wait: `45 s` under a minute, `m:ss` under an hour, `h:mm:ss` past it.
@@ -439,5 +498,12 @@ mod tests {
         assert_eq!(clock(125.0), "2:05");
         assert_eq!(clock(7200.0), "2:00:00");
         assert_eq!(clock(-3.0), "0 s");
+    }
+
+    #[test]
+    fn a_render_time_reads_by_its_length() {
+        assert_eq!(took_words(Duration::ZERO), " in under a second");
+        assert_eq!(took_words(Duration::from_millis(2500)), " in 2.5 s");
+        assert_eq!(took_words(Duration::from_secs(7200)), " in 2:00:00");
     }
 }

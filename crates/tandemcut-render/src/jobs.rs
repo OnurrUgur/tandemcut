@@ -41,6 +41,10 @@ const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// How many ended jobs are kept.
 pub const KEEP: usize = 20;
 
+/// How old a snapshot or cancel file of a job that never wrote its record must be before
+/// [`Jobs`] removes it: no job is still starting after this.
+const ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The error of a job whose process ended without saying how the render went.
 pub const KILLED: &str = "the render process ended before the render finished (killed or crashed)";
 
@@ -269,6 +273,29 @@ impl Jobs {
             let _ = fs::remove_file(self.cancel_file(&job.id));
             let _ = fs::remove_file(self.snapshot(&job.id));
         }
+        // A job whose process never wrote its record leaves its snapshot, and maybe a cancel,
+        // behind: after a day no job is still starting.
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = name
+                .strip_suffix(".project.json")
+                .or_else(|| name.strip_suffix(".cancel"))
+            else {
+                continue;
+            };
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > ORPHAN_AGE);
+            if old && check_id(id).is_ok() && !self.record(id).exists() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Writes a job's record whole: to a temporary file, then renamed onto the record.
@@ -359,7 +386,27 @@ impl Jobs {
 
     /// Whether job `id` was started and has not written its record yet: its snapshot is there.
     pub fn starting(&self, id: &str) -> bool {
-        check_id(id).is_ok() && self.snapshot(id).is_file() && !self.record(id).exists()
+        self.starting_for(id).is_some()
+    }
+
+    /// How long job `id` has been starting, from when its snapshot was written, while it has no
+    /// record yet; `None` once it has one, or for no such job.
+    pub fn starting_for(&self, id: &str) -> Option<Duration> {
+        check_id(id).ok()?;
+        if self.record(id).exists() {
+            return None;
+        }
+        let written = fs::metadata(self.snapshot(id)).ok()?;
+        if !written.is_file() {
+            return None;
+        }
+        Some(
+            written
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .unwrap_or_default(),
+        )
     }
 
     /// Whether someone asked job `id` to stop.
@@ -691,6 +738,34 @@ mod tests {
         jobs.write(&job("j4", State::Done)).unwrap();
         assert_eq!(jobs.cancel("j4").unwrap().state, State::Done);
         assert!(!jobs.cancel_asked("j4"));
+    }
+
+    #[test]
+    fn files_of_jobs_that_never_started_go_after_a_day() {
+        let t = temp("orphans");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        fs::create_dir_all(jobs.dir()).unwrap();
+        let day_ago = SystemTime::now() - ORPHAN_AGE - Duration::from_secs(60);
+        for id in ["j1", "j2"] {
+            fs::write(jobs.snapshot(id), "{}").unwrap();
+            fs::write(jobs.cancel_file(id), b"").unwrap();
+        }
+        for file in [jobs.snapshot("j1"), jobs.cancel_file("j1")] {
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(day_ago)
+                .unwrap();
+        }
+        assert!(jobs.starting_for("j1").unwrap() > ORPHAN_AGE);
+        assert!(jobs.starting_for("j2").unwrap() < Duration::from_secs(60));
+        drop(jobs.lock("j3").unwrap());
+        assert!(!jobs.snapshot("j1").exists());
+        assert!(!jobs.cancel_asked("j1"));
+        // One that may still be starting stays.
+        assert!(jobs.starting("j2"));
+        assert!(jobs.cancel_asked("j2"));
     }
 
     #[test]

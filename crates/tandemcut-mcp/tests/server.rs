@@ -1718,6 +1718,54 @@ async fn a_render_writes_only_in_the_servers_own_folder() {
 }
 
 #[tokio::test]
+async fn a_job_still_starting_can_be_followed_and_cancelled() {
+    let scratch = Scratch::new("render-starting");
+    captions_project(&scratch.0);
+    let client = connect(&scratch.0).await;
+    // `render_start` answers `queued` when the job's process has not written its record within
+    // the CLI's wait: only its snapshot is there.
+    let jobs = scratch.path(".film.tandem.jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let snapshot = jobs.join("j5.project.json");
+    std::fs::write(&snapshot, "{}").unwrap();
+
+    let starting = ok(&client, "render_status", json!({"job": "j5"})).await;
+    assert_eq!(starting["job"], "j5");
+    assert_eq!(starting["state"], "queued");
+    let result = call(&client, "render_status", json!({"job": "j5"})).await;
+    assert!(text(&result).contains("is starting"), "{}", text(&result));
+
+    let cancelled = call(&client, "render_cancel", json!({"job": "j5"})).await;
+    assert_ne!(cancelled.is_error, Some(true), "{}", text(&cancelled));
+    assert_eq!(data(&cancelled)["state"], "queued");
+    assert!(
+        text(&cancelled).contains("stops as it starts"),
+        "{}",
+        text(&cancelled)
+    );
+    assert!(
+        jobs.join("j5.cancel").exists(),
+        "the cancel waits for the job"
+    );
+
+    // Past the CLI's wait and the 30 s a render task gives it, the job never started.
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(46);
+    std::fs::File::options()
+        .write(true)
+        .open(&snapshot)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    let never = call(&client, "render_status", json!({"job": "j5"})).await;
+    assert_eq!(never.is_error, Some(true));
+    let error = &data(&never)["error"];
+    assert_eq!(error["code"], "RENDER_FAILED");
+    assert_eq!(error["job"], "j5");
+    assert!(text(&never).contains("never started"), "{}", text(&never));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn render_status_reads_the_jobs_record() {
     let scratch = Scratch::new("render-status");
     captions_project(&scratch.0);
