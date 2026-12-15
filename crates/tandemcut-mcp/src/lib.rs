@@ -8,14 +8,15 @@
 //!
 //! Tool results stay small: a line or two of text for the model, and the same facts as
 //! `structuredContent` (`{"ok": true, ...}` or `{"ok": false, "error": {"code", "message", ...}}`).
-//! `preview_frame` and `contact_sheet` also return a JPEG, at most [`MAX_PICTURE_WIDTH`] wide, as
-//! an image the agent sees inline.
+//! `add_media` probes files and adds them through the same planner as `tandemcut add`
+//! (`tandemcut_core::adding`). `preview_frame` and `contact_sheet` also return a JPEG, at most
+//! [`MAX_PICTURE_WIDTH`] wide, as an image the agent sees inline.
 
 mod base64;
 mod lines;
 mod tools;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
@@ -25,12 +26,13 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt};
 use serde_json::{Map, Value, json};
+use tandemcut_core::adding;
 use tandemcut_core::canonical::normalize_numbers;
 use tandemcut_core::summary::summarize;
 use tandemcut_core::time::format_time;
 use tandemcut_core::{
-    Actor, ActorFilter, Applied, ApplyError, Change, Conflict, Issue, LoadError, Op, Preset,
-    Project, Selector, Session, history,
+    Actor, ActorFilter, Applied, ApplyError, AssetKind, Change, Conflict, Issue, LoadError, Op,
+    Preset, Project, Selector, Session, history,
 };
 use tandemcut_media::encode_jpeg;
 use tandemcut_render::{MOST_ON_A_SHEET, contact_sheet, size_for_width, still};
@@ -341,6 +343,7 @@ impl State {
             "validate" => self.validate(),
             "preview_frame" => self.preview_frame(&args),
             "contact_sheet" => self.contact_sheet(&args),
+            "add_media" => self.add_media(&args, client),
             "history" => self.history(&args, client),
             "undo" => self.undo(&args, client),
             "redo" => {
@@ -667,6 +670,100 @@ impl State {
         Ok(Reply::new(text)
             .with("valid", json!(issues.is_empty()))
             .with("issues", json!(issues)))
+    }
+
+    /// Probes the files and adds them as assets, and as clips one after another when a track is
+    /// given: one change, one undo step.
+    fn add_media(&mut self, args: &Args, client: Option<&str>) -> Outcome {
+        let base = args.base()?;
+        let files = match args.0.get("files") {
+            Some(Value::Array(items)) if !items.is_empty() => items
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<String>>>(),
+            _ => None,
+        }
+        .ok_or_else(|| Failure::bad_input("files must be a list of one or more file paths"))?;
+        let request = adding::Request {
+            to_track: args.string("track")?,
+            at: args.number("at")?,
+            id: args.string("id")?,
+        };
+        if request.at.is_some_and(|at| at < 0.0) {
+            return Err(Failure::bad_input("at must be 0 or later"));
+        }
+        if request.at.is_some() && request.to_track.is_none() {
+            return Err(Failure::bad_input(
+                "at is where the first clip begins; give a track too",
+            ));
+        }
+        let seen = self.seen_rev;
+        let session = self.session(client)?;
+        let path = session.path().to_owned();
+        session
+            .reload()
+            .map_err(|e| apply_failure(e, Some((&path, false))))?;
+        let project = session.project().clone();
+        let taken = session
+            .taken_ids()
+            .map_err(|e| apply_failure(e, Some((&path, false))))?;
+        // Before probing, which can take a moment per file: nothing about the files changes these.
+        if base.or(seen).is_none() {
+            return Err(Failure::new("READ_FIRST", READ_FIRST));
+        }
+        adding::check(&project, &request, files.len()).map_err(Failure::bad_input)?;
+        let mut probed = Vec::new();
+        for file in &files {
+            let file = self.media_in_dir(file)?;
+            let info = tandemcut_media::probe_cached(&file)
+                .map_err(|e| {
+                    Failure::new(
+                        "UNREADABLE_MEDIA",
+                        format!("cannot read {}: {e}", file.display()),
+                    )
+                })?
+                .info;
+            probed.push(adding::Probed {
+                file,
+                kind: asset_kind(info.kind),
+                duration: info.duration,
+            });
+        }
+        let planned =
+            adding::plan(&project, &path, &probed, &request, &taken).map_err(Failure::bad_input)?;
+        let assets = planned.assets;
+        // The reply names the assets and clips created, in order.
+        Ok(self
+            .apply(planned.ops, base, client)?
+            .with("assets", json!(assets)))
+    }
+
+    /// A media file inside the server's folder, as `open_project` allows: the agent reaches no
+    /// other files through the server. Checked with links resolved.
+    fn media_in_dir(&self, given: &str) -> Result<PathBuf, Failure> {
+        let dir = self
+            .dir
+            .canonicalize()
+            .map_err(|e| Failure::new("ERROR", format!("cannot read the server's folder: {e}")))?;
+        // Whether the path is inside the folder is settled before whether it exists, so the
+        // answer for a path outside is the same either way and says nothing about the disk.
+        let path = resolved(&dir.join(given));
+        if !path.starts_with(&dir) {
+            return Err(Failure::bad_input(format!(
+                "{given:?} is not inside the folder the server runs in ({})",
+                self.dir.display()
+            )));
+        }
+        if !path.exists() {
+            return Err(Failure::new("NOT_FOUND", format!("{given} does not exist")));
+        }
+        if !path.is_file() {
+            return Err(Failure::bad_input(format!("{given:?} is not a file")));
+        }
+        // The folder as the person sees it, not resolved through links, so the asset's path is
+        // relative to the project folder as they know it (a temporary folder on macOS is a link).
+        let inside = path.strip_prefix(&dir).unwrap_or(&path);
+        Ok(self.dir.join(inside))
     }
 
     /// The project file as it is now, the folder its media paths start from, and which state it
@@ -1059,6 +1156,38 @@ fn client_actor(client: Option<&str>) -> Actor {
     })
 }
 
+/// The probe's kind as the project's.
+/// `path` with `.`, `..` and links resolved: the nearest part of it that exists is resolved on
+/// disk, through links, and the rest, which cannot be a link, by its names alone.
+fn resolved(path: &Path) -> PathBuf {
+    let parts: Vec<Component> = path.components().collect();
+    for known in (0..=parts.len()).rev() {
+        let Ok(mut out) = parts[..known].iter().collect::<PathBuf>().canonicalize() else {
+            continue;
+        };
+        for part in &parts[known..] {
+            match part {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(name) => out.push(name),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        return out;
+    }
+    path.to_path_buf()
+}
+
+fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {
+    match kind {
+        tandemcut_media::Kind::Video => AssetKind::Video,
+        tandemcut_media::Kind::Audio => AssetKind::Audio,
+        tandemcut_media::Kind::Image => AssetKind::Image,
+        tandemcut_media::Kind::Font => AssetKind::Font,
+    }
+}
+
 /// A picture that could not be made: a time past the end, a media file that is missing or
 /// unreadable.
 fn picture_failure(e: tandemcut_media::Error) -> Failure {
@@ -1294,5 +1423,51 @@ fn shown(v: &Value) -> String {
         "nothing".to_owned()
     } else {
         v.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolved;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// An empty folder of the system's temporary folder, resolved through links.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tandemcut-mcp-unit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn resolves_dots_through_parts_that_do_not_exist() {
+        let dir = scratch("dots");
+        fs::create_dir(dir.join("media")).unwrap();
+        assert_eq!(
+            resolved(&dir.join("media/gone/../clip.mp4")),
+            dir.join("media/clip.mp4")
+        );
+        assert_eq!(
+            resolved(&dir.join("media/gone/../../../x.mp4")),
+            dir.parent().unwrap().join("x.mp4")
+        );
+        assert_eq!(resolved(&dir.join("./media/.")), dir.join("media"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_a_link_to_where_it_points() {
+        let dir = scratch("link");
+        let outside = scratch("link-target");
+        std::os::unix::fs::symlink(&outside, dir.join("away")).unwrap();
+        assert_eq!(
+            resolved(&dir.join("away/none.mp4")),
+            outside.join("none.mp4")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 }

@@ -392,7 +392,7 @@ impl Transcription {
     /// `t_subs_2`, ... when an undone transcription already used it, since IDs are never reused.
     pub(crate) fn into_plan(mut self, taken: &HashSet<String>) -> Plan {
         if self.new_track {
-            let id = crate::add::free_id(NEW_TRACK, taken);
+            let id = tandemcut_core::adding::free_id(NEW_TRACK, taken);
             for op in &mut self.ops {
                 match op {
                     Op::AddTrack { track, .. } => {

@@ -135,6 +135,7 @@ async fn lists_every_edit_and_read_tool_with_a_schema() {
         "redo",
         "preview_frame",
         "contact_sheet",
+        "add_media",
     ] {
         assert!(names.contains(&read), "{read} is missing");
     }
@@ -1088,4 +1089,164 @@ async fn a_picture_of_a_logged_project_with_a_hand_edit_says_so_and_logs_nothing
         before, after,
         "looking changed the file, the log or the last state"
     );
+}
+
+/// `media/clip.mp4` (one second of video with sound) and `media/still.png` in `dir`, made with
+/// the `ffmpeg` command; `false` when it is not installed.
+fn media(dir: &Path) -> bool {
+    let ffmpeg = |args: &[&str]| {
+        std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+    };
+    if ffmpeg(&["-version"]).is_err() {
+        eprintln!("skipped: the ffmpeg command is not installed (macOS: brew install ffmpeg)");
+        return false;
+    }
+    std::fs::create_dir_all(dir.join("media")).unwrap();
+    for args in [
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=30:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=1",
+            "-shortest",
+            "-pix_fmt",
+            "yuv420p",
+            "media/clip.mp4",
+        ][..],
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64",
+            "-frames:v",
+            "1",
+            "media/still.png",
+        ][..],
+    ] {
+        let out = ffmpeg(args).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    true
+}
+
+#[tokio::test]
+async fn adds_media_as_assets_and_clips_in_one_change() {
+    let scratch = Scratch::new("add-media");
+    if !media(&scratch.0) {
+        return;
+    }
+    std::fs::write(scratch.path("media/notes.txt"), "not media").unwrap();
+    let client = connect(&scratch.0).await;
+    ok(
+        &client,
+        "new_project",
+        json!({"name": "film", "preset": "horizontal"}),
+    )
+    .await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"kind": "video", "name": "Main"}}),
+    )
+    .await;
+
+    let added = call(
+        &client,
+        "add_media",
+        json!({"files": ["media/clip.mp4", "media/still.png"], "track": "t_1"}),
+    )
+    .await;
+    assert_ne!(added.is_error, Some(true), "{}", text(&added));
+    assert!(
+        text(&added).contains("Created a_clip, c_1, a_still, c_2."),
+        "{}",
+        text(&added)
+    );
+    assert_eq!(data(&added)["assets"], json!(["a_clip", "a_still"]));
+
+    let project: Value =
+        serde_json::from_str(&text(&call(&client, "get_project", json!({})).await)).unwrap();
+    assert_eq!(project["assets"][0]["path"], "media/clip.mp4");
+    assert_eq!(project["assets"][0]["kind"], "video");
+    assert_eq!(project["assets"][1]["kind"], "image");
+    let clips = &project["tracks"][0]["clips"];
+    assert_eq!(clips[0]["start"], 0.0);
+    let length = clips[0]["out"].as_f64().unwrap();
+    assert!((length - 1.0).abs() < 0.1, "{length}");
+    assert_eq!(clips[1]["start"], clips[0]["out"]);
+    assert_eq!(clips[1]["duration"], 5.0);
+
+    // One undo step takes all of it back.
+    ok(&client, "undo", json!({})).await;
+    let project: Value =
+        serde_json::from_str(&text(&call(&client, "get_project", json!({})).await)).unwrap();
+    assert_eq!(project["assets"], json!([]));
+
+    for (args, code, words) in [
+        (
+            json!({"files": ["media/none.mp4"]}),
+            "NOT_FOUND",
+            "does not exist",
+        ),
+        (json!({"files": ["media"]}), "BAD_INPUT", "is not a file"),
+        // Outside the folder, a file that exists and one that does not get the same answer.
+        (
+            json!({"files": [concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]}),
+            "BAD_INPUT",
+            "is not inside the folder",
+        ),
+        (
+            json!({"files": [concat!(env!("CARGO_MANIFEST_DIR"), "/none.mp4")]}),
+            "BAD_INPUT",
+            "is not inside the folder",
+        ),
+        (
+            json!({"files": ["../clip.mp4"]}),
+            "BAD_INPUT",
+            "is not inside the folder",
+        ),
+        (
+            json!({"files": ["media/gone/../../../clip.mp4"]}),
+            "BAD_INPUT",
+            "is not inside the folder",
+        ),
+        (
+            json!({"files": ["media/notes.txt"]}),
+            "UNREADABLE_MEDIA",
+            "cannot read",
+        ),
+        (
+            json!({"files": ["media/clip.mp4"], "track": "t_9"}),
+            "BAD_INPUT",
+            "no track with ID t_9",
+        ),
+        (
+            json!({"files": ["media/clip.mp4"], "at": 2}),
+            "BAD_INPUT",
+            "give a track too",
+        ),
+        (json!({"files": []}), "BAD_INPUT", "one or more"),
+    ] {
+        let result = call(&client, "add_media", args.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{args}");
+        assert_eq!(
+            data(&result)["error"]["code"],
+            code,
+            "{args}: {}",
+            text(&result)
+        );
+        assert!(text(&result).contains(words), "{args}: {}", text(&result));
+    }
 }

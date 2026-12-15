@@ -1187,19 +1187,8 @@ fn plan_subs_style(preset: CaptionPreset, track: Option<&str>, project: &Project
 
 /// The end of the last clip on a track, or 0 for an empty track.
 pub(crate) fn track_end(project: &Project, track: &str) -> Result<f64> {
-    let t = project
-        .tracks
-        .iter()
-        .find(|t| t.id == track)
-        .ok_or_else(|| anyhow!("no track with ID {track}"))?;
-    Ok(t.clips()
-        .iter()
-        .map(|c| match (c.source_in, c.source_out, c.duration) {
-            (_, _, Some(d)) => c.start + d,
-            (Some(i), Some(o), None) => c.start + (o - i),
-            _ => c.start,
-        })
-        .fold(0.0, f64::max))
+    tandemcut_core::adding::track_end(project, track)
+        .ok_or_else(|| anyhow!("no track with ID {track}"))
 }
 
 fn is_text_clip(project: &Project, id: &str) -> bool {
