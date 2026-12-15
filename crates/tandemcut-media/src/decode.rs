@@ -183,6 +183,9 @@ pub struct VideoDecoder {
     fail_copy_after: Option<u32>,
     /// Test hook: every packet's duration seems to reach the seek target.
     durations_lie: bool,
+    /// The time of the first damage decoding met: a packet the decoder refused, or a frame
+    /// FFmpeg flagged as corrupt or concealed (#106).
+    damaged: Option<f64>,
     sent_eof: bool,
     done: bool,
 }
@@ -209,7 +212,19 @@ impl VideoDecoder {
             ffmpeg::codec::threading::Config::kind(ffmpeg::codec::threading::Type::Frame);
         threading.count = opts.threads.max(1);
         context.set_threading(threading);
-        let software = context.decoder().video()?;
+        // A still picture is decoded strictly: a cut or broken one then comes out as an error
+        // (noted as damage), not as a picture with a block of flat colour where the rest was
+        // (#106). Video stays lenient, so one broken packet does not stop a long recording.
+        let image = crate::probe::is_image(stream.parameters().id().name(), input.format().name());
+        let software = if image {
+            let codec = ffmpeg::decoder::find(stream.parameters().id())
+                .ok_or(ffmpeg::Error::DecoderNotFound)?;
+            let mut strict = ffmpeg::Dictionary::new();
+            strict.set("err_detect", "explode");
+            context.decoder().open_as_with(codec, strict)?.video()?
+        } else {
+            context.decoder().video()?
+        };
         let hardware = match opts.hardware {
             Hardware::Off => None,
             Hardware::Ranges | Hardware::Always => open_hardware(stream.parameters()),
@@ -241,9 +256,23 @@ impl VideoDecoder {
             fail_after: None,
             fail_copy_after: None,
             durations_lie: false,
+            damaged: None,
             sent_eof: false,
             done: false,
         })
+    }
+
+    /// The time, in seconds from the start, of the first damage met so far: a packet the decoder
+    /// refused, or a frame FFmpeg decoded only in part and filled in (a cut JPEG's lower half, a
+    /// video frame after a broken packet). `None` while all was whole. Frames still come out:
+    /// whether damage is an error is the caller's call (#106).
+    pub fn damaged(&self) -> Option<f64> {
+        self.damaged
+    }
+
+    /// Notes damage at `t` seconds, keeping the earliest.
+    fn note_damage(&mut self, t: f64) {
+        self.damaged = Some(self.damaged.map_or(t, |first| first.min(t)));
     }
 
     /// Width and height as shown, after rotation.
@@ -518,6 +547,9 @@ impl VideoDecoder {
                     } else {
                         range_in_format(&mut frame);
                     }
+                    if frame.is_corrupt() || frame.has_decode_errors() {
+                        self.note_damage(self.time(&frame));
+                    }
                     return Ok(Some(frame));
                 }
                 Err(ffmpeg::Error::Eof) => {
@@ -525,6 +557,10 @@ impl VideoDecoder {
                     return Ok(None);
                 }
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
+                // A frame the software decoder could not make: noted, and decoding goes on.
+                Err(ffmpeg::Error::InvalidData) if !self.on_hardware => {
+                    self.note_damage(self.sought);
+                }
                 Err(e) => return Err(e.into()),
             }
             if self.sent_eof {
@@ -615,7 +651,13 @@ impl VideoDecoder {
                         Ok(()) => return Ok(()),
                         // A broken packet: skip it, as players do. On VideoToolbox, it falls
                         // back instead: software may still read the packet.
-                        Err(ffmpeg::Error::InvalidData) if !hardware => return Ok(()),
+                        Err(ffmpeg::Error::InvalidData) if !hardware => {
+                            let at = pts.map_or(self.sought, |pts| {
+                                (pts as f64 - self.origin) * self.time_base
+                            });
+                            self.note_damage(at);
+                            return Ok(());
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -807,6 +849,11 @@ impl Iterator for Frames<'_> {
 }
 
 impl Frames<'_> {
+    /// [`VideoDecoder::damaged`] of the decoder these frames come from.
+    pub fn damaged(&self) -> Option<f64> {
+        self.decoder.damaged()
+    }
+
     /// A frame after the first that starts at or after `to` is outside the range.
     fn started_after_end(&self, frame: &VideoFrame) -> bool {
         frame.pts >= self.to - 1e-9 && frame.pts > self.from + 1e-9

@@ -26,9 +26,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tandemcut_core::{AssetKind, Project, TrackKind};
@@ -100,6 +100,8 @@ pub struct Rendered {
     pub elapsed: Duration,
     /// The most memory the process held, by the end. `None` where it cannot be read.
     pub peak_memory: Option<u64>,
+    /// Damaged sources the render went on through, one line each ([`Damage`]).
+    pub warnings: Vec<String>,
 }
 
 /// Renders `project` (asset paths relative to `base`) to an MP4. `progress` is called on the
@@ -135,12 +137,14 @@ pub fn render_until(
     let part = part_file(project, base, &options.output)?;
     let started = Instant::now();
     let output = &options.output;
+    let damage = Damage::default();
     let result = run(
         project,
         base,
         output,
         &part,
         &plan,
+        &damage,
         started,
         stop,
         &mut progress,
@@ -157,6 +161,7 @@ pub fn render_until(
         duration: plan.frames as f64 / plan.fps,
         elapsed: started.elapsed(),
         peak_memory: system::memory().map(|m| m.peak),
+        warnings: damage.warnings(),
     })
 }
 
@@ -313,8 +318,19 @@ impl Shown {
 
     /// For a still picture, an error when it gave no frame: the file holds no picture FFmpeg
     /// can decode.
-    fn check_some(&self, frame: Option<VideoFrame>) -> Result<Option<VideoFrame>, Error> {
+    /// `damaged` is the decoder's [`VideoDecoder::damaged`]: a damaged picture is an error too,
+    /// since what FFmpeg could not decode would show as a flat block (#106). A damaged video
+    /// goes on, and is reported by [`Damage`].
+    fn check_some(
+        &self,
+        frame: Option<VideoFrame>,
+        damaged: Option<f64>,
+    ) -> Result<Option<VideoFrame>, Error> {
         match frame {
+            _ if self.image && damaged.is_some() => Err(self.in_file(Error::Media(
+                "it is damaged: part of the picture cannot be decoded (a file cut short?)"
+                    .to_owned(),
+            ))),
             None if self.image => Err(self.in_file(Error::Media(
                 "it holds no picture that can be decoded".to_owned(),
             ))),
@@ -497,6 +513,7 @@ fn run(
     output: &Path,
     part: &Path,
     plan: &Plan,
+    damage: &Damage,
     started: Instant,
     stop: &AtomicBool,
     progress: &mut dyn FnMut(&Progress),
@@ -512,7 +529,7 @@ fn run(
             let (pictures_in, pictures_out) = sync_channel::<Picture>(QUEUE);
             threads.push(scope.spawn(move || {
                 system::lower_priority();
-                decode(plan, &mut |p| pictures_in.send(p).is_ok())
+                decode(plan, damage, &mut |p| pictures_in.send(p).is_ok())
             }));
             threads.push(scope.spawn(move || {
                 system::lower_priority();
@@ -531,7 +548,7 @@ fn run(
                 let library = plan.subtitles.library()?;
                 let mut compose = Composer::new(plan, library.as_ref())?;
                 let mut failed = None;
-                let result = decode(plan, &mut |p| match compose.frame(p) {
+                let result = decode(plan, damage, &mut |p| match compose.frame(p) {
                     Ok(frame) => frames_in.send(frame).is_ok(),
                     Err(e) => {
                         failed = Some(e);
@@ -616,7 +633,27 @@ fn sample_rate(project: &Project) -> u32 {
 
 /// Decodes the frame showing at each output frame, in order, and hands it to `sink`, which says
 /// whether to go on.
-fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Error> {
+fn decode(
+    plan: &Plan,
+    damage: &Damage,
+    sink: &mut dyn FnMut(Picture) -> bool,
+) -> Result<(), Error> {
+    let mut open: Option<(PathBuf, VideoDecoder)> = None;
+    let result = decode_with(plan, &mut open, damage, sink);
+    // The last file's damage: each earlier one's was noted when the next file opened.
+    if let Some((path, decoder)) = &open {
+        damage.note(path, decoder);
+    }
+    result
+}
+
+/// [`decode`], with the decoder of the file read last left in `open`.
+fn decode_with(
+    plan: &Plan,
+    open: &mut Option<(PathBuf, VideoDecoder)>,
+    damage: &Damage,
+    sink: &mut dyn FnMut(Picture) -> bool,
+) -> Result<(), Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
         // On this thread, at utility (see the module's notes).
@@ -624,7 +661,6 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
         hardware: Hardware::Ranges,
     };
     // The decoder of the last clip's file: the next clip from the same file seeks in it.
-    let mut open: Option<(PathBuf, VideoDecoder)> = None;
     for segment in &plan.segments {
         let Some(shown) = &segment.clip else {
             for _ in segment.from..segment.to {
@@ -636,8 +672,10 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
         };
         if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
             // The old file's decoder goes before the new one opens.
-            drop(open.take());
-            open = Some((
+            if let Some((path, decoder)) = open.take() {
+                damage.note(&path, &decoder);
+            }
+            *open = Some((
                 shown.path.clone(),
                 VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
             ));
@@ -647,11 +685,8 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
         let end = source(segment.to - 1) + 1.0 / plan.fps;
         let mut frames = decoder.frames(source(segment.from), end);
         let mut showing: Option<Arc<VideoFrame>> = None;
-        let mut next = frames
-            .next()
-            .transpose()
-            .map_err(|e| shown.in_file(e))
-            .and_then(|f| shown.check_some(f))?;
+        let first = frames.next().transpose().map_err(|e| shown.in_file(e))?;
+        let mut next = shown.check_some(first, frames.damaged())?;
         for n in segment.from..segment.to {
             let at = source(n);
             // The last frame that starts by `at`; the first one even if it starts later.
@@ -679,7 +714,13 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
 ///
 /// The seeks decode on VideoToolbox where the render does: software and VideoToolbox can give a
 /// 10-bit source different pictures, and the frame must be the render's (#100).
-pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFrame>>, Error> {
+///
+/// Damaged video it reads through is noted in `damage`.
+pub(crate) fn compose_at(
+    plan: &Plan,
+    wanted: &[u64],
+    damage: &Damage,
+) -> Result<Vec<Arc<VideoFrame>>, Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
         // On the caller's thread, which waits for this frame alone.
@@ -705,7 +746,9 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
             None => Picture::Background,
             Some(shown) => {
                 if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
-                    drop(open.take());
+                    if let Some((path, decoder)) = open.take() {
+                        damage.note(&path, &decoder);
+                    }
                     open = Some((
                         shown.path.clone(),
                         VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
@@ -718,7 +761,7 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
                     .next()
                     .transpose()
                     .map_err(|e| shown.in_file(e))?;
-                match shown.check_some(frame)? {
+                match shown.check_some(frame, decoder.damaged())? {
                     Some(frame) => Picture::Frame(Arc::new(frame), shown.framing),
                     None => Picture::Background,
                 }
@@ -726,7 +769,50 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
         };
         composed.push(composer.frame_at(n, picture)?);
     }
+    if let Some((path, decoder)) = &open {
+        damage.note(path, decoder);
+    }
     Ok(composed)
+}
+
+/// Damage met in video sources while decoding ([`VideoDecoder::damaged`]): FFmpeg fills in what
+/// it cannot decode and goes on, so a long recording with one broken packet still renders, but
+/// the user is told which file and where (#106). Each file is noted once, at its earliest damage.
+#[derive(Debug, Default)]
+pub(crate) struct Damage(Mutex<Vec<(PathBuf, f64)>>);
+
+impl Damage {
+    /// Notes `decoder`'s damage in the file at `path`, if it met any.
+    pub(crate) fn note(&self, path: &Path, decoder: &VideoDecoder) {
+        let Some(at) = decoder.damaged() else {
+            return;
+        };
+        let mut seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match seen.iter_mut().find(|(p, _)| p == path) {
+            Some((_, first)) => *first = first.min(at),
+            None => seen.push((path.to_path_buf(), at)),
+        }
+    }
+
+    /// One line for each damaged file, in the order they were met.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.iter()
+            .map(|(path, at)| {
+                format!(
+                    "the source {} is damaged from {} in the file: FFmpeg filled in what it could not decode",
+                    path.display(),
+                    tandemcut_core::time::format_time(*at)
+                )
+            })
+            .collect()
+    }
 }
 
 /// The compose stage: places each picture on an output frame, then draws the subtitles on it.
@@ -946,7 +1032,7 @@ mod tests {
         let library = plan.subtitles.library().unwrap();
         let mut composer = Composer::new(plan, library.as_ref()).unwrap();
         let mut frames = Vec::new();
-        decode(plan, &mut |picture| {
+        decode(plan, &Damage::default(), &mut |picture| {
             frames.push(composer.frame(picture).unwrap());
             true
         })
@@ -993,7 +1079,7 @@ mod tests {
         let backward: Vec<u64> = forward.iter().rev().copied().collect();
         let scattered = [40, 3, 77, 33, 34, 0, 62, 20];
         for wanted in [&forward[..], &backward[..], &scattered[..]] {
-            let alone = compose_at(&plan, wanted).unwrap();
+            let alone = compose_at(&plan, wanted, &Damage::default()).unwrap();
             for (frame, &n) in alone.iter().zip(wanted) {
                 assert!(
                     frame.planes == all[n as usize].planes,

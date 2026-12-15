@@ -238,6 +238,9 @@ fn foreground(
         }
     });
     if !json {
+        for warning in &job.warnings {
+            eprintln!("warning: {warning}");
+        }
         match job.state {
             State::Done => println!(
                 "Wrote {}: {} frames, {}x{}, in {:.1} s. Job {}.",

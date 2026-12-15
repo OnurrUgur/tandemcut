@@ -106,6 +106,9 @@ pub struct Job {
     pub ended_at: Option<String>,
     /// Why the job failed.
     pub error: Option<String>,
+    /// Damaged sources a finished render went on through, one line each (#106).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The job folder of one project.
@@ -389,6 +392,7 @@ pub fn queued(
         started_at: tandemcut_core::log::now(),
         ended_at: None,
         error: None,
+        warnings: Vec::new(),
     }
 }
 
@@ -445,6 +449,7 @@ pub fn run(
             if let Some(peak) = rendered.peak_memory {
                 job.peak_rss_mb = Some(megabytes(peak));
             }
+            job.warnings = rendered.warnings;
         }
         Err(e) if stop.load(Ordering::Relaxed) && is_stopped(&e) => {
             job.state = State::Cancelled;
@@ -515,6 +520,7 @@ mod tests {
             started_at: "2026-12-14T10:00:00Z".into(),
             ended_at: None,
             error: None,
+            warnings: Vec::new(),
         }
     }
 

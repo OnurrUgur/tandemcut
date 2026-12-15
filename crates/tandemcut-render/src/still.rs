@@ -10,7 +10,7 @@ use tandemcut_core::Project;
 use tandemcut_core::time::format_time;
 use tandemcut_media::{Error, Framer, VideoFrame, Yuv, encode_jpeg};
 
-use crate::render::{Plan, RenderOptions, compose_at, frame_of, in_file, part_file};
+use crate::render::{Damage, Plan, RenderOptions, compose_at, frame_of, in_file, part_file};
 
 /// Space around and between the frames of a contact sheet, in pixels. Even, so frames start on
 /// a chroma sample.
@@ -31,6 +31,8 @@ pub struct Still {
     pub frame: i64,
     /// NV12, BT.709 limited range, as the render writes it.
     pub picture: VideoFrame,
+    /// Damaged video read for it, one line each, as [`crate::Rendered::warnings`].
+    pub warnings: Vec<String>,
 }
 
 /// A contact sheet: frames spread over the timeline, left to right, then top to bottom.
@@ -44,6 +46,8 @@ pub struct Sheet {
     pub tile: (u32, u32),
     /// NV12, BT.709 limited range.
     pub picture: VideoFrame,
+    /// Damaged video read for it, one line each, as [`crate::Rendered::warnings`].
+    pub warnings: Vec<String>,
 }
 
 /// The size of a picture `width` wide in the project's shape: both even, at least 2.
@@ -87,11 +91,15 @@ pub fn still(
         )));
     }
     let n = n as u64;
-    let picture = compose_at(&plan, &[n])?.pop().expect("one frame asked for");
+    let damage = Damage::default();
+    let picture = compose_at(&plan, &[n], &damage)?
+        .pop()
+        .expect("one frame asked for");
     Ok(Still {
         time: plan.time(n),
         frame,
         picture: Arc::unwrap_or_clone(picture),
+        warnings: damage.warnings(),
     })
 }
 
@@ -132,7 +140,8 @@ pub fn contact_sheet(
     } else {
         (columns, rows)
     };
-    let tiles = compose_at(&plan, &wanted)?;
+    let damage = Damage::default();
+    let tiles = compose_at(&plan, &wanted, &damage)?;
 
     let sheet_size = (
         columns * tile.0 + GAP * (columns + 1),
@@ -154,6 +163,7 @@ pub fn contact_sheet(
         rows,
         tile,
         picture,
+        warnings: damage.warnings(),
     })
 }
 
