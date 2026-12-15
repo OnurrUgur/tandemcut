@@ -84,7 +84,7 @@ pub enum ApplyError {
     /// `undo` or `redo` found nothing it can take back.
     #[error("{0}")]
     NothingToUndo(String),
-    #[error("another editor held the project lock for more than {} s", LOCK_TIMEOUT.as_secs())]
+    #[error("another editor held the project for more than {} s", LOCK_TIMEOUT.as_secs())]
     LockTimeout,
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -156,6 +156,7 @@ pub struct Session {
     project: Project,
     crash_after_log: bool,
     drop_pre: Option<String>,
+    hold_lock: Option<Duration>,
 }
 
 impl Session {
@@ -169,6 +170,7 @@ impl Session {
             project: Project::new(crate::Preset::Horizontal, 30.0),
             crash_after_log: false,
             drop_pre: None,
+            hold_lock: None,
         };
         let _lock = session.lock()?;
         let mut project = session.recover()?;
@@ -220,6 +222,14 @@ impl Session {
     pub fn reload(&mut self) -> Result<&Project, ApplyError> {
         let _lock = self.lock()?;
         self.project = self.recover()?;
+        if let Some(hold) = self.hold_lock {
+            // Busy, not asleep: a sleeping holder would wake on the same timer tick as a
+            // waiter's own sleep, which hides the race the hook is for.
+            let start = Instant::now();
+            while start.elapsed() < hold {
+                std::hint::spin_loop();
+            }
+        }
         Ok(&self.project)
     }
 
@@ -270,6 +280,14 @@ impl Session {
     #[doc(hidden)]
     pub fn drop_pre_for_tests(&mut self, path: &str) {
         self.drop_pre = Some(path.to_owned());
+    }
+
+    /// Test hook: keep the lock for `hold` longer on every reload, like a slow disk would, so a
+    /// test can take it back the moment it lets go and see whether a waiting writer gets in (#115).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn hold_lock_for_tests(&mut self, hold: Duration) {
+        self.hold_lock = Some(hold);
     }
 
     fn apply_with(
@@ -788,22 +806,44 @@ impl Session {
         }
     }
 
+    /// Takes the project lock, waiting up to [`LOCK_TIMEOUT`].
+    ///
+    /// Writers queue at the turn file first: whoever waits for the lock holds it until they have
+    /// the lock, so a writer that lets go of the lock cannot take it straight back past them. OS
+    /// locks are not handed to waiters in order, and a writer that writes and then reads back
+    /// takes the lock again within microseconds, so without the queue a waiting writer could
+    /// miss its turn for seconds under load and give up (#115). With three or more writers, the
+    /// ones waiting for the turn are not served in order either; that is fine, since the writer
+    /// that just let go no longer has a head start. An older tandemcut that takes the lock
+    /// directly is still kept out by the lock itself; it only skips the queue.
     fn lock(&self) -> Result<File, ApplyError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(log::lock_path(&self.path))?;
+        let open = |path: PathBuf| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+        };
         let deadline = Instant::now() + LOCK_TIMEOUT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(TryLockError::WouldBlock) => return Err(ApplyError::LockTimeout),
-                Err(TryLockError::Error(e)) => return Err(e.into()),
+        let turn = open(log::turn_path(&self.path))?;
+        wait_for_lock(&turn, deadline)?;
+        let lock = open(log::lock_path(&self.path))?;
+        wait_for_lock(&lock, deadline)?;
+        drop(turn);
+        Ok(lock)
+    }
+}
+
+/// Takes an OS lock on `file`, trying every 2 ms until `deadline`.
+fn wait_for_lock(file: &File, deadline: Instant) -> Result<(), ApplyError> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
             }
+            Err(TryLockError::WouldBlock) => return Err(ApplyError::LockTimeout),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
 }
