@@ -502,6 +502,8 @@ fn every_help_shows_an_example() {
         &["clip", "move"],
         &["clip", "rm"],
         &["clip", "set"],
+        &["text", "add"],
+        &["text", "set"],
         &["track", "add"],
         &["track", "rm"],
         &["track", "set"],
@@ -1067,4 +1069,106 @@ fn caption_presets_and_ass_export() {
             stderr(&out)
         );
     }
+}
+
+#[test]
+fn text_add_makes_the_title_track_and_text_set_keeps_what_it_leaves_out() {
+    let dir = Scratch::project("text");
+    assert_eq!(
+        ok(
+            &dir.0,
+            &[
+                "text",
+                "add",
+                "3 tips for\\nfaster edits",
+                "--at",
+                "0.5",
+                "--duration",
+                "2.5",
+                "--size",
+                "72",
+                "--color",
+                "#FFD400",
+                "--y",
+                "0.15",
+                "--fade",
+                "both",
+            ],
+        ),
+        "Added text c_1 on t_text (new text track t_text) at 0:00.500, 0:02.500 long (rev 5).\n"
+    );
+    // The next one follows on the same track.
+    assert_eq!(
+        ok(&dir.0, &["text", "add", "Day two", "--duration", "1"]),
+        "Added text c_2 on t_text at 0:03.000, 0:01.000 long (rev 6).\n"
+    );
+    ok(
+        &dir.0,
+        &["text", "set", "c_1", "--x", "0.25", "--outline", "3"],
+    );
+    ok(&dir.0, &["text", "set", "c_1", "--family", "Helvetica"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    let track = &project["tracks"][1];
+    assert_eq!(track["id"], "t_text");
+    assert_eq!(track["kind"], "text");
+    assert_eq!(
+        track["clips"][0],
+        json!({
+            "id": "c_1",
+            "start": 0.5,
+            "duration": 2.5,
+            "text": "3 tips for\nfaster edits",
+            "style": {"family": "Helvetica", "size": 72, "color": "#FFD400", "outline": 3},
+            "position": {"x": 0.25, "y": 0.15},
+            "animation": {"in": "fade", "out": "fade"},
+        })
+    );
+    ok(&dir.0, &["validate"]);
+
+    let out = tandemcut(&dir.0, &["text", "set", "c_1"]);
+    assert_eq!(out.status.code(), Some(1));
+    let out = tandemcut(&dir.0, &["text", "set", "c_9", "--size", "3"]);
+    assert_eq!(stderr(&out), "error: no text clip with ID c_9\n");
+    ok(&dir.0, &["track", "add", "--kind", "text"]);
+    let out = tandemcut(&dir.0, &["text", "add", "x", "--duration", "1"]);
+    assert_eq!(
+        stderr(&out),
+        "error: several text tracks (t_text, t_2); choose one with --track\n"
+    );
+}
+
+/// `text set --x` keeps the title where `transform` draws it on the other axis: `position`,
+/// else the transform's x and y, else the middle, the order titles are drawn in.
+#[test]
+fn text_set_keeps_the_axis_it_is_not_given() {
+    let dir = Scratch::project("text-axis");
+    ok(&dir.0, &["text", "add", "Placed", "--duration", "2"]);
+    ok(
+        &dir.0,
+        &[
+            "clip",
+            "set",
+            "c_1",
+            "--set",
+            r#"transform={"x":0.2,"y":0.8}"#,
+        ],
+    );
+    ok(&dir.0, &["text", "set", "c_1", "--x", "0.6"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["clips"][0]["position"],
+        json!({"x": 0.6, "y": 0.8})
+    );
+    ok(&dir.0, &["text", "set", "c_1", "--y", "0.1"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["clips"][0]["position"],
+        json!({"x": 0.6, "y": 0.1})
+    );
 }

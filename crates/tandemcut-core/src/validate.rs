@@ -447,7 +447,7 @@ impl<'a> Validator<'a> {
             ),
             Some(_) => {}
         }
-        if clip.text.as_deref().is_none_or(str::is_empty) {
+        if clip.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
             self.push(
                 format!("{path}.text"),
                 "MISSING_FIELD",
@@ -668,6 +668,15 @@ impl<'a> Validator<'a> {
                 ),
                 Some(_) => {}
             }
+        }
+        if let Some(family) = &style.family
+            && family.trim().is_empty()
+        {
+            self.push(
+                format!("{path}.family"),
+                "OUT_OF_RANGE",
+                "family must name a font, got an empty name".to_owned(),
+            );
         }
         if let Some(size) = style.size
             && !above(size, 0.0)

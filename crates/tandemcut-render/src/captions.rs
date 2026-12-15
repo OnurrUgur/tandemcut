@@ -1,5 +1,7 @@
-//! Subtitles burned into the picture (#16): each subtitle track as a libass script
-//! ([`tandemcut_core::caption::to_ass`]), drawn on the composed frames by an [`Overlay`].
+//! Subtitles and text layers burned into the picture (#16, #27): each subtitle track as a libass
+//! script ([`tandemcut_core::caption::to_ass`]) and each text track as another
+//! ([`tandemcut_core::text::to_ass`]), drawn on the composed frames by an [`Overlay`], in the
+//! project's track order: over every video track, a later one over an earlier one.
 //!
 //! The scripts and the font files are worked out with the plan, before anything is decoded. The
 //! libass [`Library`], renderers and tracks are made on the thread that composes, because libass
@@ -11,8 +13,10 @@
 //! that at every frame rate: at 120 fps a frame is shorter than one. So the scripts drawn here
 //! say "frame 37" as 0.37 s, one centisecond per frame of the timeline, and frame `k` is drawn at
 //! `k` centiseconds (see [`Overlay::frame`]). Every frame rate is exact that way, and `--range`
-//! needs nothing of its own, since the frames are counted from 0 on the timeline. The scripts have no timed effects (fades, moves, karaoke); if
-//! they gain some, these would run at the wrong speed here. Exported `.ass` files keep seconds.
+//! needs nothing of its own, since the frames are counted from 0 on the timeline. A text
+//! clip's fade (`\fad`) is measured on the same clock, so it lasts the frames its seconds round
+//! to; other timed effects (moves, karaoke) would run at the wrong speed here. Exported `.ass`
+//! files keep seconds.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,37 +27,50 @@ use tandemcut_media::{Error, PixelFormat, VideoFrame};
 
 use crate::render::frame_of;
 
-/// The subtitle tracks to draw, as libass scripts.
+/// The subtitle and text tracks to draw, as libass scripts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Subtitles {
-    /// One script per subtitle track with captions, in the project's order: a later track draws
-    /// over an earlier one. Their times count frames (see the module's notes).
+    /// One script per subtitle track with captions and per text track with clips, in the
+    /// project's order: a later track draws over an earlier one. Their times count frames (see the module's notes).
     pub scripts: Vec<String>,
     /// The font files the scripts' styles name, once each.
     pub fonts: Vec<PathBuf>,
-    /// Where the last caption ends, in seconds on the timeline, at the frame it is gone on; 0
-    /// without captions.
+    /// Where the last caption or text clip ends, in seconds on the timeline, at the frame it is
+    /// gone on; 0 without either.
     pub end: f64,
 }
 
 impl Subtitles {
-    /// The subtitle tracks of `project`, asset paths relative to `base`, timed by its frame rate
-    /// (above 0, which the plan checks first). Each font a track's
+    /// The subtitle and text tracks of `project`, asset paths relative to `base`, timed by its
+    /// frame rate (above 0, which the plan checks first). Each font a track's or a text clip's
     /// style names is read for the name libass finds it by (see [`font_name`]); a font file that
     /// cannot be read fails the render, as a missing video does.
     pub fn new(project: &Project, base: &Path) -> Result<Subtitles, Error> {
         let mut subtitles = Subtitles::default();
         // `(asset id, name in the scripts)` of the fonts read so far.
         let mut names: Vec<(String, String)> = Vec::new();
+        let fps = project.settings.fps;
         for track in &project.tracks {
-            if track.kind != TrackKind::Subtitle || track.captions().is_empty() {
-                continue;
-            }
-            let font = track.style.as_ref().and_then(|s| s.font.as_deref());
-            if let Some(id) = font
-                && !names.iter().any(|(read, _)| read == id)
-                && let Some(asset) = project.asset(id).filter(|a| a.kind == AssetKind::Font)
-            {
+            let fonts: Vec<&str> = match track.kind {
+                TrackKind::Subtitle if !track.captions().is_empty() => track
+                    .style
+                    .iter()
+                    .filter_map(|s| s.font.as_deref())
+                    .collect(),
+                TrackKind::Text if !track.clips().is_empty() => track
+                    .clips()
+                    .iter()
+                    .filter_map(|c| c.style.as_ref()?.font.as_deref())
+                    .collect(),
+                _ => continue,
+            };
+            for id in fonts {
+                if names.iter().any(|(read, _)| read == id) {
+                    continue;
+                }
+                let Some(asset) = project.asset(id).filter(|a| a.kind == AssetKind::Font) else {
+                    continue;
+                };
                 let path = base.join(&asset.path);
                 let data = std::fs::read(&path)
                     .map_err(|e| Error::Media(format!("the font {}: {e}", path.display())))?;
@@ -69,11 +86,24 @@ impl Subtitles {
                     .find(|(read, _)| read == id)
                     .map_or_else(|| id.to_owned(), |(_, name)| name.clone())
             };
-            let fps = project.settings.fps;
-            let (track, end) = in_frames(track, fps);
-            subtitles
-                .scripts
-                .push(tandemcut_core::caption::to_ass(project, &track, &name));
+            let (script, end) = if track.kind == TrackKind::Text {
+                let end = track
+                    .clips()
+                    .iter()
+                    .filter_map(|c| c.end())
+                    .map(|t| frame_at(t, fps))
+                    .max()
+                    .unwrap_or(0);
+                let clock = |t: f64| frame_at(t, fps) as f64 / 100.0;
+                (
+                    tandemcut_core::text::to_ass(project, track, &name, &clock),
+                    end,
+                )
+            } else {
+                let (track, end) = in_frames(track, fps);
+                (tandemcut_core::caption::to_ass(project, &track, &name), end)
+            };
+            subtitles.scripts.push(script);
             subtitles.end = subtitles.end.max(end as f64 / fps);
         }
         Ok(subtitles)
@@ -386,6 +416,100 @@ mod tests {
             luma.data[90 * luma.stride + 160] < 30,
             "{}",
             luma.data[90 * luma.stride + 160]
+        );
+    }
+
+    /// A text track with one white block clip, 0.5 s to 1.5 s at 30 fps, fading in and out.
+    fn text_track(position: serde_json::Value) -> Project {
+        project(json!([
+            {"id": "t_v", "kind": "video", "clips": []},
+            {"id": "t_text", "kind": "text", "clips": [{
+                "id": "c_1", "start": 0.5, "duration": 1.0, "text": "████",
+                "style": {"font": "a_font", "size": 40, "color": "#FFFFFF"},
+                "position": position,
+                "animation": {"in": "fade", "out": "fade"}
+            }]}
+        ]))
+    }
+
+    /// The mean luma of a 9 × 9 square around `(x, y)`.
+    fn luma_at(frame: &VideoFrame, x: usize, y: usize) -> f64 {
+        let luma = &frame.planes[0];
+        let sum: u32 = (y - 4..=y + 4)
+            .flat_map(|r| (x - 4..=x + 4).map(move |c| (r, c)))
+            .map(|(r, c)| u32::from(luma.data[r * luma.stride + c]))
+            .sum();
+        f64::from(sum) / 81.0
+    }
+
+    #[test]
+    fn a_text_clip_is_drawn_at_its_position_and_fades_on_the_frame_clock() {
+        let p = text_track(json!({"x": 0.25, "y": 0.25}));
+        let subtitles = Subtitles::new(&p, Path::new("/")).unwrap();
+        assert_eq!(subtitles.scripts.len(), 1);
+        assert!(subtitles.scripts[0].contains("track t_text"));
+        assert_eq!(subtitles.fonts, [dejavu()]);
+        // 1.5 s is frame 45.
+        assert_eq!(subtitles.end, 1.5);
+        // 0.3 s of fade is 9 frames, written as 90 "ms" on the frame clock.
+        assert!(
+            subtitles.scripts[0].contains("\\fad(90,90)"),
+            "{}",
+            subtitles.scripts[0]
+        );
+
+        let library = subtitles.library().unwrap().unwrap();
+        let mut overlay = Overlay::new(&library, &subtitles, 320, 180).unwrap();
+        let blank = background();
+        let plain = luma_at(&blank, 80, 45);
+        // Fully in at frame 30 (1 s): white at (80, 45), the background in the middle.
+        let shown = overlay.frame(Arc::clone(&blank), 30).unwrap();
+        assert!(
+            luma_at(&shown, 80, 45) > 200.0,
+            "{}",
+            luma_at(&shown, 80, 45)
+        );
+        assert!((luma_at(&shown, 160, 90) - plain).abs() < 1.0);
+        // Before the clip and on the frame it ends: nothing.
+        assert!(Arc::ptr_eq(
+            &overlay.frame(Arc::clone(&blank), 14).unwrap(),
+            &blank
+        ));
+        assert!(Arc::ptr_eq(
+            &overlay.frame(Arc::clone(&blank), 45).unwrap(),
+            &blank
+        ));
+        // Midway through the fade in (frame 15 + 4.5): about halfway to white.
+        let midway = luma_at(&overlay.frame(Arc::clone(&blank), 19).unwrap(), 80, 45);
+        let full = luma_at(&shown, 80, 45);
+        let share = (midway - plain) / (full - plain);
+        assert!(
+            (0.3..0.7).contains(&share),
+            "{midway} between {plain} and {full}: {share}"
+        );
+    }
+
+    #[test]
+    fn text_and_subtitle_tracks_draw_in_the_projects_order() {
+        let mut p = text_track(json!({"x": 0.5, "y": 0.5}));
+        p.tracks.push(
+            serde_json::from_value(json!(
+                {"id": "t_s", "kind": "subtitle",
+                 "style": {"font": "a_font", "size": 40, "color": "#000000", "y": 0.5},
+                 "captions": [caption("s_1", 0.5, 1.5, "████")]}
+            ))
+            .unwrap(),
+        );
+        let subtitles = Subtitles::new(&p, Path::new("/")).unwrap();
+        assert_eq!(subtitles.scripts.len(), 2);
+        let library = subtitles.library().unwrap().unwrap();
+        let mut overlay = Overlay::new(&library, &subtitles, 320, 180).unwrap();
+        // The captions' black, from the later track, over the text's white.
+        let drawn = overlay.frame(background(), 30).unwrap();
+        assert!(
+            luma_at(&drawn, 160, 90) < 30.0,
+            "{}",
+            luma_at(&drawn, 160, 90)
         );
     }
 

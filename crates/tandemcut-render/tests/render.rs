@@ -439,6 +439,68 @@ fn captions_show_on_the_frames_of_their_time() {
     assert_eq!(n, 90);
 }
 
+/// A title (#27) is burned into the frames of its time and no others, where its `position` puts
+/// it, in a full render as in the captions above.
+#[test]
+fn a_title_shows_on_the_frames_of_its_time_where_it_is_placed() {
+    let p: Project = serde_json::from_value(json!({
+        "tandemcut": "0.1",
+        "rev": 0,
+        "head": "0000000000000000",
+        "settings": {"width": 320, "height": 240, "fps": FPS, "sample_rate": 48000,
+                     "background": "#336699"},
+        "assets": [{"id": "a_font", "kind": "font", "path": dejavu().to_str().unwrap()}],
+        "tracks": [
+            {"id": "t_v", "kind": "video", "clips": []},
+            {"id": "t_text", "kind": "text", "clips": [
+                {"id": "c_1", "start": 1.0, "duration": 1.0, "text": "3 tips",
+                 "style": {"font": "a_font", "size": 32, "color": "#FFFFFF"},
+                 "position": {"x": 0.25, "y": 0.25}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join("title.mp4");
+    let options = RenderOptions {
+        range: Some((0.0, 3.0)),
+        ..RenderOptions::new(&output)
+    };
+    let rendered = render(&p, Path::new("/"), &options, |_| {}).unwrap();
+    assert_eq!(rendered.frames, 90);
+
+    let options = VideoOptions {
+        format: PixelFormat::Nv12,
+        hardware: Hardware::Off,
+        ..VideoOptions::default()
+    };
+    let mut video = VideoDecoder::open(&output, options).unwrap();
+    let mut n = 0;
+    while let Some(frame) = video.next_frame().unwrap() {
+        let luma = &frame.planes[0];
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let ink: Vec<(usize, usize)> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma.data[y * luma.stride + x] > 200)
+            .collect();
+        if (30..60).contains(&n) {
+            assert!(ink.len() >= 40, "frame {n}: {} ink pixels", ink.len());
+            let (xs, ys): (Vec<usize>, Vec<usize>) = ink.iter().copied().unzip();
+            let middle = |v: &[usize], size: usize| {
+                (v.iter().min().unwrap() + v.iter().max().unwrap()) as f64 / 2.0 / size as f64
+            };
+            let (x, y) = (middle(&xs, w), middle(&ys, h));
+            assert!(
+                (x - 0.25).abs() < 0.05 && (y - 0.25).abs() < 0.05,
+                "frame {n}: the title is at ({x:.2}, {y:.2})"
+            );
+        } else {
+            assert!(ink.is_empty(), "frame {n}: {} ink pixels", ink.len());
+        }
+        n += 1;
+    }
+    assert_eq!(n, 90);
+}
+
 /// `tandemcut frame` (#18): a frame made on its own, captions and all, is the frame a full
 /// render writes at that time, give or take the encoder's loss. The band says the source frame
 /// is the same one; the mean luma difference says the picture is.

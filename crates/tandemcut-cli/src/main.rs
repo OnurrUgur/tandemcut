@@ -19,7 +19,9 @@ mod summary;
 mod transcribe;
 mod transcribe_job;
 
-use edit::{ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TrackCmd};
+use edit::{
+    ClipCmd, Edit, EditOpts, MarkerCmd, PresetArg, SettingsCmd, SubsCmd, TextCmd, TrackCmd,
+};
 
 /// TandemCut: a video editor where you and your AI agent edit the same project.
 ///
@@ -120,6 +122,13 @@ enum Command {
     Clip {
         #[command(subcommand)]
         cmd: ClipCmd,
+        #[command(flatten)]
+        opts: EditOpts,
+    },
+    /// Add or change titles and labels: text clips on a text track.
+    Text {
+        #[command(subcommand)]
+        cmd: TextCmd,
         #[command(flatten)]
         opts: EditOpts,
     },
@@ -251,6 +260,7 @@ fn run(command: Command) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Clip { cmd, opts } => Ok(edit_run(Edit::Clip(cmd), &opts)),
+        Command::Text { cmd, opts } => Ok(edit_run(Edit::Text(cmd), &opts)),
         Command::Track { cmd, opts } => Ok(edit_run(Edit::Track(cmd), &opts)),
         Command::Marker { cmd, opts } => Ok(edit_run(Edit::Marker(cmd), &opts)),
         Command::Subs { cmd, opts } => Ok(edit_run(Edit::Subs(cmd), &opts)),
