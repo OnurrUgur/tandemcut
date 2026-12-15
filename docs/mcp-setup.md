@@ -74,6 +74,7 @@ my-video/
   talk.tandem.log.jsonl    the change log: who changed what; undo reads it
   .talk.tandem.last        a copy of the last logged state; never edit or delete it
   .talk.tandem.lock        taken while a tool writes the project
+  .talk.tandem.turn        taken while a tool waits for the lock, so writers take turns
   .talk.tandem.jobs/       render and transcribe jobs, with their output
   talk.mp4                 a render, when the agent names no other output
 ```
@@ -93,6 +94,7 @@ state:
 
 ```gitignore
 .*.tandem.lock
+.*.tandem.turn
 .*.tandem.jobs/
 .*.tandem.json.tmp-*
 .*.part-*
@@ -167,9 +169,6 @@ Tools: `history`, `undo`.
 
 ## What the agent can't do yet
 
-- **More than one video track in the picture.** Frames and renders show one video track; a
-  second one (b-roll, picture in picture) is refused, and `transform` and `opacity` are not
-  drawn yet: [#22](https://github.com/OnurrUgur/tandemcut/issues/22).
 - **Titles.** `add_text` puts text clips in the project, but frames and renders don't draw them
   yet: [#27](https://github.com/OnurrUgur/tandemcut/issues/27).
 - **Fades in the picture.** Fades and cross-fades work on the sound; the picture still cuts:
