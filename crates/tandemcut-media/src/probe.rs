@@ -334,30 +334,38 @@ pub fn probe_cached_in(path: &Path, dir: Option<&Path>) -> Result<Probed, Error>
 
 /// The cache folder, or `None` when there is no home folder to put it in.
 pub fn cache_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("TANDEMCUT_CACHE_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => directories::BaseDirs::new()?.cache_dir().join("tandemcut"),
-    };
-    Some(base.join("probe"))
+    Some(cache_root()?.join("probe"))
+}
+
+/// `<cache dir>/tandemcut`, or `TANDEMCUT_CACHE_DIR` when set: the folder of every cache.
+pub(crate) fn cache_root() -> Option<PathBuf> {
+    match std::env::var_os("TANDEMCUT_CACHE_DIR") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => Some(directories::BaseDirs::new()?.cache_dir().join("tandemcut")),
+    }
 }
 
 fn cache_entry(path: &Path, dir: Option<&Path>) -> Result<Option<PathBuf>, Error> {
+    let key = source_key(path, &format!("v{CACHE_VERSION}"))?;
+    Ok(dir.map(|dir| dir.join(format!("{key}.json"))))
+}
+
+/// A name for what `path` holds now: a hash of `salt`, its canonical path (`..` and links
+/// resolved, so two names for one file are one source), its size and its modification time. A
+/// changed or replaced file gets a new name.
+pub(crate) fn source_key(path: &Path, salt: &str) -> Result<String, Error> {
     let meta = std::fs::metadata(path)?;
-    let Some(dir) = dir else {
-        return Ok(None);
-    };
-    let absolute = std::path::absolute(path)?;
+    let absolute = std::fs::canonicalize(path)?;
     let modified = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
     let mut hash = Sha256::new();
-    hash.update(format!("v{CACHE_VERSION}\0").as_bytes());
+    hash.update(format!("{salt}\0").as_bytes());
     hash.update(absolute.to_string_lossy().as_bytes());
     hash.update(format!("\0{}\0{modified}", meta.len()).as_bytes());
-    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Some(dir.join(format!("{digest}.json"))))
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Writes the entry through a temporary file, so a reader never sees half of it.

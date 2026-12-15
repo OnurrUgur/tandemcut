@@ -46,6 +46,18 @@ pub struct Sheet {
     pub picture: VideoFrame,
 }
 
+/// The project's video files, where they are on disk (relative to `base`, the project's folder),
+/// for [`tandemcut_media::start_previews`]: the files whose preview copies `still` and
+/// `contact_sheet` read once they are ready (#122).
+pub fn video_files(project: &Project, base: &Path) -> Vec<std::path::PathBuf> {
+    project
+        .assets
+        .iter()
+        .filter(|asset| asset.kind == tandemcut_core::AssetKind::Video)
+        .map(|asset| base.join(&asset.path))
+        .collect()
+}
+
 /// The size of a picture `width` wide in the project's shape: both even, at least 2.
 pub fn size_for_width(project: &Project, width: u32) -> (u32, u32) {
     let (w, h) = (
@@ -87,7 +99,9 @@ pub fn still(
         )));
     }
     let n = n as u64;
-    let picture = compose_at(&plan, &[n])?.pop().expect("one frame asked for");
+    let picture = compose_at(&plan, &[n], tandemcut_media::preview_dir().as_deref())?
+        .pop()
+        .expect("one frame asked for");
     Ok(Still {
         time: plan.time(n),
         frame,
@@ -132,7 +146,7 @@ pub fn contact_sheet(
     } else {
         (columns, rows)
     };
-    let tiles = compose_at(&plan, &wanted)?;
+    let tiles = compose_at(&plan, &wanted, tandemcut_media::preview_dir().as_deref())?;
 
     let sheet_size = (
         columns * tile.0 + GAP * (columns + 1),
