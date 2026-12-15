@@ -919,6 +919,16 @@ fn decode_with(
     sink: &mut dyn FnMut(Picture) -> bool,
 ) -> Result<(), Error> {
     for run in &plan.runs {
+        // An image track with no layer in this run lets its decoded image go now, not when the
+        // render ends: a photo is tens of megabytes. A video track keeps its decoder, which is
+        // smaller, so a track that comes back from under a cover reads on without a reopen.
+        for (track, slot) in slots.iter_mut().enumerate() {
+            let image_gone = slot.as_ref().is_some_and(|s| s.image)
+                && !run.layers.iter().any(|l| l.track == track);
+            if image_gone && let Some(old) = slot.take() {
+                damage.note(&old.path, &old.decoder);
+            }
+        }
         for layer in &run.layers {
             let slot = &mut slots[layer.track];
             let goes_on = slot
@@ -2490,6 +2500,48 @@ mod tests {
             // Nothing else holds the decoded photo either.
             assert_eq!(Arc::strong_count(&photo), 1, "{engine:?}");
         }
+    }
+
+    #[test]
+    fn an_image_tracks_decoded_image_goes_on_the_first_frame_without_it() {
+        let (Some(wide), Some(badge)) = (
+            source("wide-slots.mp4", "640x360", 30, 2),
+            png("badge-slots.png", "color=c=yellow@0.6:s=80x40,format=rgba"),
+        ) else {
+            return;
+        };
+        // A video all along, and over it an image for the first half second.
+        let p = layered(
+            "#000000",
+            &[],
+            &[
+                ("a_wide", "video", wide.as_path()),
+                ("a_badge", "image", badge.as_path()),
+            ],
+            &[
+                json!([{"id": "c_1", "asset": "a_wide", "start": 0.0, "in": 0.0, "out": 1.0}]),
+                json!([{"id": "c_2", "asset": "a_badge", "start": 0.0, "duration": 0.5,
+                    "transform": {"scale": 0.5}}]),
+            ],
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let without = plan.runs.iter().find(|r| r.layers.len() == 1).unwrap().from;
+        assert!(without > 0);
+        let mut slots: Vec<Option<Slot>> = (0..plan.tracks).map(|_| None).collect();
+        let (mut n, mut layers) = (0, Vec::new());
+        // Stops on the first frame without the image.
+        decode_with(&plan, &mut slots, &Damage::default(), &mut |picture| {
+            layers.push(picture.0.len());
+            n += 1;
+            n <= without
+        })
+        .unwrap();
+        assert_eq!(layers.len() as u64, without + 1);
+        assert_eq!(layers.last(), Some(&1));
+        assert!(layers[..without as usize].iter().all(|&l| l == 2));
+        assert!(slots[1].is_none(), "the image track still holds its image");
+        // The video's decoder stays.
+        assert!(slots[0].as_ref().is_some_and(|s| !s.image));
     }
 
     /// Videos and an image with alpha in three tracks, each placed its own way, with captions

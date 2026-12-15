@@ -61,6 +61,18 @@ impl Priority {
         #[cfg(target_os = "macos")]
         mac::set_qos_class(self.class);
     }
+
+    /// Starts `work` on a new thread of `scope`, which takes this priority first.
+    pub fn spawn_in<'scope, 'env, T: Send + 'scope>(
+        self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        work: impl FnOnce() -> T + Send + 'scope,
+    ) -> std::thread::ScopedJoinHandle<'scope, T> {
+        scope.spawn(move || {
+            self.take();
+            work()
+        })
+    }
 }
 
 /// Lowers this process's priority for work nobody waits for, such as a preview copy (D10):
@@ -245,6 +257,18 @@ mod tests {
             assert!(lower_priority());
             // SAFETY: reads the calling thread's QoS class.
             assert_eq!(unsafe { mac::qos_class_self() }, mac::QOS_CLASS_UTILITY);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_scoped_thread_runs_at_the_priority_it_is_started_with() {
+        std::thread::spawn(|| {
+            assert!(lower_priority());
+            let priority = Priority::current();
+            let class = std::thread::scope(|scope| priority.spawn_in(scope, mac::qos_class).join());
+            assert_eq!(class.unwrap(), mac::QOS_CLASS_UTILITY);
         })
         .join()
         .unwrap();

@@ -991,10 +991,7 @@ fn paint(
             if n + 1 == bands {
                 draw(band, out);
             } else {
-                scope.spawn(move || {
-                    priority.take();
-                    draw(band, out);
-                });
+                priority.spawn_in(scope, move || draw(band, out));
             }
         }
     });
