@@ -1581,10 +1581,12 @@ fn overlap_for(project: &Project, id: &str, seconds: f64) -> Result<Option<Moved
     if (overlap - seconds).abs() <= 1e-9 || (seconds == 0.0 && overlap <= 0.0) {
         return Ok(None);
     }
-    let start = before_end - seconds;
-    if start < before.start + 1e-9 {
+    // Rounded to the microsecond, so the file holds 2.8, not 2.8000000000000003.
+    let start = ((before_end - seconds) * 1e6).round() / 1e6;
+    // Two clips that start together have nothing to fade from.
+    if start <= before.start + 1e-6 {
         bail!(
-            "clip {} lasts {}, so a transition from it lasts less than that",
+            "clip {} lasts {}, so a transition from it must be shorter than that",
             before.id,
             format_time(before_end - before.start)
         );

@@ -1196,7 +1196,7 @@ fn text_set_keeps_the_axis_it_is_not_given() {
     );
 }
 
-/// The clips of track `t_1` as (id, start, transition seconds), from the project file.
+/// The clips of the first track as (id, start, transition seconds), from the project file.
 fn starts_and_transitions(dir: &Path) -> Vec<(String, f64, Option<f64>)> {
     let project: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("film.tandem.json")).unwrap())
@@ -1273,7 +1273,14 @@ fn a_transition_moves_the_clip_to_overlap_the_one_before_it() {
     );
     assert_eq!(
         refused("c_2", "fade:9"),
-        "error: clip c_1 lasts 0:04.000, so a transition from it lasts less than that\n"
+        "error: clip c_1 lasts 0:04.000, so a transition from it must be shorter than that\n"
+    );
+    assert!(refused("c_2", "fade:4").contains("must be shorter than that"));
+    // The start is rounded to the microsecond: 4 - 3.999 is 0.001, not 0.0009999999999998899.
+    set("fade:3.999");
+    assert_eq!(
+        starts_and_transitions(&dir.0)[1],
+        (s("c_2"), 0.001, Some(3.999))
     );
     assert!(refused("c_2", "wipe:1").contains("use fade:SECONDS, for example fade:0.5, or none"));
 }

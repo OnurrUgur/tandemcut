@@ -1193,6 +1193,28 @@ pub(crate) mod tests {
                 ],
             ),
             (
+                "a cross-fade from a video outside the frame: a fade-in over the video below",
+                vec![
+                    (Arc::clone(&video), look(Framing::Fill)),
+                    (
+                        Arc::clone(&wide),
+                        Look {
+                            x: 5.0,
+                            opacity: 0.5,
+                            ..look(Framing::Fill)
+                        },
+                    ),
+                    (
+                        Arc::clone(&tall),
+                        Look {
+                            opacity: 0.5,
+                            with_previous: true,
+                            ..look(Framing::Fit)
+                        },
+                    ),
+                ],
+            ),
+            (
                 "moved on whole pixels, past the edge",
                 vec![(
                     Arc::clone(&video),

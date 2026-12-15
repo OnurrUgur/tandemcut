@@ -641,7 +641,9 @@ fn ops() -> Vec<Tool> {
         tool(
             "set_clip",
             "Change a clip's volume (0 to 2), opacity (0 to 1), fades (seconds), framing (fill \
-             or fit), transform or transition; null removes a field. Example: {\"id\": \"c_5\", \
+             or fit), transform or transition; null removes a field. A transition_in needs the \
+             clip to overlap the one before it by its duration, and set_clip doesn't move it: \
+             send move_clip, then set_clip, in one apply_batch. Example: {\"id\": \"c_5\", \
              \"volume\": 0.4, \"fade_out\": 0.5}",
             Schema::new().id("clip").fields::<Clip>(CLIP_FIELDS).base(),
         ),

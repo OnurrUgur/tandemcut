@@ -479,7 +479,8 @@ impl<'a> Validator<'a> {
         }
     }
 
-    /// Clips on one track may overlap only by the later clip's `transition_in` duration.
+    /// Clips on one track may overlap only by the later clip's `transition_in` duration, and only
+    /// the clip right before it: the picture cross-fades two clips at a time (D19).
     fn overlaps(&mut self, path: &str, track: &Track) {
         let mut clips: Vec<(usize, &Clip, f64)> = track
             .clips()
@@ -489,12 +490,13 @@ impl<'a> Validator<'a> {
             .filter(|(_, c, end)| *end > c.start)
             .collect();
         clips.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
-        // Compare each clip with the one that reaches furthest so far, not only its neighbour:
-        // a short clip in between must not hide an overlap with a long one before it.
-        let mut furthest: Option<(&Clip, f64)> = None;
+        // The clip right before, and the one reaching furthest among those before that: a short
+        // clip in between must not hide an overlap with a long one before it.
+        let mut before: Option<(&Clip, f64)> = None;
+        let mut earlier: Option<(&Clip, f64)> = None;
         for &(i, next, next_end) in &clips {
-            let Some((prev, prev_end)) = furthest else {
-                furthest = Some((next, next_end));
+            let Some((prev, prev_end)) = before else {
+                before = Some((next, next_end));
                 if track.kind == TrackKind::Video && next.transition_in.is_some() {
                     self.push(
                         format!("{path}.clips[{i}].transition_in"),
@@ -508,9 +510,27 @@ impl<'a> Validator<'a> {
                 }
                 continue;
             };
-            if next_end > prev_end {
-                furthest = Some((next, next_end));
+            if let Some((old, old_end)) = earlier
+                && old_end - next.start > EPSILON
+            {
+                self.push(
+                    format!("{path}.clips[{i}].start"),
+                    "CLIP_OVERLAP",
+                    format!(
+                        "clip {} overlaps clip {} by {} s on track {}; a clip may overlap only the \
+                         clip right before it (clip {}), by its transition_in",
+                        next.id,
+                        old.id,
+                        round_ms(old_end - next.start),
+                        track.id,
+                        prev.id
+                    ),
+                );
             }
+            if earlier.is_none_or(|(_, old_end)| prev_end > old_end) {
+                earlier = Some((prev, prev_end));
+            }
+            before = Some((next, next_end));
             if track.kind == TrackKind::Video
                 && let Some(tr) = &next.transition_in
                 && prev_end - next.start <= EPSILON
@@ -529,10 +549,21 @@ impl<'a> Validator<'a> {
                 );
             }
             // A transition blends the end of one clip into the start of the next: neither can be
-            // shorter than the blend.
+            // shorter than the blend, and the clip before must start first.
             if track.kind == TrackKind::Video
                 && let Some(tr) = &next.transition_in
             {
+                if next.start - prev.start <= EPSILON {
+                    self.push(
+                        format!("{path}.clips[{i}].start"),
+                        "BAD_TRANSITION",
+                        format!(
+                            "clip {} starts with clip {}, so its transition_in has no clip before \
+                             it to fade from; start it later or remove the transition",
+                            next.id, prev.id
+                        ),
+                    );
+                }
                 for (clip, end) in [(next, next_end), (prev, prev_end)] {
                     let length = end - clip.start;
                     if tr.duration > length + EPSILON {

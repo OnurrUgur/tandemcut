@@ -1,0 +1,1 @@
+$.tracks[0].clips[2].start: clip c_5 overlaps clip c_1 by 0.1 s on track t_main; a clip may overlap only the clip right before it (clip c_2), by its transition_in

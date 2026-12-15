@@ -510,14 +510,14 @@ impl Shown {
 
     /// How much of its picture shows at timeline time `t` from its fades: 0 to 1, rising from 0
     /// at its start over `fade_in` and falling to 0 at its end over `fade_out`, as its sound
-    /// does but on a straight line.
+    /// does but on a straight line. Where the two overlap they multiply, as the sound's do.
     fn weight(&self, t: f64) -> f64 {
         let mut weight: f64 = 1.0;
         if self.fade_in > 0.0 {
-            weight = weight.min((t - self.start) / self.fade_in);
+            weight *= ((t - self.start) / self.fade_in).clamp(0.0, 1.0);
         }
         if self.fade_out > 0.0 {
-            weight = weight.min((self.end - t) / self.fade_out);
+            weight *= ((self.end - t) / self.fade_out).clamp(0.0, 1.0);
         }
         if weight >= 1.0 - 1e-9 {
             1.0
@@ -813,18 +813,28 @@ fn picture_clips(
         .filter(|c| c.1 > c.0)
         .collect();
     clips.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Clips that follow each other on a cut keep one decoder, which reads straight on through
+    // pieces of one file; only a clip that cross-fades with the one before it takes the other.
+    let mut lane = 0;
     for i in 0..clips.len() {
-        clips[i].2.slot = 2 * index + i % 2;
-        if i == 0 || clips[i].2.transition <= 0.0 {
-            continue;
-        }
-        let cross = clips[i].2.transition.min(clips[i - 1].1 - clips[i].0);
+        let cross = if i > 0 && clips[i].2.transition > 0.0 {
+            clips[i].2.transition.min(clips[i - 1].1 - clips[i].0)
+        } else {
+            0.0
+        };
         if cross > 0.0 {
+            lane = 1 - lane;
             clips[i].2.fade_in = clips[i].2.fade_in.max(cross);
             clips[i - 1].2.fade_out = clips[i - 1].2.fade_out.max(cross);
         } else {
             clips[i].2.transition = 0.0;
         }
+        clips[i].2.slot = 2 * index + lane;
+    }
+    // A fade lasts at most the clip, as the sound's does in the mixer.
+    for (start, end, shown) in &mut clips {
+        shown.fade_in = shown.fade_in.min(*end - *start);
+        shown.fade_out = shown.fade_out.min(*end - *start);
     }
     clips
 }
@@ -3074,12 +3084,14 @@ mod tests {
             &[json!([
                 {"id": "c_1", "asset": "a_red", "start": 0, "in": 0, "out": 2},
                 {"id": "c_2", "asset": "a_blue", "start": 1.5, "in": 0, "out": 2,
-                 "transition_in": {"type": "fade", "duration": 0.5}}
+                 "transition_in": {"type": "fade", "duration": 0.5}},
+                {"id": "c_3", "asset": "a_red", "start": 3.5, "in": 0, "out": 1}
             ])],
         );
         let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         // Both clips of the track show while they overlap, each from a decoder of its own. At
-        // 1.5 s red still shows whole, so that frame is a run of its own.
+        // 1.5 s red still shows whole, so that frame is a run of its own. The cut after that
+        // stays in blue's decoder: only a cross-fade takes the other one.
         let slots: Vec<(u64, u64, Vec<usize>)> = plan
             .runs
             .iter()
@@ -3091,7 +3103,8 @@ mod tests {
                 (0, 45, vec![0]),
                 (45, 46, vec![0, 1]),
                 (46, 60, vec![0, 1]),
-                (60, 105, vec![1])
+                (60, 105, vec![1]),
+                (105, 135, vec![1])
             ]
         );
 
@@ -3109,5 +3122,34 @@ mod tests {
             );
         }
         assert!(near(at(60), blue, 0), "{:?}", at(60));
+        assert!(near(at(120), red, 0), "{:?}", at(120));
+    }
+
+    #[test]
+    fn clips_on_cuts_keep_one_decoder_and_fades_last_at_most_the_clip() {
+        let p = layered(
+            "#000000",
+            &[],
+            &[("a_talk", "video", Path::new("talk.mov"))],
+            &[json!([
+                {"id": "c_1", "asset": "a_talk", "start": 0, "in": 0, "out": 2, "fade_in": 5},
+                {"id": "c_2", "asset": "a_talk", "start": 2, "in": 2, "out": 4},
+                {"id": "c_3", "asset": "a_talk", "start": 3.5, "in": 4, "out": 6,
+                 "transition_in": {"type": "fade", "duration": 0.5}},
+                {"id": "c_4", "asset": "a_talk", "start": 5.5, "in": 6, "out": 7}
+            ])],
+        );
+        let track = &p.tracks[0];
+        let clips = picture_clips(&p, Path::new("/"), track, 0);
+        let slots: Vec<usize> = clips.iter().map(|c| c.2.slot).collect();
+        assert_eq!(slots, [0, 0, 1, 1]);
+        // A 5 s fade on a 2 s clip reaches full picture at its end, as its sound does.
+        let first = &clips[0].2;
+        assert_eq!(first.fade_in, 2.0);
+        assert!((first.weight(1.0) - 0.5).abs() < 1e-9);
+        // A fade in and a fade out that overlap multiply, as the sound's gains do.
+        let mut both = first.clone();
+        both.fade_out = 2.0;
+        assert!((both.weight(1.0) - 0.25).abs() < 1e-9);
     }
 }

@@ -162,11 +162,14 @@ gives a length of at most 1:00.
 ### Fades and cross-fades
 
 `clip set <id> --fade-in 0.5 --fade-out 0.5` fades a clip's picture and sound in and out; the tracks
-below, or the background color, show through the picture as it fades. `clip set <id> --transition
-fade:0.5` cross-fades it from the clip before it on its track and moves it, if it must, to overlap
-that clip by 0.5 seconds; the line it prints says where it went and any gap that opened after it.
-`--transition none` removes the cross-fade and puts the clip where the one before it ends. A
-transition lasts no longer than either clip.
+below, or the background color, show through the picture as it fades. A fade lasts at most the clip.
+`clip set <id> --transition fade:0.5` cross-fades it from the clip before it on its track and moves
+it, if it must, to overlap that clip by 0.5 seconds; the line it prints says where it went and any
+gap that opened after it. `--transition none` removes the cross-fade and puts the clip where the one
+before it ends. A transition lasts no longer than the clip itself and less than the clip before it,
+and a clip overlaps only the clip right before it. Over MCP, `set_clip` sets `transition_in` but
+doesn't move the clip: send `move_clip` (to where the clip before it ends, minus the duration) and
+then `set_clip`, in that order, in one `apply_batch`.
 
 ## Titles
 
