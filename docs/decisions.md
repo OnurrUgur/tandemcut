@@ -129,7 +129,7 @@ The product rule: **nobody's work is silently overwritten; a conflict is visible
 | `.film.tandem.turn` | OS lock held by the writer waiting for `.film.tandem.lock`, until it has it. A writer takes it before the lock, so one that just let go of the lock cannot take it straight back while another waits (#115). |
 | `.film.tandem.last` | Copy of the last logged state, written with every change. A direct edit is diffed against it (#25). |
 
-A writer suspended while it waits for the lock (Ctrl-Z, a debugger) keeps holding the turn, so until it resumes every other editor gives up after 5 s with `LOCK_TIMEOUT`. This is narrow, and accepted.
+A writer suspended while it waits for the lock (Ctrl-Z, a debugger) keeps holding the turn, so until it resumes every other current editor gives up after 5 s with `LOCK_TIMEOUT` (an older binary, which takes no turn, still gets through). This is narrow, and accepted.
 
 One operation in the log:
 
