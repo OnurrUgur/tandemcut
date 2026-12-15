@@ -103,10 +103,11 @@ section on is the same in both files, and a test keeps it that way.
    Over MCP, `render_start {"output": "talk-cut.mp4"}` does the same as `render --detach` and
    returns the job ID, `render_status {"job": "<JOB>"}` (the newest job without one) shows where it
    is, and `render_cancel {"job": "<JOB>"}` stops it. Read the reply's `state` as above; a render
-   that failed or was cancelled is a tool error that says why. A client that supports MCP tasks
-   (Claude Code in the terminal) can call `render` instead: it runs as a task, sends progress
-   (percent, fps, time left) and ends with the output path, how long it took and the peak memory.
-   Without task support `render` is the same as `render_start`.
+   that failed or was cancelled is a tool error that says why. A `Warning:` line after the status
+   names a source the render found damaged: look at frames near that time before you share the
+   MP4. A client that supports MCP tasks (Claude Code in the terminal) can call `render` instead:
+   it runs as a task, sends progress (percent, fps, time left) and ends with the output path, how
+   long it took and the peak memory. Without task support `render` is the same as `render_start`.
 
 ## Cutting
 

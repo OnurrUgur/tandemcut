@@ -1623,7 +1623,8 @@ fn asset_kind(kind: tandemcut_media::Kind) -> AssetKind {
     }
 }
 
-/// `warnings` (damaged sources a picture was read from, #106) as lines after a reply's text.
+/// `warnings` (damaged sources a picture or a render read from, #106) as lines after a reply's
+/// text.
 fn warning_lines(warnings: &[String]) -> String {
     warnings
         .iter()

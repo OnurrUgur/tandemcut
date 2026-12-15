@@ -230,7 +230,7 @@ pub(crate) fn status_reply(job: &Job, took: Option<Duration>) -> Outcome {
             });
         }
     };
-    let mut reply = Reply::new(text);
+    let mut reply = Reply::new(text + &crate::warning_lines(&job.warnings));
     reply.data = data;
     Ok(reply)
 }

@@ -1674,6 +1674,21 @@ async fn render_status_reads_the_jobs_record() {
     let ended = call(&client, "render_cancel", json!({"job": "r1"})).await;
     assert_eq!(data(&ended)["error"]["code"], "ENDED");
 
+    // A damaged source the render read from (#106) is said after the status.
+    let record = scratch.path(".film.tandem.jobs/r1.json");
+    let mut job: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    job["warnings"] = json!(["the source media/clip.mp4 is damaged from 0:02.500 in the file"]);
+    std::fs::write(&record, job.to_string()).unwrap();
+    let warned = call(&client, "render_status", json!({"job": "r1"})).await;
+    assert_eq!(
+        text(&warned),
+        format!(
+            "Render job r1 is done: wrote {out} (60 frames, 640x360), peak memory 210 MB.\n\
+             Warning: the source media/clip.mp4 is damaged from 0:02.500 in the file."
+        )
+    );
+    assert_eq!(data(&warned)["warnings"].as_array().map(Vec::len), Some(1));
+
     job_record(
         &scratch.0,
         "r2",
