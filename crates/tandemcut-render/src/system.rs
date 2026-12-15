@@ -37,6 +37,32 @@ pub fn lower_priority() -> bool {
     }
 }
 
+/// A thread's priority, for the threads it starts to take ([`Priority::take`]). On macOS a new
+/// thread starts at default QoS whatever its creator's, so work split over threads would run
+/// above the render's "utility"; on Linux a new thread keeps its creator's `nice` by itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Priority {
+    /// The QoS class.
+    #[cfg(target_os = "macos")]
+    class: u32,
+}
+
+impl Priority {
+    /// The calling thread's.
+    pub fn current() -> Priority {
+        Priority {
+            #[cfg(target_os = "macos")]
+            class: mac::qos_class(),
+        }
+    }
+
+    /// Moves the calling thread to it. Does nothing where that is not possible.
+    pub fn take(self) {
+        #[cfg(target_os = "macos")]
+        mac::set_qos_class(self.class);
+    }
+}
+
 /// Lowers this process's priority for work nobody waits for, such as a preview copy (D10):
 /// `nice` 10, so the work a person waits for runs first. Not macOS's background policy, which
 /// made a 4K copy about 9 times slower by holding back its decoding and disk access while the
@@ -124,7 +150,6 @@ mod mac {
         static mach_task_self_: u32;
         fn task_info(task: u32, flavor: u32, info: *mut c_int, count: *mut u32) -> c_int;
         fn pthread_set_qos_class_self_np(class: u32, relative_priority: c_int) -> c_int;
-        #[cfg(test)]
         pub(super) fn qos_class_self() -> u32;
     }
 
@@ -150,6 +175,21 @@ mod mac {
     pub(super) fn lower_priority() -> bool {
         // SAFETY: changes only the calling thread's QoS class; no pointers.
         unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0 }
+    }
+
+    pub(super) fn qos_class() -> u32 {
+        // SAFETY: reads the calling thread's QoS class; no pointers.
+        unsafe { qos_class_self() }
+    }
+
+    pub(super) fn set_qos_class(class: u32) {
+        // `QOS_CLASS_UNSPECIFIED`, which cannot be set: the new thread keeps the default.
+        if class != 0 {
+            // SAFETY: changes only the calling thread's QoS class; no pointers.
+            unsafe {
+                pthread_set_qos_class_self_np(class, 0);
+            }
+        }
     }
 }
 
@@ -205,6 +245,23 @@ mod tests {
             assert!(lower_priority());
             // SAFETY: reads the calling thread's QoS class.
             assert_eq!(unsafe { mac::qos_class_self() }, mac::QOS_CLASS_UTILITY);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_thread_started_can_take_its_starters_priority() {
+        std::thread::spawn(|| {
+            assert!(lower_priority());
+            let priority = Priority::current();
+            std::thread::spawn(move || {
+                priority.take();
+                // SAFETY: reads the calling thread's QoS class.
+                assert_eq!(unsafe { mac::qos_class_self() }, mac::QOS_CLASS_UTILITY);
+            })
+            .join()
+            .unwrap();
         })
         .join()
         .unwrap();

@@ -57,11 +57,11 @@ struct Scaler {
 
 /// Where a picture goes on the frame: the part of it that is shown, and where that lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Placement {
+pub struct Placement {
     /// Shown part of the picture: left, top, width, height. All even.
-    crop: (u32, u32, u32, u32),
+    pub crop: (u32, u32, u32, u32),
     /// Where it lands on the frame: left, top, width, height. All even.
-    target: (u32, u32, u32, u32),
+    pub target: (u32, u32, u32, u32),
 }
 
 impl Framer {
@@ -101,6 +101,13 @@ impl Framer {
                 },
             ],
         }
+    }
+
+    /// Where [`Framer::place`] puts a `from`-sized picture on a `to`-sized frame with
+    /// `framing`, rounded to even pixels. The layered render checks its own rule against it, to
+    /// use the framer only where the two agree (#22).
+    pub fn placement(from: (u32, u32), to: (u32, u32), framing: Framing) -> Placement {
+        placement(from, to, framing)
     }
 
     /// `picture` (NV12) placed on a frame, as `framing` says. Its `pts` is kept.

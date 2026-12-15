@@ -20,7 +20,9 @@
 //! 4. **Write**: H.264 on VideoToolbox and AAC, to MP4 with the index first ([`Mp4Writer`]).
 //!
 //! At most `min(4, cores / 2)` threads work, and at least two: with fewer than four, mix runs
-//! on the writer's thread, and with fewer than three, compose runs on the decoder's. The
+//! on the writer's thread, and with fewer than three, compose runs on the decoder's. Composing
+//! layers splits a frame's rows over that many threads again, at the compose thread's priority,
+//! while it composes that frame. The
 //! software decoder, which VideoToolbox leaves the seeks to, decodes on the decode thread
 //! itself: threads FFmpeg starts would run at default QoS, as macOS gives a new thread default
 //! QoS whatever its creator's.
@@ -1109,7 +1111,10 @@ impl<'a> Composer<'a> {
     fn place(&mut self, picture: Picture) -> Result<Arc<VideoFrame>, Error> {
         let Picture(layers) = picture;
         match &layers[..] {
-            [] => Ok(Arc::clone(&self.background)),
+            [] => {
+                self.forget_layers();
+                Ok(Arc::clone(&self.background))
+            }
             [(frame, look)]
                 if frame.format == PixelFormat::Nv12
                     && look.is_plain()
@@ -1119,6 +1124,7 @@ impl<'a> Composer<'a> {
                         look.framing,
                     ) =>
             {
+                self.forget_layers();
                 self.place_plain(Arc::clone(frame), look.framing)
             }
             _ => {
@@ -1140,6 +1146,14 @@ impl<'a> Composer<'a> {
                 Ok(done)
             }
         }
+    }
+
+    /// Lets go of the last layers composed and the images made ready for them, for a frame
+    /// that composes none: what they hold (a photo decoded, and made ready at 8 bytes a texel)
+    /// is held only while it shows.
+    fn forget_layers(&mut self) {
+        self.last_layers = None;
+        self.compositor.forget_images();
     }
 
     /// One video frame with no transform and opacity 1, which the framer places exactly: scaled
@@ -2151,6 +2165,64 @@ mod tests {
                 // Composed both times: the picture does not move at all.
                 assert_eq!(db, f64::INFINITY, "{size:?} {framing:?}: {db:.1} dB");
             }
+        }
+    }
+
+    #[test]
+    fn an_image_made_ready_is_let_go_on_the_first_frame_without_it() {
+        let plan = Plan::new(
+            &layered("#000000", &[(0.0, 1.0)], &[], &[]),
+            Path::new("/"),
+            &RenderOptions::new("out.mp4"),
+        )
+        .unwrap();
+        assert_eq!((plan.width, plan.height), (320, 180));
+        let photo = Arc::new(VideoFrame {
+            pts: 0.0,
+            width: 64,
+            height: 48,
+            format: PixelFormat::Rgba,
+            planes: vec![Plane {
+                data: vec![200; 64 * 48 * 4],
+                stride: 64 * 4,
+            }],
+        });
+        // The output's own size: the single-clip path.
+        let video = Arc::new(VideoFrame {
+            pts: 0.0,
+            width: 320,
+            height: 180,
+            format: PixelFormat::Nv12,
+            planes: vec![
+                Plane {
+                    data: vec![16; 320 * 180],
+                    stride: 320,
+                },
+                Plane {
+                    data: vec![128; 320 * 90],
+                    stride: 320,
+                },
+            ],
+        });
+        let small = Look {
+            scale: 0.5,
+            ..Look::plain(Framing::Fit)
+        };
+        let mut composer = Composer::new(&plan, None).unwrap();
+        for gone in [
+            Picture(Vec::new()),
+            Picture(vec![(Arc::clone(&video), Look::plain(Framing::Fill))]),
+        ] {
+            composer
+                .frame(Picture(vec![(Arc::clone(&photo), small)]))
+                .unwrap();
+            assert_eq!(composer.compositor.images_held(), 1);
+            assert!(composer.last_layers.is_some());
+            composer.frame(gone).unwrap();
+            assert_eq!(composer.compositor.images_held(), 0);
+            assert!(composer.last_layers.is_none());
+            // Nothing else holds the decoded photo either.
+            assert_eq!(Arc::strong_count(&photo), 1);
         }
     }
 
