@@ -116,13 +116,14 @@ How preview works:
 
 The product rule: **nobody's work is silently overwritten; a conflict is visible.** The first draft ("if `rev` moved, re-read and re-apply") breaks that rule: it replays an edit that was computed against a clip the other side just changed.
 
-**Decision.** Three files next to each other:
+**Decision.** These files next to each other:
 
 | File | What it is |
 |---|---|
 | `film.tandem.json` | Current state. People and agents read it. Holds `rev` and a content hash of the last logged state. |
 | `film.tandem.log.jsonl` | Append-only history, one operation per line. Written in the same step as the JSON. |
-| `.film.tandem.lock` | OS lock held during one read-check-write. |
+| `.film.tandem.lock` | OS lock held during one read-check-write. A writer gives up after waiting 5 s. |
+| `.film.tandem.turn` | OS lock held by the writer waiting for `.film.tandem.lock`, until it has it. A writer takes it before the lock, so one that just let go of the lock cannot take it straight back while another waits (#115). |
 | `.film.tandem.last` | Copy of the last logged state, written with every change. A direct edit is diffed against it (#25). |
 
 One operation in the log:

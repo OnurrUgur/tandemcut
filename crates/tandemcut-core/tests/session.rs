@@ -607,7 +607,7 @@ fn spawn_child(job: &str, path: &Path, extra: &[(&str, String)]) -> std::process
         .env(CHILD_ENV, job)
         .env("TANDEMCUT_TEST_FILE", path)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -647,6 +647,17 @@ fn child() {
             );
             unreachable!("the session ends the process after logging the hand edit");
         }
+        "greedy" => {
+            // Reads the project again and again, keeping the lock 20 ms each time and taking it
+            // again the moment it lets go.
+            let mut s = Session::open(&path, Actor::Cli).unwrap();
+            s.hold_lock_for_tests(Duration::from_millis(20));
+            let stop = path.with_extension("stop");
+            std::fs::write(path.with_extension("ready"), "").unwrap();
+            while !stop.exists() {
+                s.reload().unwrap();
+            }
+        }
         "worker" => {
             let name = std::env::var("TANDEMCUT_TEST_NAME").unwrap();
             let secs: f64 = std::env::var("TANDEMCUT_TEST_SECS")
@@ -666,6 +677,7 @@ fn child() {
 /// `TANDEMCUT_TEST_BROKEN_PRE` names a path to leave out of every `pre`, to break D7 on purpose.
 fn worker(path: &Path, name: &str, time: Duration) {
     let mut s = Session::open(path, Actor::Agent(name.into())).unwrap();
+    both_ready(path, name);
     let broken = std::env::var("TANDEMCUT_TEST_BROKEN_PRE").ok();
     if let Some(broken) = &broken {
         s.drop_pre_for_tests(broken);
@@ -753,6 +765,67 @@ fn worker(path: &Path, name: &str, time: Duration) {
         "applied {applied} conflicts {conflicts} session {} undos {undos}",
         s.id()
     );
+}
+
+/// A writer waiting for the lock gets it soon even while another process takes it again the
+/// moment it lets go, as an editor does that writes and then reads back (#115).
+#[test]
+fn a_waiting_writer_gets_its_turn() {
+    let dir = Scratch::new("turn");
+    let path = dir.example();
+    let mut child = spawn_child("greedy", &path, &[]);
+    let started = Instant::now();
+    while !path.with_extension("ready").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the reader never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let t0 = Instant::now();
+    let mut s = Session::open(&path, Actor::Cli).expect("the lock came free in time");
+    let mut waits = vec![t0.elapsed()];
+    for _ in 0..10 {
+        // Leave the lock to the other process for a while, as an editor between two changes.
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        s.reload().expect("the lock came free in time");
+        waits.push(t0.elapsed());
+    }
+    std::fs::write(path.with_extension("stop"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+    // Its turn comes after one 20 ms read; a second is far more than that and far less than the
+    // 5 s after which a writer gives up.
+    let longest = waits.iter().max().unwrap();
+    assert!(
+        *longest < Duration::from_secs(1),
+        "waited {longest:?} for the lock: {waits:?}"
+    );
+}
+
+/// Says this worker is ready and waits for the other one, so the two edit at the same time for
+/// the whole run however long either took to start (#115).
+fn both_ready(path: &Path, name: &str) {
+    let dir = path.parent().unwrap();
+    std::fs::write(dir.join(format!("ready-{name}")), "").unwrap();
+    let started = Instant::now();
+    loop {
+        let ready = std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("ready-"))
+            })
+            .count();
+        if ready == 2 {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the other worker never started"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
@@ -885,7 +958,11 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
     let mut reads: std::collections::HashMap<u64, (String, Value)> = Default::default();
     for child in children {
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "a worker failed");
+        assert!(
+            out.status.success(),
+            "a worker failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let text = String::from_utf8(out.stdout).unwrap();
         // libtest may print its own text on the same line, so look for our lines anywhere.
         let mut rest = text.as_str();
