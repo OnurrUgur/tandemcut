@@ -38,7 +38,7 @@ use tandemcut_core::{
     Preset, Project, Selector, Session, history,
 };
 use tandemcut_media::encode_jpeg;
-use tandemcut_render::{MOST_ON_A_SHEET, contact_sheet, size_for_width, still};
+use tandemcut_render::{MOST_ON_A_SHEET, contact_sheet, size_for_width, still, video_files};
 
 pub use tools::OP_TOOLS;
 
@@ -763,9 +763,12 @@ impl State {
             adding::plan(&project, &path, &probed, &request, &taken).map_err(Failure::bad_input)?;
         let assets = planned.assets;
         // The reply names the assets and clips created, in order.
-        Ok(self
-            .apply(planned.ops, base, client)?
-            .with("assets", json!(assets)))
+        let reply = self.apply(planned.ops, base, client)?;
+        // Videos whose keyframes are far apart get a preview copy in the background, so the
+        // picture tools are fast on them (#122).
+        let files: Vec<PathBuf> = probed.into_iter().map(|p| p.file).collect();
+        self.start_previews(&files);
+        Ok(reply.with("assets", json!(assets)))
     }
 
     /// Starts `tandemcut transcribe` in the background as a job, in this connection's session
@@ -953,6 +956,14 @@ impl State {
         Ok((project, base, shown))
     }
 
+    /// Starts the preview copies of `files` in the background, when this server has the
+    /// `tandemcut` program to run (#122). Without a copy, the picture tools read the source.
+    fn start_previews(&self, files: &[PathBuf]) {
+        if let Some(program) = &self.program {
+            tandemcut_media::start_previews(program, files);
+        }
+    }
+
     fn preview_frame(&mut self, args: &Args) -> Outcome {
         let at = args
             .number("time")?
@@ -964,6 +975,7 @@ impl State {
         let (project, base, shown) = self.project_on_disk()?;
         self.check_assets(&project, &project_folder(&self.path()?)?)?;
         let size = size_for_width(&project, width);
+        self.start_previews(&video_files(&project, &base));
         let frame = still(&project, &base, at, Some(size)).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&frame.picture).map_err(picture_failure)?;
         let (w, h) = size;
@@ -994,6 +1006,7 @@ impl State {
         let width = args.picture_width()?;
         let (project, base, shown) = self.project_on_disk()?;
         self.check_assets(&project, &project_folder(&self.path()?)?)?;
+        self.start_previews(&video_files(&project, &base));
         let sheet = contact_sheet(&project, &base, count, width).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&sheet.picture).map_err(picture_failure)?;
         let (w, h) = (sheet.picture.width, sheet.picture.height);

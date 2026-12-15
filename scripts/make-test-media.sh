@@ -41,6 +41,10 @@
 #   chirp.ts           H.264 320x240, 30 fps, 8 s, with AAC stereo 48 kHz, in MPEG-TS: the sound
 #                      is a chirp, 0.3 × sin(2π (200 t + 150 t²)), so each stretch of it is found in
 #                      one place only. The file starts at about 1.4 s and has no index
+#   index-long-gop.mp4  H.264 High 128x96 at a 10 fps clock, with B-frames and one keyframe only,
+#                      luma 16 + 2 × the frame's index as in index.mp4, frames 30 to 39 dropped.
+#                      The video starts at 0.5 s; AAC stereo 48 kHz audio from 0 to 9 s. A long GOP,
+#                      as screen recordings have, for the preview copies (#122)
 #   image-cut.jpg      a JPEG 640x480 cut to its first 40%, as a copy that stopped halfway leaves it
 #   video-damaged.mp4  H.264 320x240, 25 fps, 4 s, no audio, a keyframe each second, no B-frames,
 #                      with 256 bytes about 60% into the stream written over: frames from about
@@ -119,6 +123,11 @@ ff -f lavfi -i "testsrc2=size=320x240:rate=30:duration=8" \
     -f lavfi -i "aevalsrc=0.3*sin(2*PI*(200*t+150*t*t)):s=48000:d=8" \
     -map 0:v -map 1:a -ac 2 -c:v libx264 -g 60 -bf 2 -pix_fmt yuv420p -c:a aac -b:a 192k \
     -shortest -f mpegts "$OUT/chirp.ts"
+ff -itsoffset 0.5 -f lavfi \
+    -i "color=c=gray:s=128x96:r=10:d=8,format=yuv420p,geq=lum='16+2*N':cb=128:cr=128,select='not(between(n,30,39))'" \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=9" \
+    -map 0:v -map 1:a -fps_mode vfr -c:v libx264 -profile:v high -qp 8 -g 1000 -keyint_min 1000 \
+    -sc_threshold 0 -pix_fmt yuv420p -c:a aac -ac 2 -b:a 96k "$OUT/index-long-gop.mp4"
 
 # Damaged files (#106). Cut and overwritten with head and dd, so any FFmpeg makes the same damage.
 ff -f lavfi -i "testsrc2=size=640x480:rate=1" -frames:v 1 -q:v 3 "$OUT/image-whole.jpg"

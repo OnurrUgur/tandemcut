@@ -71,6 +71,9 @@ fn write(args: FrameArgs, find: impl Fn() -> Result<PathBuf>) -> Result<(String,
         e => anyhow::anyhow!("{}", e.to_issue()),
     })?;
     let base = path.parent().unwrap_or(Path::new(""));
+    // A video with no copy yet gets one in the background for the next frame (#122); this
+    // frame reads the source.
+    crate::start_previews(&tandemcut_render::video_files(&project, base));
     let output = &args.output;
     let jpeg = output
         .extension()
