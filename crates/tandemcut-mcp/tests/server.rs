@@ -1598,3 +1598,245 @@ async fn a_project_named_outside_the_folder_lets_no_media_in() {
         fenced_out(&result, "asset a_b");
     }
 }
+
+/// A job record as `tandemcut render` writes it, in the jobs folder of `film.tandem.json`.
+fn job_record(dir: &Path, id: &str, state: &str, error: Option<&str>) {
+    let jobs = dir.join(".film.tandem.jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let job = json!({
+        "id": id, "state": state, "percent": if state == "done" { 100.0 } else { 40.0 },
+        "frame": if state == "done" { 60 } else { 24 }, "frames": 60, "fps": 120.0,
+        "eta_s": null, "peak_rss_mb": 210.5,
+        "output": dir.join("film.mp4"), "width": 640, "height": 360,
+        "project": dir.join("film.tandem.json"), "rev": 0, "pid": 1,
+        "started_at": "2026-12-15T05:00:00Z", "ended_at": "2026-12-15T05:00:02Z",
+        "error": error
+    });
+    std::fs::write(jobs.join(format!("{id}.json")), job.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn render_tools_are_listed_and_need_the_program() {
+    let scratch = Scratch::new("render-program");
+    captions_project(&scratch.0);
+    let client = connect(&scratch.0).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    for tool in ["render", "render_start", "render_status", "render_cancel"] {
+        assert!(names.contains(&tool), "{tool} is missing");
+    }
+    let status = tools.iter().find(|t| t.name == "render_status").unwrap();
+    assert_eq!(
+        status.annotations.as_ref().and_then(|a| a.read_only_hint),
+        Some(true)
+    );
+
+    // A server made without `tandemcut mcp` has no program to run.
+    for tool in ["render", "render_start"] {
+        let result = call(&client, tool, json!({})).await;
+        assert_eq!(result.is_error, Some(true), "{tool}");
+        assert_eq!(data(&result)["error"]["code"], "UNAVAILABLE", "{tool}");
+    }
+    // The input is checked first.
+    for (args, says) in [
+        (json!({"preset": "4k"}), "preset must be 1080p or 720p"),
+        (json!({"output": "film.webm"}), "must be an .mp4 file"),
+        (json!({"output": "../film.mp4"}), "not inside the folder"),
+    ] {
+        let result = call(&client, "render_start", args.clone()).await;
+        assert_eq!(data(&result)["error"]["code"], "BAD_INPUT", "{args}");
+        assert!(text(&result).contains(says), "{args}: {}", text(&result));
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_render_writes_only_in_the_servers_own_folder() {
+    let scratch = Scratch::new("render-output");
+    std::fs::create_dir_all(scratch.path("in/out")).unwrap();
+    captions_project(&scratch.path("in"));
+    std::fs::create_dir_all(scratch.path("music")).unwrap();
+    let client = connect_with(&scratch.path("in"), vec![scratch.path("music")]).await;
+    let music = scratch.path("music/film.mp4");
+    for (output, says) in [
+        // An --allow-media folder is for reading media, not for writing.
+        (music.to_str().unwrap(), "not inside the folder"),
+        ("../music/film.mp4", "not inside the folder"),
+        ("out.mp4/", "must be an .mp4 file"),
+        ("missing/film.mp4", "does not exist"),
+    ] {
+        let result = call(&client, "render_start", json!({"output": output})).await;
+        assert_eq!(data(&result)["error"]["code"], "BAD_INPUT", "{output}");
+        assert!(text(&result).contains(says), "{output}: {}", text(&result));
+    }
+    // A folder is no file to write, whatever it is called.
+    std::fs::create_dir_all(scratch.path("in/folder.mp4")).unwrap();
+    let result = call(&client, "render_start", json!({"output": "folder.mp4"})).await;
+    assert_eq!(data(&result)["error"]["code"], "BAD_INPUT");
+    assert!(text(&result).contains("is a folder"), "{}", text(&result));
+    // Checked before anything runs: this server has no program to render with.
+    let fine = call(&client, "render_start", json!({"output": "out/film.mp4"})).await;
+    assert_eq!(
+        data(&fine)["error"]["code"],
+        "UNAVAILABLE",
+        "{}",
+        text(&fine)
+    );
+    client.cancel().await.unwrap();
+
+    // Without `output` the render writes next to the project, which is checked the same way.
+    std::fs::create_dir_all(scratch.path("away")).unwrap();
+    std::fs::write(
+        scratch.path("away/film.tandem.json"),
+        json!({"tandemcut": "0.1", "rev": 0, "head": "0000000000000000",
+               "settings": {"width": 640, "height": 360, "fps": 30.0},
+               "assets": [], "tracks": []})
+        .to_string(),
+    )
+    .unwrap();
+    let client = connect_to(Options {
+        dir: scratch.path("in"),
+        project: Some(scratch.path("away/film.tandem.json")),
+        actor: None,
+        program: None,
+        allow_media: Vec::new(),
+    })
+    .await;
+    let result = call(&client, "render_start", json!({})).await;
+    assert_eq!(
+        data(&result)["error"]["code"],
+        "BAD_INPUT",
+        "{}",
+        text(&result)
+    );
+    assert!(
+        text(&result).contains("not inside the folder"),
+        "{}",
+        text(&result)
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_job_still_starting_can_be_followed_and_cancelled() {
+    let scratch = Scratch::new("render-starting");
+    captions_project(&scratch.0);
+    let client = connect(&scratch.0).await;
+    // `render_start` answers `queued` when the job's process has not written its record within
+    // the CLI's wait: only its snapshot is there.
+    let jobs = scratch.path(".film.tandem.jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let snapshot = jobs.join("j5.project.json");
+    std::fs::write(&snapshot, "{}").unwrap();
+
+    let starting = ok(&client, "render_status", json!({"job": "j5"})).await;
+    assert_eq!(starting["job"], "j5");
+    assert_eq!(starting["state"], "queued");
+    let result = call(&client, "render_status", json!({"job": "j5"})).await;
+    assert!(text(&result).contains("is starting"), "{}", text(&result));
+
+    let cancelled = call(&client, "render_cancel", json!({"job": "j5"})).await;
+    assert_ne!(cancelled.is_error, Some(true), "{}", text(&cancelled));
+    assert_eq!(data(&cancelled)["state"], "queued");
+    assert!(
+        text(&cancelled).contains("stops as it starts"),
+        "{}",
+        text(&cancelled)
+    );
+    assert!(
+        jobs.join("j5.cancel").exists(),
+        "the cancel waits for the job"
+    );
+
+    // Past the CLI's wait and the 30 s a render task gives it, the job never started.
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(46);
+    std::fs::File::options()
+        .write(true)
+        .open(&snapshot)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    let never = call(&client, "render_status", json!({"job": "j5"})).await;
+    assert_eq!(never.is_error, Some(true));
+    let error = &data(&never)["error"];
+    assert_eq!(error["code"], "RENDER_FAILED");
+    assert_eq!(error["job"], "j5");
+    assert!(text(&never).contains("never started"), "{}", text(&never));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn render_status_reads_the_jobs_record() {
+    let scratch = Scratch::new("render-status");
+    captions_project(&scratch.0);
+    let client = connect(&scratch.0).await;
+
+    let none = call(&client, "render_status", json!({})).await;
+    assert_eq!(data(&none)["error"]["code"], "NOT_FOUND");
+    assert!(text(&none).contains("start one with render_start"));
+
+    job_record(&scratch.0, "r1", "done", None);
+    let done = ok(&client, "render_status", json!({})).await;
+    assert_eq!(done["job"], "r1");
+    assert_eq!(done["state"], "done");
+    assert_eq!(done["frames"], 60);
+    let result = call(&client, "render_status", json!({"job": "r1"})).await;
+    let out = scratch.path("film.mp4").display().to_string();
+    assert_eq!(
+        text(&result),
+        format!(
+            "Render job r1 is done: wrote {out} (60 frames, 640x360) in 2.0 s, peak memory 210 MB."
+        )
+    );
+    let ended = call(&client, "render_cancel", json!({"job": "r1"})).await;
+    assert_eq!(data(&ended)["error"]["code"], "ENDED");
+
+    // A damaged source the render read from (#106) is said after the status.
+    let record = scratch.path(".film.tandem.jobs/r1.json");
+    let mut job: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    job["warnings"] = json!(["the source media/clip.mp4 is damaged from 0:02.500 in the file"]);
+    std::fs::write(&record, job.to_string()).unwrap();
+    let warned = call(&client, "render_status", json!({"job": "r1"})).await;
+    assert_eq!(
+        text(&warned),
+        format!(
+            "Render job r1 is done: wrote {out} (60 frames, 640x360) in 2.0 s, peak memory 210 \
+             MB.\n\
+             Warning: the source media/clip.mp4 is damaged from 0:02.500 in the file."
+        )
+    );
+    assert_eq!(data(&warned)["warnings"].as_array().map(Vec::len), Some(1));
+
+    job_record(
+        &scratch.0,
+        "r2",
+        "failed",
+        Some("cannot open media/gone.mp4"),
+    );
+    let failed = call(&client, "render_status", json!({"job": "r2"})).await;
+    assert_eq!(failed.is_error, Some(true));
+    let error = &data(&failed)["error"];
+    assert_eq!(error["code"], "RENDER_FAILED");
+    assert_eq!(error["job"], "r2");
+    assert_eq!(
+        text(&failed),
+        format!(
+            "Render job r2 failed: cannot open media/gone.mp4. Nothing was written to {out}; \
+             a file already there is as it was."
+        )
+    );
+
+    // A running record that no process holds is a render that was killed.
+    job_record(&scratch.0, "r3", "running", None);
+    let killed = call(&client, "render_status", json!({"job": "r3"})).await;
+    assert_eq!(data(&killed)["error"]["code"], "RENDER_FAILED");
+    assert_eq!(data(&killed)["error"]["state"], "failed");
+
+    for job in ["nope", "../r1"] {
+        let missing = call(&client, "render_status", json!({"job": job})).await;
+        assert_eq!(data(&missing)["error"]["code"], "NOT_FOUND", "{job}");
+    }
+    let no_job = call(&client, "render_cancel", json!({})).await;
+    assert_eq!(data(&no_job)["error"]["code"], "BAD_INPUT");
+    client.cancel().await.unwrap();
+}

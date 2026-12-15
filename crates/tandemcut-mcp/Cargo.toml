@@ -16,7 +16,7 @@ serde_json.workspace = true
 tandemcut-core.workspace = true
 tandemcut-media.workspace = true
 tandemcut-render.workspace = true
-tokio = { workspace = true, features = ["io-util", "sync"] }
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 
 [dev-dependencies]
 rmcp = { workspace = true, features = ["client"] }

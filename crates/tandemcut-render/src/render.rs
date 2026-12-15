@@ -165,11 +165,20 @@ pub fn render_until(
     })
 }
 
-/// Where the render writes until it is done: `.<name>.part-<pid>-<n>` in the output's folder,
-/// so the rename at the end stays on one disk. Refuses an output that is not a file in a folder
-/// that exists, and one that is any of the project's files, under any path to it (hard links
-/// and `..` included): writing it would destroy the source while the render reads it.
-pub(crate) fn part_file(project: &Project, base: &Path, output: &Path) -> Result<PathBuf, Error> {
+/// Refuses an output the render cannot write: not a file in a folder that exists, or any of
+/// the project's files, under any path to it (hard links and `..` included): writing it would
+/// destroy the source while the render reads it. The render checks it again as it starts; a
+/// caller such as the MCP server checks it first, to refuse before starting a job (#30).
+pub fn check_output(project: &Project, base: &Path, output: &Path) -> Result<(), Error> {
+    output_folder(project, base, output).map(|_| ())
+}
+
+/// The output's folder and file name, once [`check_output`] allows it.
+fn output_folder<'a>(
+    project: &Project,
+    base: &Path,
+    output: &'a Path,
+) -> Result<(&'a Path, &'a std::ffi::OsStr), Error> {
     let refuse = |why: String| {
         Err(Error::Media(format!(
             "cannot write the output {}: {why}",
@@ -201,6 +210,13 @@ pub(crate) fn part_file(project: &Project, base: &Path, output: &Path) -> Result
             }
         }
     }
+    Ok((folder, name))
+}
+
+/// Where the render writes until it is done: `.<name>.part-<pid>-<n>` in the output's folder,
+/// so the rename at the end stays on one disk. Refuses what [`check_output`] refuses.
+pub(crate) fn part_file(project: &Project, base: &Path, output: &Path) -> Result<PathBuf, Error> {
+    let (folder, name) = output_folder(project, base, output)?;
     let mut prefix = OsString::from(".");
     prefix.push(name);
     prefix.push(".part-");
