@@ -45,6 +45,10 @@
 #                      luma 16 + 2 × the frame's index as in index.mp4, frames 30 to 39 dropped.
 #                      The video starts at 0.5 s; AAC stereo 48 kHz audio from 0 to 9 s. A long GOP,
 #                      as screen recordings have, for the preview copies (#122)
+#   image-cut.jpg      a JPEG 640x480 cut to its first 40%, as a copy that stopped halfway leaves it
+#   video-damaged.mp4  H.264 320x240, 25 fps, 4 s, no audio, a keyframe each second, no B-frames,
+#                      with 256 bytes about 60% into the stream written over: frames from about
+#                      2.4 s are damaged, the rest decode whole
 #
 # Any FFmpeg 6 or newer works, Homebrew's included: these files are only test input.
 set -eu
@@ -124,3 +128,18 @@ ff -itsoffset 0.5 -f lavfi \
     -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=9" \
     -map 0:v -map 1:a -fps_mode vfr -c:v libx264 -profile:v high -qp 8 -g 1000 -keyint_min 1000 \
     -sc_threshold 0 -pix_fmt yuv420p -c:a aac -ac 2 -b:a 96k "$OUT/index-long-gop.mp4"
+
+# Damaged files (#106), cut and overwritten with head and dd. The bytes overwritten are the same
+# with any FFmpeg, but libx264's output, and so which frame they hit, can differ a little.
+ff -f lavfi -i "testsrc2=size=640x480:rate=1" -frames:v 1 -q:v 3 "$OUT/image-whole.jpg"
+SIZE=$(wc -c < "$OUT/image-whole.jpg")
+head -c $((SIZE * 2 / 5)) "$OUT/image-whole.jpg" > "$OUT/image-cut.jpg"
+rm "$OUT/image-whole.jpg"
+ff -f lavfi -i "testsrc2=size=320x240:rate=25:duration=4" \
+    -c:v libx264 -g 25 -bf 0 -pix_fmt yuv420p -f h264 "$OUT/video-damaged.h264"
+SIZE=$(wc -c < "$OUT/video-damaged.h264")
+yes TANDEMCUT-DAMAGE | head -c 256 > "$OUT/damage.bin"
+dd if="$OUT/damage.bin" of="$OUT/video-damaged.h264" bs=1 seek=$((SIZE * 3 / 5)) conv=notrunc \
+    2>/dev/null
+ff -framerate 25 -i "$OUT/video-damaged.h264" -c copy "$OUT/video-damaged.mp4"
+rm "$OUT/damage.bin" "$OUT/video-damaged.h264"

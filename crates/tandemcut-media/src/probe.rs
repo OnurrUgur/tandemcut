@@ -102,6 +102,12 @@ impl MediaInfo {
 /// File extensions of fonts, which FFmpeg does not read.
 const FONT_EXTENSIONS: [&str; 5] = ["ttf", "otf", "ttc", "woff", "woff2"];
 
+/// Whether a video stream of codec `codec` in a container of format `container` is a still
+/// picture.
+pub(crate) fn is_image(codec: &str, container: &str) -> bool {
+    IMAGE_CODECS.contains(&codec) && (container == "image2" || container.ends_with("_pipe"))
+}
+
 /// Video codecs of still pictures.
 const IMAGE_CODECS: [&str; 6] = ["png", "mjpeg", "bmp", "webp", "tiff", "gif"];
 
@@ -171,9 +177,10 @@ pub fn probe(path: &Path) -> Result<MediaInfo, Error> {
         }
     }
 
-    let is_image = info.video_codec.as_deref().is_some_and(|c| {
-        IMAGE_CODECS.contains(&c) && (container == "image2" || container.ends_with("_pipe"))
-    });
+    let is_image = info
+        .video_codec
+        .as_deref()
+        .is_some_and(|c| is_image(c, &container));
     info.kind = match (video_index, info.has_audio) {
         (Some(_), _) if is_image => Kind::Image,
         (Some(_), _) => Kind::Video,
