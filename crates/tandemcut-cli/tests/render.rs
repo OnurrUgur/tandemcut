@@ -314,6 +314,66 @@ fn status_shows_the_newest_job_and_cancel_closes_a_killed_one() {
     );
 }
 
+/// A job started with --detach whose process has not written its record yet: only its
+/// snapshot is there (#135).
+#[test]
+fn a_job_still_starting_is_queued_until_it_never_started() {
+    let p = project("starting", 2, Value::Null);
+    let mut done = record("j0000000000100001", "done", dead_pid(), None);
+    done["ended_at"] = json!("2026-12-14T10:01:00Z");
+    write_record(&p, &done);
+    let id = "j0000000000200001";
+    let snapshot = p.jobs().join(format!("{id}.project.json"));
+    std::fs::write(&snapshot, "{}").unwrap();
+
+    let out = tandemcut(&p.0, &["render", "status", id]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("Job {id}: queued")),
+        "{}",
+        text(&out)
+    );
+    // Without an ID the newest job is the one still starting.
+    let out = tandemcut(&p.0, &["render", "status", "--json"]);
+    assert_eq!(json_of(&out), json!({"id": id, "state": "queued"}));
+
+    let out = tandemcut(&p.0, &["render", "cancel", id]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("stops as it starts"), "{}", text(&out));
+    let cancel = p.jobs().join(format!("{id}.cancel"));
+    assert!(cancel.exists(), "the cancel waits for the job");
+
+    // Past the cutoff (the CLI's 15 s wait and 30 s more) it never started.
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(46);
+    std::fs::File::options()
+        .write(true)
+        .open(&snapshot)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    let out = tandemcut(&p.0, &["render", "status", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let job = json_of(&out);
+    assert_eq!(job["id"], id);
+    assert_eq!(job["state"], "failed");
+    assert!(job["error"].as_str().unwrap().contains("never started"));
+    let out = tandemcut(&p.0, &["render", "status", id]);
+    assert!(text(&out).contains("never started"), "{}", text(&out));
+
+    std::fs::remove_file(&cancel).unwrap();
+    let out = tandemcut(&p.0, &["render", "cancel", id]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out).contains("never started") && text(&out).contains("nothing to cancel"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        cancel.exists(),
+        "it is asked to stop should it start after all"
+    );
+}
+
 /// Renders that succeed need the macOS encoder.
 #[cfg(target_os = "macos")]
 mod on_macos {

@@ -1739,6 +1739,11 @@ async fn a_job_still_starting_can_be_followed_and_cancelled() {
     assert_eq!(starting["state"], "queued");
     let result = call(&client, "render_status", json!({"job": "j5"})).await;
     assert!(text(&result).contains("is starting"), "{}", text(&result));
+    // Without `job`, the newest job is the one still starting, not an older record (#135).
+    job_record(&scratch.0, "j1", "done", None);
+    let newest = ok(&client, "render_status", json!({})).await;
+    assert_eq!(newest["job"], "j5");
+    assert_eq!(newest["state"], "queued");
 
     let cancelled = call(&client, "render_cancel", json!({"job": "j5"})).await;
     assert_ne!(cancelled.is_error, Some(true), "{}", text(&cancelled));
@@ -1767,6 +1772,20 @@ async fn a_job_still_starting_can_be_followed_and_cancelled() {
     assert_eq!(error["code"], "RENDER_FAILED");
     assert_eq!(error["job"], "j5");
     assert!(text(&never).contains("never started"), "{}", text(&never));
+    let newest = call(&client, "render_status", json!({})).await;
+    assert_eq!(data(&newest)["error"]["job"], "j5");
+    // Cancelling it says so too, not that it stops as it starts (#135).
+    std::fs::remove_file(jobs.join("j5.cancel")).unwrap();
+    let never = call(&client, "render_cancel", json!({"job": "j5"})).await;
+    assert_eq!(never.is_error, Some(true));
+    let error = &data(&never)["error"];
+    assert_eq!(error["code"], "RENDER_FAILED");
+    assert_eq!(error["state"], "failed");
+    assert!(text(&never).contains("never started"), "{}", text(&never));
+    assert!(
+        jobs.join("j5.cancel").exists(),
+        "it is asked to stop should it start after all"
+    );
     client.cancel().await.unwrap();
 }
 

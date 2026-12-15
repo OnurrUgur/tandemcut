@@ -13,7 +13,7 @@ use serde_json::json;
 use tandemcut_core::Project;
 use tandemcut_core::time::format_time;
 use tandemcut_render::Engine;
-use tandemcut_render::jobs::{self, Hold, Job, Jobs, StartError, State};
+use tandemcut_render::jobs::{self, Found, Hold, Job, Jobs, START_WAIT, StartError, State};
 
 use crate::edit::{EXIT_CONFLICT, Failure, print_json};
 
@@ -22,8 +22,6 @@ pub const EXIT_RENDER_FAILED: u8 = 5;
 /// A render that was cancelled.
 pub const EXIT_CANCELLED: u8 = 6;
 
-/// How long `--detach` waits for the background process to start rendering.
-const START_WAIT: Duration = Duration::from_secs(15);
 /// How long `render cancel` waits for the job to stop.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 /// How often a foreground render prints its progress as text.
@@ -86,7 +84,7 @@ pub enum RenderCmd {
     /// Stop a render job. Nothing is written to its output; a file already there stays as it
     /// was.
     #[command(
-        after_help = "Example:\n  tandemcut render cancel j19c1f2a3b4c00042\n\nWaits up to 15 seconds for the job to stop. Exits with 1 when the job had already ended."
+        after_help = "Example:\n  tandemcut render cancel j19c1f2a3b4c00042\n\nWaits up to 15 seconds for the job to stop. Exits with 1 when the job had already ended or never started."
     )]
     Cancel {
         /// The job ID that `render --detach` printed.
@@ -449,12 +447,39 @@ fn status(
 ) -> Result<ExitCode> {
     let path = project_file(project, find)?;
     let jobs = Jobs::of(&path);
-    let job = match id {
-        Some(id) => jobs.read(&id)?,
-        None => match jobs.list().pop() {
-            Some(job) => job,
+    // A job started with --detach can still be starting.
+    let found = match id {
+        Some(id) => jobs.find(&id)?,
+        None => match jobs.newest() {
+            Some(found) => found,
             None => bail!("{} has no render jobs yet", path.display()),
         },
+    };
+    let job = match found {
+        Found::Record(job) => *job,
+        Found::Starting(id) => {
+            if json {
+                print_json(&json!({"id": id, "state": State::Queued}));
+            } else {
+                println!(
+                    "Job {id}: queued; it has not begun rendering yet.\nFollow it: tandemcut render status {id}"
+                );
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Found::NeverStarted(id) => {
+            if json {
+                print_json(
+                    &json!({"id": id, "state": State::Failed, "error": jobs::NEVER_STARTED_ERROR}),
+                );
+            } else {
+                println!(
+                    "Job {id}: failed: {}. Nothing was rendered.",
+                    jobs::NEVER_STARTED_ERROR
+                );
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
     };
     if json {
         print_json(&serde_json::to_value(&job)?);
@@ -486,7 +511,32 @@ fn cancel(
 ) -> Result<ExitCode> {
     let path = project_file(project, find)?;
     let jobs = Jobs::of(&path);
-    let before = jobs.read(id)?;
+    let before = match jobs.find(id)? {
+        Found::Record(job) => *job,
+        // Asked to stop as it starts, so it renders nothing; one that never started is asked
+        // too, in case it starts after all.
+        found => {
+            if let Err(e) = jobs.cancel(id)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+            if let Found::NeverStarted(_) = found {
+                bail!(
+                    "job {id} {}; there is nothing to cancel",
+                    jobs::NEVER_STARTED_ERROR
+                );
+            }
+            if json {
+                print_json(&json!({"id": id, "state": State::Queued}));
+            } else {
+                println!(
+                    "Asked job {id} to stop: it has not begun rendering yet, and it stops as it starts, without rendering.\nCheck: tandemcut render status {id}"
+                );
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
     if before.state.ended() && before.error.as_deref() != Some(jobs::KILLED) {
         bail!(
             "job {id} has already ended ({}); there is nothing to cancel",

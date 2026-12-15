@@ -982,16 +982,23 @@ fn stress(name: &str, secs: f64, extra: &[(&str, String)]) -> Stress {
             if *name == "two" {
                 env.push(("TANDEMCUT_TEST_UNDO", "1".to_owned()));
             }
-            spawn_child("worker", &path, &env)
+            (*name, spawn_child("worker", &path, &env))
         })
         .collect();
     let mut tallies = Vec::new();
     let mut reads: std::collections::HashMap<u64, (String, Value)> = Default::default();
-    for child in children {
+    for (worker, child) in children {
         let out = child.wait_with_output().unwrap();
+        // A killed worker prints nothing, so name it and say how it ended.
         assert!(
             out.status.success(),
-            "a worker failed:\n{}",
+            "worker {worker} ({}) failed: {}\n{}",
+            if worker == "two" {
+                "the undoer"
+            } else {
+                "the editor"
+            },
+            out.status,
             String::from_utf8_lossy(&out.stderr)
         );
         let text = String::from_utf8(out.stdout).unwrap();
