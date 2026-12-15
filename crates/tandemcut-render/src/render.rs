@@ -26,14 +26,14 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tandemcut_core::{AssetKind, Project, TrackKind};
 use tandemcut_media::{
-    EncodeOptions, Error, Framer, Framing, Hardware, Mp4Writer, PixelFormat, VideoDecoder,
+    EncodeOptions, Error, Framer, Framing, Hardware, Mp4Writer, PixelFormat, Preview, VideoDecoder,
     VideoFrame, VideoOptions, Yuv, default_threads,
 };
 
@@ -100,6 +100,8 @@ pub struct Rendered {
     pub elapsed: Duration,
     /// The most memory the process held, by the end. `None` where it cannot be read.
     pub peak_memory: Option<u64>,
+    /// Damaged sources the render went on through, one line each ([`Damage`]).
+    pub warnings: Vec<String>,
 }
 
 /// Renders `project` (asset paths relative to `base`) to an MP4. `progress` is called on the
@@ -135,12 +137,14 @@ pub fn render_until(
     let part = part_file(project, base, &options.output)?;
     let started = Instant::now();
     let output = &options.output;
+    let damage = Damage::default();
     let result = run(
         project,
         base,
         output,
         &part,
         &plan,
+        &damage,
         started,
         stop,
         &mut progress,
@@ -157,6 +161,7 @@ pub fn render_until(
         duration: plan.frames as f64 / plan.fps,
         elapsed: started.elapsed(),
         peak_memory: system::memory().map(|m| m.peak),
+        warnings: damage.warnings(base),
     })
 }
 
@@ -313,8 +318,21 @@ impl Shown {
 
     /// For a still picture, an error when it gave no frame: the file holds no picture FFmpeg
     /// can decode.
-    fn check_some(&self, frame: Option<VideoFrame>) -> Result<Option<VideoFrame>, Error> {
+    ///
+    /// `damaged` is the decoder's [`VideoDecoder::damaged`]: a damaged picture is an error too,
+    /// since what FFmpeg could not decode would show as a flat block (#106). A damaged video
+    /// goes on, and is reported by [`Damage`].
+    fn check_some(
+        &self,
+        frame: Option<VideoFrame>,
+        damaged: Option<f64>,
+    ) -> Result<Option<VideoFrame>, Error> {
         match frame {
+            _ if self.image && damaged.is_some() => Err(self.in_file(Error::Media(
+                "part of the picture cannot be decoded: the file is damaged or cut short, or a \
+                 kind of picture FFmpeg cannot read whole"
+                    .to_owned(),
+            ))),
             None if self.image => Err(self.in_file(Error::Media(
                 "it holds no picture that can be decoded".to_owned(),
             ))),
@@ -497,6 +515,7 @@ fn run(
     output: &Path,
     part: &Path,
     plan: &Plan,
+    damage: &Damage,
     started: Instant,
     stop: &AtomicBool,
     progress: &mut dyn FnMut(&Progress),
@@ -512,7 +531,7 @@ fn run(
             let (pictures_in, pictures_out) = sync_channel::<Picture>(QUEUE);
             threads.push(scope.spawn(move || {
                 system::lower_priority();
-                decode(plan, &mut |p| pictures_in.send(p).is_ok())
+                decode(plan, damage, &mut |p| pictures_in.send(p).is_ok())
             }));
             threads.push(scope.spawn(move || {
                 system::lower_priority();
@@ -531,7 +550,7 @@ fn run(
                 let library = plan.subtitles.library()?;
                 let mut compose = Composer::new(plan, library.as_ref())?;
                 let mut failed = None;
-                let result = decode(plan, &mut |p| match compose.frame(p) {
+                let result = decode(plan, damage, &mut |p| match compose.frame(p) {
                     Ok(frame) => frames_in.send(frame).is_ok(),
                     Err(e) => {
                         failed = Some(e);
@@ -616,7 +635,27 @@ fn sample_rate(project: &Project) -> u32 {
 
 /// Decodes the frame showing at each output frame, in order, and hands it to `sink`, which says
 /// whether to go on.
-fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Error> {
+fn decode(
+    plan: &Plan,
+    damage: &Damage,
+    sink: &mut dyn FnMut(Picture) -> bool,
+) -> Result<(), Error> {
+    let mut open: Option<(PathBuf, VideoDecoder)> = None;
+    let result = decode_with(plan, &mut open, damage, sink);
+    // The last file's damage: each earlier one's was noted when the next file opened.
+    if let Some((path, decoder)) = &open {
+        damage.note(path, decoder);
+    }
+    result
+}
+
+/// [`decode`], with the decoder of the file read last left in `open`.
+fn decode_with(
+    plan: &Plan,
+    open: &mut Option<(PathBuf, VideoDecoder)>,
+    damage: &Damage,
+    sink: &mut dyn FnMut(Picture) -> bool,
+) -> Result<(), Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
         // On this thread, at utility (see the module's notes).
@@ -624,7 +663,6 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
         hardware: Hardware::Ranges,
     };
     // The decoder of the last clip's file: the next clip from the same file seeks in it.
-    let mut open: Option<(PathBuf, VideoDecoder)> = None;
     for segment in &plan.segments {
         let Some(shown) = &segment.clip else {
             for _ in segment.from..segment.to {
@@ -636,8 +674,10 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
         };
         if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
             // The old file's decoder goes before the new one opens.
-            drop(open.take());
-            open = Some((
+            if let Some((path, decoder)) = open.take() {
+                damage.note(&path, &decoder);
+            }
+            *open = Some((
                 shown.path.clone(),
                 VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
             ));
@@ -647,11 +687,8 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
         let end = source(segment.to - 1) + 1.0 / plan.fps;
         let mut frames = decoder.frames(source(segment.from), end);
         let mut showing: Option<Arc<VideoFrame>> = None;
-        let mut next = frames
-            .next()
-            .transpose()
-            .map_err(|e| shown.in_file(e))
-            .and_then(|f| shown.check_some(f))?;
+        let first = frames.next().transpose().map_err(|e| shown.in_file(e))?;
+        let mut next = shown.check_some(first, frames.damaged())?;
         for n in segment.from..segment.to {
             let at = source(n);
             // The last frame that starts by `at`; the first one even if it starts later.
@@ -679,7 +716,21 @@ fn decode(plan: &Plan, sink: &mut dyn FnMut(Picture) -> bool) -> Result<(), Erro
 ///
 /// The seeks decode on VideoToolbox where the render does: software and VideoToolbox can give a
 /// 10-bit source different pictures, and the frame must be the render's (#100).
-pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFrame>>, Error> {
+///
+/// With `copies` (the folder of [`tandemcut_media::preview_dir`]), a source with a ready preview
+/// copy large enough for the plan is read from the copy instead (#122, D17): its keyframes are
+/// half a second apart, so a frame far from the source's keyframes comes fast. The copy's
+/// pictures are the source's frames encoded again, so they can differ from the render's by a
+/// little. Without `copies`, every frame is the render's own.
+///
+/// Damaged video it reads through is noted in `damage`; for a source read from its copy, the
+/// damage found in the source when the copy was made.
+pub(crate) fn compose_at(
+    plan: &Plan,
+    wanted: &[u64],
+    copies: Option<&Path>,
+    damage: &Damage,
+) -> Result<Vec<Arc<VideoFrame>>, Error> {
     let options = VideoOptions {
         format: PixelFormat::Nv12,
         // On the caller's thread, which waits for this frame alone.
@@ -688,7 +739,8 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
     };
     let library = plan.subtitles.library()?;
     let mut composer = Composer::new(plan, library.as_ref())?;
-    let mut open: Option<(PathBuf, VideoDecoder)> = None;
+    // What the last clip's file is read from.
+    let mut open: Option<Reading> = None;
     let mut composed = Vec::with_capacity(wanted.len());
     for &n in wanted {
         let segment = plan
@@ -704,21 +756,25 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
         let picture = match &segment.clip {
             None => Picture::Background,
             Some(shown) => {
-                if open.as_ref().is_none_or(|(path, _)| *path != shown.path) {
-                    drop(open.take());
-                    open = Some((
-                        shown.path.clone(),
-                        VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?,
-                    ));
+                if open
+                    .as_ref()
+                    .is_none_or(|reading| reading.path != shown.path)
+                {
+                    if let Some(reading) = open.take() {
+                        reading.note(damage);
+                    }
+                    open = Some(open_for_preview(shown, plan, copies, options)?);
                 }
-                let decoder = &mut open.as_mut().expect("opened above").1;
+                let reading = open.as_mut().expect("opened above");
                 let at = (shown.source_in + plan.time(n) - shown.start).max(shown.source_in);
-                let frame = decoder
-                    .frames(at + SAME_TIME, f64::INFINITY)
+                reading.latest = reading.latest.max(at);
+                let frame = reading
+                    .decoder
+                    .frames(at - reading.shift + SAME_TIME, f64::INFINITY)
                     .next()
                     .transpose()
                     .map_err(|e| shown.in_file(e))?;
-                match shown.check_some(frame)? {
+                match shown.check_some(frame, reading.decoder.damaged())? {
                     Some(frame) => Picture::Frame(Arc::new(frame), shown.framing),
                     None => Picture::Background,
                 }
@@ -726,7 +782,116 @@ pub(crate) fn compose_at(plan: &Plan, wanted: &[u64]) -> Result<Vec<Arc<VideoFra
         };
         composed.push(composer.frame_at(n, picture)?);
     }
+    if let Some(reading) = &open {
+        reading.note(damage);
+    }
     Ok(composed)
+}
+
+/// Damage met in video sources while decoding ([`VideoDecoder::damaged`]): FFmpeg fills in what
+/// it cannot decode and goes on, so a long recording with one broken packet still renders, but
+/// the user is told which file and where (#106). Each file is noted once, at its earliest damage.
+#[derive(Debug, Default)]
+pub(crate) struct Damage(Mutex<Vec<(PathBuf, f64)>>);
+
+impl Damage {
+    /// Notes `decoder`'s damage in the file at `path`, if it met any.
+    pub(crate) fn note(&self, path: &Path, decoder: &VideoDecoder) {
+        self.note_at(path, decoder.damaged());
+    }
+
+    /// Notes damage at `at` seconds in the file at `path`, if any.
+    fn note_at(&self, path: &Path, at: Option<f64>) {
+        let Some(at) = at else {
+            return;
+        };
+        let mut seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match seen.iter_mut().find(|(p, _)| p == path) {
+            Some((_, first)) => *first = first.min(at),
+            None => seen.push((path.to_path_buf(), at)),
+        }
+    }
+
+    /// One line for each damaged file, in the order they were met, naming it as the project
+    /// does: relative to `base`, the project's folder, so a reply does not show where that
+    /// folder is.
+    pub(crate) fn warnings(&self, base: &Path) -> Vec<String> {
+        let seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.iter()
+            .map(|(path, at)| {
+                format!(
+                    "the source {} is damaged from {} in the file: FFmpeg filled in what it could not decode",
+                    path.strip_prefix(base).unwrap_or(path).display(),
+                    tandemcut_core::time::format_time(*at)
+                )
+            })
+            .collect()
+    }
+}
+
+/// What [`compose_at`] reads one clip's file from: the source itself, or its preview copy.
+struct Reading {
+    /// The source.
+    path: PathBuf,
+    decoder: VideoDecoder,
+    /// Seconds to take off a source time to find its frame in what `decoder` reads.
+    shift: f64,
+    /// For a preview copy, the source's damage found when the copy was made: the copy itself
+    /// decodes cleanly. `None` when `decoder` reads the source.
+    copied_damage: Option<Option<f64>>,
+    /// The latest source time read.
+    latest: f64,
+}
+
+impl Reading {
+    /// Notes the source's damage, as read or as the copy's maker found it. For a copy, only once
+    /// a time at or past the damage was read, as reading the source would find it: a frame
+    /// before the damage says nothing whether or not the copy is ready.
+    fn note(&self, damage: &Damage) {
+        match self.copied_damage {
+            Some(at) => damage.note_at(&self.path, at.filter(|&at| self.latest >= at)),
+            None => damage.note(&self.path, &self.decoder),
+        }
+    }
+}
+
+/// A [`Reading`] of `shown`'s frames: the preview copy in `copies` when it is ready and holds at
+/// least the plan's size (or the source's whole size), otherwise the source with no shift. A copy
+/// that does not open is passed over for the source.
+fn open_for_preview(
+    shown: &Shown,
+    plan: &Plan,
+    copies: Option<&Path>,
+    options: VideoOptions,
+) -> Result<Reading, Error> {
+    if !shown.image
+        && let Some(copies) = copies
+        && let Preview::Ready(copy) = tandemcut_media::preview_in(&shown.path, Some(copies))
+        && (!copy.scaled || copy.width.max(copy.height) >= plan.width.max(plan.height))
+        && let Ok(decoder) = VideoDecoder::open(&copy.path, options)
+    {
+        return Ok(Reading {
+            path: shown.path.clone(),
+            decoder,
+            shift: copy.shift,
+            copied_damage: Some(copy.damaged),
+            latest: f64::NEG_INFINITY,
+        });
+    }
+    let decoder = VideoDecoder::open(&shown.path, options).map_err(|e| shown.in_file(e))?;
+    Ok(Reading {
+        path: shown.path.clone(),
+        decoder,
+        shift: 0.0,
+        copied_damage: None,
+        latest: f64::NEG_INFINITY,
+    })
 }
 
 /// The compose stage: places each picture on an output frame, then draws the subtitles on it.
@@ -946,12 +1111,157 @@ mod tests {
         let library = plan.subtitles.library().unwrap();
         let mut composer = Composer::new(plan, library.as_ref()).unwrap();
         let mut frames = Vec::new();
-        decode(plan, &mut |picture| {
+        decode(plan, &Damage::default(), &mut |picture| {
             frames.push(composer.frame(picture).unwrap());
             true
         })
         .unwrap();
         frames
+    }
+
+    /// The mean luma of a frame's picture.
+    fn luma(frame: &VideoFrame) -> f64 {
+        let plane = &frame.planes[0];
+        let sum: u64 = (0..frame.height as usize)
+            .flat_map(|row| &plane.data[row * plane.stride..][..frame.width as usize])
+            .map(|&y| u64::from(y))
+            .sum();
+        sum as f64 / (f64::from(frame.width) * f64::from(frame.height))
+    }
+
+    #[test]
+    fn a_frame_on_its_own_reads_the_preview_copy_when_it_is_ready() {
+        let dir = std::env::temp_dir().join(format!("tandemcut-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("long-gop.mp4");
+        // One keyframe in 6 s; each frame's luma is 16 + 2 × its index.
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("color=c=gray:s=128x96:r=10:d=6,format=yuv420p,geq=lum='16+2*N':cb=128:cr=128")
+            .args([
+                "-c:v",
+                "libx264",
+                "-qp",
+                "8",
+                "-bf",
+                "2",
+                "-g",
+                "1000",
+                "-sc_threshold",
+                "0",
+            ])
+            .arg(&path)
+            .output();
+        match made {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => panic!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr)),
+            Err(_) => {
+                eprintln!("skipped: the ffmpeg command is not installed");
+                return;
+            }
+        }
+        let mut p = captions_only(&[]);
+        p.settings.width = 128;
+        p.settings.height = 96;
+        p.settings.fps = 10.0;
+        p.assets.push(
+            serde_json::from_value(
+                json!({"id": "a_v", "kind": "video", "path": path.to_str().unwrap()}),
+            )
+            .unwrap(),
+        );
+        p.tracks.insert(
+            0,
+            serde_json::from_value(json!({"id": "t_v", "kind": "video", "clips": [
+                {"id": "c_1", "asset": "a_v", "start": 0.0, "in": 0.0, "out": 6.0}
+            ]}))
+            .unwrap(),
+        );
+        let plan = Plan::new(&p, Path::new("/"), &RenderOptions::new("out.mp4")).unwrap();
+        let wanted: Vec<u64> = (0..plan.frames).collect();
+        let source = compose_at(&plan, &wanted, None, &Damage::default()).unwrap();
+
+        // No copy yet: the source is read.
+        let copies = dir.join("cache/preview");
+        let missing = compose_at(&plan, &wanted, Some(&copies), &Damage::default()).unwrap();
+        assert!(
+            missing
+                .iter()
+                .zip(&source)
+                .all(|(a, b)| a.planes == b.planes)
+        );
+
+        let Preview::Ready(copy) = tandemcut_media::make_preview_in(&path, &copies, 0.0).unwrap()
+        else {
+            panic!("a copy is made");
+        };
+        let from_copy = compose_at(&plan, &wanted, Some(&copies), &Damage::default()).unwrap();
+        for (n, (ours, theirs)) in from_copy.iter().zip(&source).enumerate() {
+            assert!(
+                (luma(ours) - luma(theirs)).abs() < 2.0,
+                "frame {n}: luma {} from the copy, {} from the source",
+                luma(ours),
+                luma(theirs)
+            );
+        }
+
+        // The frames do come from the copy: moved by a second in its note, they are 10 frames on.
+        let note = copy.path.with_extension("json");
+        let mut text: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&note).unwrap()).unwrap();
+        text["shift"] = json!(copy.shift - 1.0);
+        std::fs::write(&note, text.to_string()).unwrap();
+        let moved = compose_at(&plan, &wanted, Some(&copies), &Damage::default()).unwrap();
+        for n in 0..source.len() - 10 {
+            assert!(
+                (luma(&moved[n]) - luma(&source[n + 10])).abs() < 2.0,
+                "frame {n}: luma {}, frame {} of the source has {}",
+                luma(&moved[n]),
+                n + 10,
+                luma(&source[n + 10])
+            );
+        }
+
+        // A frame read from the copy names the damage its maker found in the source: the copy
+        // itself decodes cleanly (#106).
+        let clean = Damage::default();
+        compose_at(&plan, &wanted, Some(&copies), &clean).unwrap();
+        assert!(
+            clean.warnings(&dir).is_empty(),
+            "{:?}",
+            clean.warnings(&dir)
+        );
+        text["damaged"] = json!(2.5);
+        std::fs::write(&note, text.to_string()).unwrap();
+        // Before the damage nothing is said, as reading the source would say nothing.
+        let before = Damage::default();
+        compose_at(&plan, &[3, 24], Some(&copies), &before).unwrap();
+        assert!(
+            before.warnings(&dir).is_empty(),
+            "{:?}",
+            before.warnings(&dir)
+        );
+        // At 3 s, past it, the damage is named, by the file's path in the project's folder.
+        let damage = Damage::default();
+        compose_at(&plan, &[3, 30], Some(&copies), &damage).unwrap();
+        assert_eq!(
+            damage.warnings(&dir),
+            [
+                "the source long-gop.mp4 is damaged from 0:02.500 in the file: FFmpeg filled in \
+              what it could not decode"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -993,7 +1303,7 @@ mod tests {
         let backward: Vec<u64> = forward.iter().rev().copied().collect();
         let scattered = [40, 3, 77, 33, 34, 0, 62, 20];
         for wanted in [&forward[..], &backward[..], &scattered[..]] {
-            let alone = compose_at(&plan, wanted).unwrap();
+            let alone = compose_at(&plan, wanted, None, &Damage::default()).unwrap();
             for (frame, &n) in alone.iter().zip(wanted) {
                 assert!(
                     frame.planes == all[n as usize].planes,

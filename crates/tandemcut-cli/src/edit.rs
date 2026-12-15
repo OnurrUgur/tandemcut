@@ -399,7 +399,17 @@ fn try_run(
     let plan = match edit {
         Edit::Add(cmd) => {
             let taken = session.taken_ids().map_err(Failure::apply)?;
-            crate::add::plan_add(cmd, &project, &path, &taken).map_err(Failure::input)?
+            let files = cmd.files.clone();
+            let plan =
+                crate::add::plan_add(cmd, &project, &path, &taken).map_err(Failure::input)?;
+            let base = opts.base.unwrap_or(project.rev);
+            let code = finish(session, &project, plan, base, opts)?;
+            // The copies of videos whose keyframes are far apart start now, so the first
+            // `frame` on them is fast (#122). A dry run adds nothing, so it starts none.
+            if !opts.dry_run {
+                crate::start_previews(&files);
+            }
+            return Ok(code);
         }
         edit => plan(edit, &project).map_err(Failure::input)?,
     };

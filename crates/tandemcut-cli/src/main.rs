@@ -75,7 +75,9 @@ enum Command {
     )]
     Summary(summary::SummaryArgs),
     /// Write one frame of the edit, or a contact sheet of frames across it, as a JPEG: what the
-    /// render would show there, captions included, without rendering. Changes nothing.
+    /// render would show there, captions included, without rendering. Changes nothing. A video
+    /// with keyframes far apart is read from its preview copy once that is ready: close to the
+    /// render's frame, but not bit for bit the same.
     #[command(
         after_help = "Examples:\n  tandemcut frame --at 0:12.5 -o frame.jpg\n  tandemcut frame --at 3 --width 480 -o small.jpg\n  tandemcut frame --sheet 12 -o sheet.jpg\n\nA time shows the frame of the timeline it falls on (at 30 fps, 0:12.51 is the frame at 0:12.500). A sheet takes each frame from the middle of its share of the edit and labels it with its time."
     )]
@@ -186,6 +188,13 @@ enum Command {
         #[command(flatten)]
         opts: EditOpts,
     },
+    /// Make the preview copies of video files whose keyframes are far apart (#122). `add` and
+    /// `frame` start it in the background; the previews read a copy once it is ready.
+    #[command(hide = true)]
+    PreviewCopy {
+        /// The video files.
+        files: Vec<PathBuf>,
+    },
     /// Apply a list of operations from a JSON file as one change (one undo step).
     #[command(
         after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
@@ -261,6 +270,29 @@ fn run(command: Command) -> Result<ExitCode> {
         } => mcp(project, allow_media),
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
+        Command::PreviewCopy { files } => Ok(preview_copy(&files)),
+    }
+}
+
+/// `tandemcut preview-copy`: makes each file's copy, if it needs one and has none, at a low
+/// priority, since nobody waits for it.
+fn preview_copy(files: &[PathBuf]) -> ExitCode {
+    tandemcut_render::lower_process_priority();
+    let mut code = ExitCode::SUCCESS;
+    for file in files {
+        if let Err(e) = tandemcut_media::make_preview(file) {
+            eprintln!("cannot make a preview copy of {}: {e}", file.display());
+            code = ExitCode::FAILURE;
+        }
+    }
+    code
+}
+
+/// Starts making the preview copies of `files` in the background ([`preview_copy`]). Never
+/// fails: without a copy, previews read the source.
+pub(crate) fn start_previews(files: &[PathBuf]) {
+    if let Ok(program) = std::env::current_exe() {
+        tandemcut_media::start_previews(&program, files);
     }
 }
 

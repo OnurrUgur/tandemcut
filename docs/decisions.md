@@ -22,6 +22,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D14 | Positioning | Our own editor, not a contribution to OpenCut; see Landscape | Accepted |
 | D15 | Demo 1 contents | Agent cuts from the CLI, **automatic subtitles from speech**, low-memory render | Accepted |
 | D16 | Canonical file layout | Tools always write the project file in one fixed layout | Proposed (2026-12-12) |
+| D17 | Fast frames from sparse keyframes | Previews read a cached copy with a keyframe every 0.5 s; renders read the source | Proposed (2026-12-15) |
 
 ---
 
@@ -203,6 +204,18 @@ Rules:
 **Alternatives.** Plain `serde_json` pretty output (simpler, but about three times longer for captions, and `11.0` instead of `11`). Keeping each file's own layout (impossible to do reliably while also guaranteeing a stable hash).
 
 **Would change it.** If people find one-line objects harder to diff than one field per line, drop the one-line rule; the hash changes once.
+
+## D17. Preview copies for sources with sparse keyframes
+
+**Decision (proposed 2026-12-15, issues #100 and #122).** A video whose longest keyframe gap holds a lot of decoding gets a preview copy: the same frames at the same times, turned upright, at most 1920 pixels on the long side, with a keyframe every 0.5 s and no B-frames. "A lot" is the gap's length × the frame rate × the pixels of a frame, over what 2 s of 1080p at 30 fps holds. The copy is H.264 from VideoToolbox; where there is no VideoToolbox (Linux development builds) it is MJPEG, every frame a keyframe; with neither, no copy is made. Copies and a small note per source live in `<cache>/preview/`, named like probe results by path (canonical, so two names for one file share a copy), size and modification time, so an edited file gets a new copy. `add`, `frame` and the MCP `add_asset` and picture tools start the copy in a background process (`tandemcut preview-copy`) at a low priority, as D10 asks of renders: `nice` 10. Not macOS's background policy, which made a 4K copy about 9 times slower. A copy is written under another name and renamed, the note last; the process that makes it holds an OS lock that goes with it however it ends, so a second process leaves a copy in progress alone and a killed one blocks nothing. A failed copy is noted and not tried again until the source changes. Each new copy prunes the folder: copies of sources that changed or are gone go, and past 10 GB the copies read longest ago, but never one read in the last hour, so a copy in use is not deleted and made again on its next read (copies in use can pass 10 GB). `frame`, `contact_sheet` and the MCP picture tools read the copy once its note says it is ready, and the source until then. The note also keeps where the source is damaged, as decoding it for the copy found, since the copy decodes cleanly and a frame read from it would otherwise hide the damage #106 reports. **A render always reads the source.**
+
+**Why.** Decoding a frame starts at the keyframe before it. Screen recordings and some phone video put keyframes 10 s or more apart, so a frame near the end of a gap took about 2 s in the cloud test (#100), four times the 500 ms target of #18. Skipping non-reference frames while seeking saved about 25%, and only with B-frames; jumping to the nearest keyframe was fast but showed the wrong frame. Only a copy with short gaps met the target: 67 ms at 540p and 124 ms at 1080p in the worst place. Measured in `tandemcut-research/100-ilk-kare-denemesi.md`.
+
+**Cost.** Disk: on the M1 Pro a 30 s H.264 copy was 1.6 times a 1080p source and 0.4 times a 4K one (the copy is at most 1920 wide); a 1080p MJPEG copy of a 10 s test source was 61 MB. Time: the copy decodes and encodes the whole source once, in the background: about 5 s for 30 s of 1080p or 4K on the M1 Pro. A copy is not bit for bit the source, so a preview frame of such a source can differ slightly from the render's (within a few levels of brightness in the tests). The render stays exact.
+
+**Alternatives.** Making the copy on the first `frame` call and waiting for it (the first frame would take as long as the copy). Copies for every video (disk for sources that are already fast). A fixed 2 s gap threshold, as first proposed on #122 (it copies small screen recordings that decode fast anyway, and misses 4K video with 1 s gaps).
+
+**Would change it.** If 10 GB is too much or too little disk, change `MOST_BYTES`. If the threshold copies too much or too little on real footage, change the constant (`MOST_GAP_WORK`).
 
 ## D12. Licenses we accept
 

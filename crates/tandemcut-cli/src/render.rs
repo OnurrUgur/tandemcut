@@ -238,6 +238,9 @@ fn foreground(
         }
     });
     if !json {
+        for warning in &job.warnings {
+            eprintln!("warning: {warning}");
+        }
         match job.state {
             State::Done => println!(
                 "Wrote {}: {} frames, {}x{}, in {:.1} s. Job {}.",
@@ -394,6 +397,9 @@ fn status(
     if json {
         print_json(&serde_json::to_value(&job)?);
     } else {
+        for warning in &job.warnings {
+            eprintln!("warning: {warning}");
+        }
         println!("{}", describe(&job));
         println!(
             "Rev {} at {}x{}, started {}{}.",
