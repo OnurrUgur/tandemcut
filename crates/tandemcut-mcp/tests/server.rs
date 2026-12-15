@@ -1201,7 +1201,7 @@ async fn adds_media_as_assets_and_clips_in_one_change() {
             "does not exist",
         ),
         (
-            json!({"files": ["/etc/hostname"]}),
+            json!({"files": [concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]}),
             "BAD_INPUT",
             "inside the folder",
         ),
