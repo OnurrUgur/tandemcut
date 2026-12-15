@@ -88,12 +88,16 @@ enum Command {
     Render(render::RenderArgs),
     /// Serve every edit as a tool to an MCP client, such as Claude Code, over stdin and stdout.
     #[command(
-        after_help = "Example (Claude Code):\n  claude mcp add tandemcut -- tandemcut mcp\n\nThe server works on --project, or on the only *.tandem.json in the folder it starts in; the agent can also call open_project or new_project. Changes are logged as agent:<client name>, or TANDEMCUT_ACTOR when set."
+        after_help = "Example (Claude Code):\n  claude mcp add tandemcut -- tandemcut mcp\n\nThe server works on --project, or on the only *.tandem.json in the folder it starts in; the agent can also call open_project or new_project. The agent reaches only media inside that folder, and inside each --allow-media folder. Changes are logged as agent:<client name>, or TANDEMCUT_ACTOR when set."
     )]
     Mcp {
         /// The project file. Default: the only *.tandem.json in the current folder.
         #[arg(long, value_name = "FILE")]
         project: Option<PathBuf>,
+        /// A folder outside the current one whose media the agent may use too. Repeat it for
+        /// more. Without it, the agent reaches only files inside the folder the server starts in.
+        #[arg(long, value_name = "DIR")]
+        allow_media: Vec<PathBuf>,
     },
     /// Take back a change: the newest one, the newest by an author, one batch, one change, or a
     /// whole session. If a later change touched the same things, nothing changes (exit 3).
@@ -251,14 +255,17 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Frame(args) => Ok(frame::frame(args, here)),
         Command::Render(args) => Ok(render::render(args, here)),
         Command::Log(args) => Ok(history::log(args, here)),
-        Command::Mcp { project } => mcp(project),
+        Command::Mcp {
+            project,
+            allow_media,
+        } => mcp(project, allow_media),
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
     }
 }
 
 /// `tandemcut mcp`: stdout carries the protocol, so nothing else may print there.
-fn mcp(project: Option<PathBuf>) -> Result<ExitCode> {
+fn mcp(project: Option<PathBuf>, allow_media: Vec<PathBuf>) -> Result<ExitCode> {
     let actor = match std::env::var("TANDEMCUT_ACTOR") {
         Ok(s) if !s.is_empty() => Some(
             s.parse()
@@ -268,11 +275,26 @@ fn mcp(project: Option<PathBuf>) -> Result<ExitCode> {
     };
     let dir = std::env::current_dir().context("cannot read the current folder")?;
     let project = project.map(|p| dir.join(p));
+    let allow_media = allow_media
+        .into_iter()
+        .map(|folder| {
+            let folder = dir.join(folder);
+            if folder.is_dir() {
+                Ok(folder)
+            } else {
+                Err(anyhow::anyhow!(
+                    "--allow-media {}: no such folder",
+                    folder.display()
+                ))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
     tandemcut_mcp::run_stdio(tandemcut_mcp::Options {
         dir,
         project,
         actor,
         program: std::env::current_exe().ok(),
+        allow_media,
     })?;
     Ok(ExitCode::SUCCESS)
 }

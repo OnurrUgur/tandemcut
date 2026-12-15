@@ -136,6 +136,10 @@ pub struct Options {
     /// The `tandemcut` program, which `transcribe` runs in the background. Without it the
     /// server offers no transcriptions; `tandemcut mcp` passes itself.
     pub program: Option<PathBuf>,
+    /// Folders outside `dir` whose media the agent may use too, such as a shared music folder:
+    /// `tandemcut mcp --allow-media <folder>` (#117). The folder of `project` is allowed too.
+    /// Every other file outside `dir` is refused.
+    pub allow_media: Vec<PathBuf>,
 }
 
 /// Serves the tools on stdin and stdout until the client disconnects.
@@ -197,6 +201,17 @@ struct Inner {
 
 impl Server {
     pub fn new(options: Options) -> Server {
+        // A project the person named may live outside `dir`; the media next to it is theirs to
+        // give the agent, as an allowed folder is (#117).
+        let mut allow_media = options.allow_media;
+        if let Some(folder) = options
+            .project
+            .as_deref()
+            .and_then(|p| std::path::absolute(p).ok())
+            .and_then(|p| p.parent().map(Path::to_owned))
+        {
+            allow_media.push(folder);
+        }
         Server {
             inner: Arc::new(Inner {
                 tools: tools::all(),
@@ -205,6 +220,7 @@ impl Server {
                     path: options.project,
                     actor: options.actor,
                     program: options.program,
+                    allow_media,
                     session: None,
                     seen_rev: None,
                 }),
@@ -331,6 +347,7 @@ struct State {
     path: Option<PathBuf>,
     actor: Option<Actor>,
     program: Option<PathBuf>,
+    allow_media: Vec<PathBuf>,
     session: Option<Session>,
     /// The revision the agent last saw: read with `summary`, `get_project` or `open_project`, or
     /// reached by its own write when nothing else changed in between. The default `base`, so an
@@ -483,6 +500,20 @@ impl State {
     }
 
     fn apply(&mut self, ops: Vec<Op>, base: Option<u64>, client: Option<&str>) -> Outcome {
+        // An asset's file is the one way an edit reaches media, and the agent reaches only the
+        // media the server lets it (#117).
+        let folder = project_folder(&self.path()?)?;
+        for asset in added_assets(&ops) {
+            let given = asset
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let named = match asset.get("id").and_then(Value::as_str) {
+                Some(id) => format!("asset {id} ({given:?})"),
+                None => format!("{given:?}"),
+            };
+            self.fenced(&folder, given, &named)?;
+        }
         let seen = self.seen_rev;
         let session = self.session(client)?;
         let base = base
@@ -762,6 +793,8 @@ impl State {
                 ));
             }
         };
+        let (project, _, _) = self.project_on_disk()?;
+        self.check_assets(&project, &project_folder(&self.path()?)?)?;
         let Some(program) = self.program.clone() else {
             return Err(Failure::new(
                 "UNAVAILABLE",
@@ -828,32 +861,74 @@ impl State {
         job_reply(job)
     }
 
-    /// A media file inside the server's folder, as `open_project` allows: the agent reaches no
-    /// other files through the server. Checked with links resolved.
-    fn media_in_dir(&self, given: &str) -> Result<PathBuf, Failure> {
+    /// The folders whose media the agent may use, links resolved: the server's own and each
+    /// `--allow-media` folder.
+    fn media_roots(&self) -> Result<Vec<PathBuf>, Failure> {
         let dir = self
             .dir
             .canonicalize()
             .map_err(|e| Failure::new("ERROR", format!("cannot read the server's folder: {e}")))?;
-        // Whether the path is inside the folder is settled before whether it exists, so the
-        // answer for a path outside is the same either way and says nothing about the disk.
-        let path = resolved(&dir.join(given));
-        if !path.starts_with(&dir) {
-            return Err(Failure::bad_input(format!(
-                "{given:?} is not inside the folder the server runs in ({})",
-                self.dir.display()
-            )));
+        let mut roots = vec![dir];
+        // A folder that has gone since the server started allows nothing.
+        roots.extend(
+            self.allow_media
+                .iter()
+                .filter_map(|d| d.canonicalize().ok()),
+        );
+        Ok(roots)
+    }
+
+    /// `given`, relative to `from` or absolute, with `.`, `..` and links resolved, when it is
+    /// inside a folder of [`media_roots`](Self::media_roots). Every path to media the agent gives
+    /// or the project names goes through here (#117). The answer for a path outside is
+    /// `BAD_INPUT` whether or not the file exists, so it says nothing about the rest of the disk.
+    fn fenced(&self, from: &Path, given: &str, named: &str) -> Result<PathBuf, Failure> {
+        let roots = self.media_roots()?;
+        let path = resolved(&from.join(given));
+        if roots.iter().any(|root| path.starts_with(root)) {
+            return Ok(path);
         }
+        Err(Failure::bad_input(format!(
+            "{named} is not inside the folder the server runs in ({}) or a folder allowed with \
+             --allow-media: the agent reaches no other files. A person can let it use another \
+             folder by starting the server with `tandemcut mcp --allow-media <folder>`",
+            self.dir.display()
+        )))
+    }
+
+    /// Every asset of `project`, whose paths start at `folder`, is media the agent may use:
+    /// checked before a tool reads media for a picture, a transcription or a render (#117).
+    fn check_assets(&self, project: &Project, folder: &Path) -> Result<(), Failure> {
+        for asset in &project.assets {
+            self.fenced(
+                folder,
+                &asset.path,
+                &format!("asset {} ({:?})", asset.id, asset.path),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A media file the agent names for `add_media`: relative paths start at the server's
+    /// folder, and the file must be inside it or an allowed folder.
+    fn media_in_dir(&self, given: &str) -> Result<PathBuf, Failure> {
+        let path = self.fenced(&self.dir, given, &format!("{given:?}"))?;
+        // Whether the path is inside is settled before whether it exists (above), so the
+        // answer for a path outside says nothing about the disk.
         if !path.exists() {
             return Err(Failure::new("NOT_FOUND", format!("{given} does not exist")));
         }
         if !path.is_file() {
             return Err(Failure::bad_input(format!("{given:?} is not a file")));
         }
-        // The folder as the person sees it, not resolved through links, so the asset's path is
-        // relative to the project folder as they know it (a temporary folder on macOS is a link).
-        let inside = path.strip_prefix(&dir).unwrap_or(&path);
-        Ok(self.dir.join(inside))
+        // Inside the server's folder, the folder as the person sees it, not resolved through
+        // links, so the asset's path is relative to the project folder as they know it (a
+        // temporary folder on macOS is a link).
+        let dir = self.media_roots()?.swap_remove(0);
+        Ok(match path.strip_prefix(&dir) {
+            Ok(inside) => self.dir.join(inside),
+            Err(_) => path,
+        })
     }
 
     /// The project file as it is now, the folder its media paths start from, and which state it
@@ -896,6 +971,7 @@ impl State {
         }
         let width = args.picture_width()?;
         let (project, base, shown) = self.project_on_disk()?;
+        self.check_assets(&project, &project_folder(&self.path()?)?)?;
         let size = size_for_width(&project, width);
         let frame = still(&project, &base, at, Some(size)).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&frame.picture).map_err(picture_failure)?;
@@ -924,6 +1000,7 @@ impl State {
             })?;
         let width = args.picture_width()?;
         let (project, base, shown) = self.project_on_disk()?;
+        self.check_assets(&project, &project_folder(&self.path()?)?)?;
         let sheet = contact_sheet(&project, &base, count, width).map_err(picture_failure)?;
         let jpeg = encode_jpeg(&sheet.picture).map_err(picture_failure)?;
         let (w, h) = (sheet.picture.width, sheet.picture.height);
@@ -1244,6 +1321,26 @@ fn client_actor(client: Option<&str>) -> Actor {
     } else {
         name
     })
+}
+
+/// The folder a project's asset paths start at: the project file's own, as an absolute path.
+fn project_folder(project_file: &Path) -> Result<PathBuf, Failure> {
+    let file = std::path::absolute(project_file)
+        .map_err(|e| Failure::new("ERROR", format!("cannot find the project file: {e}")))?;
+    Ok(file.parent().unwrap_or(Path::new("/")).to_owned())
+}
+
+/// The assets that `ops` add, batches included.
+fn added_assets(ops: &[Op]) -> Vec<&Map<String, Value>> {
+    let mut out = Vec::new();
+    for op in ops {
+        match op {
+            Op::AddAsset { asset, .. } => out.push(asset),
+            Op::Batch { ops } => out.extend(added_assets(ops)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// How many new IDs a done transcription lists.
