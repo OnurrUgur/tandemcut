@@ -355,6 +355,56 @@ pub fn all() -> Vec<Tool> {
                 )
                 .base(),
         ),
+        tool(
+            "transcribe",
+            "Make captions from the speech in a clip, or in every clip with sound on a track, with \
+             whisper.cpp on this computer. Starts a job and returns its ID at once: follow it with \
+             transcribe_status, which shows the step (the first run downloads the models, about \
+             190 MB) and, when it ends, the result. Only the captions inside each clip's time \
+             range are replaced, as one change (one undo step), checked against base like any \
+             edit. One transcription runs per project at a time (TRANSCRIBE_BUSY otherwise): give \
+             track to do several clips. The job goes on if this connection closes, and still \
+             writes its captions. Example: {\"clip\": \"c_2\", \"language\": \"tr\"}",
+            Schema::new()
+                .prop(
+                    "clip",
+                    json!({"type": "string", "description": "The clip to transcribe. Give clip or track."}),
+                    false,
+                )
+                .prop(
+                    "track",
+                    json!({"type": "string", "description": "Transcribe every clip with sound on this track. Give clip or track."}),
+                    false,
+                )
+                .prop(
+                    "language",
+                    json!({"type": "string", "description": "The spoken language as a code (en, tr, ...). Default: auto, detected from the speech."}),
+                    false,
+                )
+                .prop(
+                    "model",
+                    json!({"type": "string", "description": "The speech model: base, small or medium. Default: small."}),
+                    false,
+                )
+                .prop(
+                    "into",
+                    json!({"type": "string", "description": "The subtitle track to write to. Default: the only subtitle track, or a new one."}),
+                    false,
+                )
+                .base(),
+        ),
+        read_only(tool(
+            "transcribe_status",
+            "Where a transcribe job is: its step and percent while it runs; when done, what it \
+             wrote and the new rev; when it failed, why, as a tool error (a CONFLICT lists the \
+             other change, like an edit). Read the project again before your next edit. Example: \
+             {\"job\": \"x19c2a0b1c2d00042\"}",
+            Schema::new().prop(
+                "job",
+                json!({"type": "string", "description": "The job ID that transcribe returned. Default: the newest transcribe job of the project."}),
+                false,
+            ),
+        )),
         read_only(tool(
             "preview_frame",
             "Look at one frame of the edit as it renders, captions included: returns a JPEG \

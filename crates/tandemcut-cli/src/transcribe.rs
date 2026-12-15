@@ -10,8 +10,10 @@
 //! editors keep working meanwhile. The change is then made against the revision that was read,
 //! so a change to the same captions in between is a conflict, and anything else goes through.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Args};
@@ -25,6 +27,7 @@ use tandemcut_whisper::models::{self, CheckedModel, Curl, Purpose};
 
 use crate::edit::Plan;
 use crate::models as models_cli;
+use crate::transcribe_job::Progress;
 
 /// Seconds of source in one chunk, and how much neighbouring chunks overlap.
 const CHUNK: f64 = 600.0;
@@ -55,6 +58,10 @@ pub struct TranscribeCmd {
     /// The subtitle track to write to. Default: the only subtitle track, or a new one.
     #[arg(long)]
     pub into: Option<String>,
+    /// Run as transcription job ID, writing its progress and result into the job's record: the
+    /// background process that the MCP server's transcribe tool starts.
+    #[arg(long, hide = true, value_name = "ID")]
+    pub job: Option<String>,
 }
 
 /// Turns 16 kHz mono samples into words, times in seconds from the first sample.
@@ -66,6 +73,13 @@ pub(crate) trait Recognize {
 struct Whisper {
     engine: Engine,
     label: String,
+    /// Which clip this is, and of how many.
+    place: (usize, usize),
+    /// The part of the clip the current piece covers.
+    part: Part,
+    /// The whole percent of the clip shown so far, so it only climbs over the clip's pieces.
+    shown: Rc<Cell<i64>>,
+    progress: Progress,
     /// The languages whisper.cpp used, in the order first heard.
     heard: Vec<String>,
 }
@@ -77,18 +91,21 @@ impl Recognize for Whisper {
             ..engine::Options::default()
         };
         let label = self.label.clone();
-        let mut shown = -1i64;
+        let place = self.place;
+        let part = self.part;
+        let progress = self.progress.clone();
+        let shown = Rc::clone(&self.shown);
         let transcript = self
             .engine
             .transcribe(samples, SAMPLE_RATE, &options, move |done| {
-                let percent = (done * 100.0) as i64;
-                if percent > shown {
-                    shown = percent;
-                    eprint!("\r  {label}: {percent:>3}%");
-                }
+                let mut so_far = shown.get();
+                progress.recognizing(&label, place, part.of(done), &mut so_far);
+                shown.set(so_far);
             })
             .map_err(|e| anyhow!(e))?;
-        eprintln!();
+        if part.to >= 1.0 {
+            self.progress.recognized();
+        }
         if let Some(language) = transcript.language
             && !self.heard.contains(&language)
         {
@@ -140,32 +157,33 @@ fn model_failure(e: models::Error, downloading: bool, name: &str) -> anyhow::Err
 }
 
 /// Downloads the speech and VAD models on first use and loads them.
-fn load_whisper(speech: &models::Model) -> Result<Whisper> {
+fn load_whisper(speech: &models::Model, progress: &Progress) -> Result<Whisper> {
     let vad = models::find(VAD)?;
     let dir = models::models_dir().ok_or(models::Error::NoCacheFolder)?;
     let fetch = |m: &models::Model| -> Result<CheckedModel> {
         let downloading = models::path_in(&dir, m).is_none();
         if downloading {
-            eprintln!(
-                "Downloading the {} model ({} MB) from {}",
-                m.name,
-                models_cli::megabytes(m),
-                m.url()
-            );
+            progress.download_starts(m);
         }
         let mut shown = 0;
         let checked = models::ensure(&dir, m, &Curl::default(), &mut |bytes| {
-            shown = models_cli::report(m, bytes, shown);
+            progress.downloaded(m, bytes, &mut shown);
         });
         if downloading {
-            eprintln!();
+            progress.download_ends();
         }
         checked.map_err(|e| model_failure(e, downloading, m.name))
     };
-    let engine = Engine::load(&fetch(speech)?, &fetch(vad)?).map_err(|e| anyhow!(e))?;
+    let (speech, vad) = (fetch(speech)?, fetch(vad)?);
+    progress.loading();
+    let engine = Engine::load(&speech, &vad).map_err(|e| anyhow!(e))?;
     Ok(Whisper {
         engine,
         label: String::new(),
+        place: (1, 1),
+        part: Part { from: 0.0, to: 1.0 },
+        shown: Rc::new(Cell::new(-1)),
+        progress: progress.clone(),
         heard: Vec::new(),
     })
 }
@@ -176,13 +194,26 @@ pub(crate) fn plan(
     cmd: TranscribeCmd,
     project: &Project,
     project_path: &Path,
+    progress: &Progress,
 ) -> Result<Transcription> {
     let checked = check(&cmd, project, project_path)?;
-    let mut whisper = load_whisper(checked.model)?;
-    let mut transcription = run(&checked, project, CHUNK, &mut |clip, samples, language| {
-        whisper.label = clip.to_owned();
-        whisper.recognize(samples, language)
-    })?;
+    let mut whisper = load_whisper(checked.model, progress)?;
+    let clips: Vec<&str> = checked.targets.iter().map(|t| t.clip.id.as_str()).collect();
+    let mut transcription = run(
+        &checked,
+        project,
+        CHUNK,
+        &mut |clip, samples, language, part| {
+            if whisper.label != clip {
+                whisper.shown.set(-1);
+            }
+            whisper.label = clip.to_owned();
+            whisper.part = part;
+            let n = clips.iter().position(|c| *c == clip).map_or(1, |i| i + 1);
+            whisper.place = (n, clips.len());
+            whisper.recognize(samples, language)
+        },
+    )?;
     if checked.language.is_none() {
         transcription.detected = whisper.heard;
     }
@@ -368,7 +399,26 @@ fn find_clip<'a>(project: &'a Project, id: &str) -> Result<(&'a Track, &'a Clip)
 }
 
 /// Gives a clip's source samples to the recognizer and returns its words.
-type RecognizeFn<'a> = dyn FnMut(&str, &[f32], Option<&str>) -> Result<Vec<engine::Word>> + 'a;
+type RecognizeFn<'a> =
+    dyn FnMut(&str, &[f32], Option<&str>, Part) -> Result<Vec<engine::Word>> + 'a;
+
+/// Recognizes one piece of a clip's audio, told which part of the clip it covers.
+type RecognizePiece<'a> = dyn FnMut(&[f32], Part) -> Result<Vec<engine::Word>> + 'a;
+
+/// The part of a clip's source range one piece of audio covers, as fractions of the range, so a
+/// clip longer than [`CHUNK`] reports one percent over all its pieces rather than one per piece.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Part {
+    pub(crate) from: f64,
+    pub(crate) to: f64,
+}
+
+impl Part {
+    /// How far through the clip a piece `done` (0 to 1) through itself is.
+    fn of(self, done: f64) -> f64 {
+        (self.from + done.clamp(0.0, 1.0) * (self.to - self.from)).clamp(0.0, 1.0)
+    }
+}
 
 /// What a transcription will write, before the subtitle track it makes has its ID.
 pub(crate) struct Transcription {
@@ -459,8 +509,8 @@ pub(crate) fn run(
     for Target { track, clip, file } in &checked.targets {
         let id = &clip.id;
         let (from, to) = source_range(clip)?;
-        let words = recognize_range(file, from, to, chunk, &mut |samples| {
-            recognize(id, samples, language)
+        let words = recognize_range(file, from, to, chunk, &mut |samples, part| {
+            recognize(id, samples, language, part)
         })
         .with_context(|| format!("transcribing {id} ({})", file.display()))?;
         let heard = on_timeline(&words, clip).len();
@@ -633,7 +683,7 @@ fn recognize_range(
     from: f64,
     to: f64,
     chunk: f64,
-    recognize: &mut dyn FnMut(&[f32]) -> Result<Vec<engine::Word>>,
+    recognize: &mut RecognizePiece<'_>,
 ) -> Result<Vec<SpokenWord>> {
     assert!(chunk > OVERLAP, "a chunk must be longer than the overlap");
     let rate = f64::from(SAMPLE_RATE);
@@ -669,7 +719,16 @@ fn recognize_range(
         } else {
             chunk_end - OVERLAP / 2.0
         };
-        for word in recognize(&samples)? {
+        let span = (to - from).max(f64::EPSILON);
+        let part = Part {
+            from: ((chunk_start - from) / span).clamp(0.0, 1.0),
+            to: if finished {
+                1.0
+            } else {
+                ((chunk_end - from) / span).clamp(0.0, 1.0)
+            },
+        };
+        for word in recognize(&samples, part)? {
             let start = chunk_start + word.start;
             if start >= keep_from && start < keep_to {
                 words.push(SpokenWord {
@@ -701,7 +760,7 @@ mod tests {
     use tandemcut_whisper::engine::{SAMPLE_RATE, Word};
     use tandemcut_whisper::models;
 
-    use super::{TranscribeCmd, Transcription, check, model_failure, recognize_range, run};
+    use super::{Part, TranscribeCmd, Transcription, check, model_failure, recognize_range, run};
 
     /// A fresh folder for one test, removed when the test ends.
     struct Scratch(PathBuf);
@@ -768,17 +827,43 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_reports_how_far_through_the_whole_clip_it_is() {
+        let second = Part {
+            from: 0.25,
+            to: 0.5,
+        };
+        assert_eq!(second.of(0.0), 0.25);
+        assert_eq!(second.of(0.5), 0.375);
+        assert_eq!(second.of(1.0), 0.5);
+        assert_eq!(second.of(7.0), 0.5);
+    }
+
+    #[test]
     fn overlapping_chunks_give_every_word_once_at_its_source_time() {
         let dir = Scratch::new("chunks");
         let Some(file) = tone(&dir, "twenty.wav", 20) else {
             return;
         };
         let mut lengths = Vec::new();
-        let words = recognize_range(&file, 2.0, 18.0, 6.0, &mut |samples| {
+        let mut parts = Vec::new();
+        let words = recognize_range(&file, 2.0, 18.0, 6.0, &mut |samples, part| {
             lengths.push(samples.len());
+            parts.push(part);
             Ok(every_second(samples))
         })
         .unwrap();
+        // Each piece says which part of the range it covers, so progress runs once from 0 to 1
+        // over the whole range rather than once per piece (#118).
+        assert!(parts.len() > 1, "{parts:?}");
+        assert_eq!(parts[0].from, 0.0);
+        assert_eq!(parts.last().unwrap().to, 1.0);
+        for pair in parts.windows(2) {
+            assert!(
+                pair[0].from < pair[1].from && pair[1].from < pair[0].to,
+                "{parts:?}"
+            );
+        }
+        assert!(parts.iter().all(|p| p.from < p.to), "{parts:?}");
         let starts: Vec<f64> = words.iter().map(|w| w.start).collect();
         let expected: Vec<f64> = (2..18).map(|s| f64::from(s) + 0.5).collect();
         assert_eq!(starts, expected);
@@ -801,7 +886,8 @@ mod tests {
         let Some(file) = tone(&dir, "five.wav", 5) else {
             return;
         };
-        let words = recognize_range(&file, 1.0, 30.0, 600.0, &mut |s| Ok(every_second(s))).unwrap();
+        let words =
+            recognize_range(&file, 1.0, 30.0, 600.0, &mut |s, _| Ok(every_second(s))).unwrap();
         assert_eq!(words.len(), 4, "{words:?}");
         assert!(words.iter().all(|w| w.start >= 1.0 && w.start < 5.0));
     }
@@ -840,6 +926,7 @@ mod tests {
             language: "auto".into(),
             model: "small".into(),
             into: into.map(Into::into),
+            job: None,
         }
     }
 
@@ -852,7 +939,7 @@ mod tests {
         words: &[(&str, f64)],
     ) -> anyhow::Result<Transcription> {
         let checked = check(cmd, project, path)?;
-        run(&checked, project, 600.0, &mut |_, _, _| {
+        run(&checked, project, 600.0, &mut |_, _, _, _| {
             Ok(words.iter().map(|(t, s)| word(t, *s)).collect())
         })
     }
@@ -1268,9 +1355,12 @@ mod tests {
             json: false,
             dry_run: false,
         };
-        let applied = crate::edit::transcribe_with(&path, &opts, |read| {
-            transcribe(read, &path, &cmd(Some("c_new"), None, None), HELLO)
-        });
+        let applied = crate::edit::transcribe_with(
+            &path,
+            &opts,
+            &crate::transcribe_job::Progress::Terminal,
+            |read| transcribe(read, &path, &cmd(Some("c_new"), None, None), HELLO),
+        );
         assert!(applied.is_ok(), "the change applies");
         let read = tandemcut_core::read_file(&path).unwrap();
         let captions: Vec<(&str, f64)> = read.tracks[1]
@@ -1337,9 +1427,12 @@ mod tests {
             dry_run: false,
         };
         let run = || {
-            crate::edit::transcribe_with(&path, &opts, |read| {
-                transcribe(read, &path, &cmd(Some("c_1"), None, None), HELLO)
-            })
+            crate::edit::transcribe_with(
+                &path,
+                &opts,
+                &crate::transcribe_job::Progress::Terminal,
+                |read| transcribe(read, &path, &cmd(Some("c_1"), None, None), HELLO),
+            )
             .is_ok()
         };
         let captions = || -> Vec<String> {
