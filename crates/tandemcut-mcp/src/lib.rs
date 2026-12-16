@@ -682,11 +682,13 @@ impl State {
             )));
         }
         let wanted = args.string("track")?;
-        // Before the tracks are looked at, as for every edit: a fresh connection reads first.
-        if base.or(self.seen_rev).is_none() {
+        // As `apply` does: a project that cannot be opened says so; then, before the tracks are
+        // looked at, a connection that has not read the project reads first.
+        let seen = self.seen_rev;
+        let session = self.session(client)?;
+        if base.or(seen).is_none() {
             return Err(Failure::new("READ_FIRST", READ_FIRST));
         }
-        let session = self.session(client)?;
         let path = session.path().to_owned();
         let project = session
             .reload()

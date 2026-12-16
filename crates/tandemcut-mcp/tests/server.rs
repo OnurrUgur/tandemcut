@@ -2209,6 +2209,24 @@ async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
 /// and a call that changes nothing says only that (#157).
 #[tokio::test]
 async fn style_captions_reads_first_and_keeps_the_family() {
+    // Without a project to open, it says so, as every edit does, rather than asking for a read
+    // that cannot happen.
+    let empty = Scratch::new("style-captions-none");
+    let client = connect(&empty.0).await;
+    for (tool, args) in [
+        ("style_captions", json!({"preset": "clean"})),
+        ("set_track", json!({"id": "t_1", "name": "x"})),
+    ] {
+        let none = call(&client, tool, args).await;
+        assert_eq!(
+            data(&none)["error"]["code"],
+            "NO_PROJECT",
+            "{tool}: {}",
+            text(&none)
+        );
+    }
+    drop(client);
+
     let scratch = Scratch::new("style-captions-family");
     let path = scratch.path("film.tandem.json");
     let project = tandemcut_core::Project::new(tandemcut_core::Preset::Horizontal, 30.0);

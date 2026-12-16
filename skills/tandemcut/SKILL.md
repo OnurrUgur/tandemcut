@@ -205,10 +205,10 @@ needs captions with word times. After a change of size, set the look again.
 clips stay on screen by their `framing`: video fills the frame and crops the edges, images fit
 inside it. A caption or title line wider than the new frame wraps into lines of even length,
 and one that fits stays as it is; a track's `max_chars` still breaks its captions at that many
-characters. Default sizes
-follow the output height, but a size you set in pixels (`text add --size`, `subs style --preset`,
-`style_captions`) stays as it is, so a style made for vertical looks bigger in horizontal: set it
-again after the change, and look at a frame with captions and titles before you render.
+characters. Default sizes follow the output height, but a size you set in pixels
+(`text add --size`, `subs style --preset`, `style_captions`) stays as it is, so a style made for
+vertical looks bigger in horizontal: set it again after the change, and look at a frame with
+captions and titles before you render.
 
 ## Rules
 
