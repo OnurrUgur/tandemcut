@@ -26,7 +26,8 @@ fn project(tracks: Value) -> Project {
             {"id": "a_sine", "kind": "audio", "path": "sine.wav"},
             {"id": "a_ramp", "kind": "audio", "path": "ramp.wav"},
             {"id": "a_silent", "kind": "video", "path": "video-silent.mp4"},
-            {"id": "a_video", "kind": "video", "path": "video.mp4"}
+            {"id": "a_video", "kind": "video", "path": "video.mp4"},
+            {"id": "a_late", "kind": "video", "path": "flash-beep-late.mp4"}
         ],
         "tracks": tracks
     }))
@@ -220,6 +221,31 @@ fn muted_tracks_silent_videos_and_gaps_add_nothing() {
         |range: std::ops::Range<usize>| range.map(|n| left(&out, n).abs()).fold(0.0_f32, f32::max);
     assert!(peak(0..48_000) > 0.05, "{}", peak(0..48_000));
     assert_eq!(peak(48_000..72_000), 0.0);
+}
+
+/// A source whose audio starts 0.5 s after its video (#153) beeps 0.5 s into its clip, with its
+/// flash, and not at the clip's start: from the clip's start, and from a seek into the clip.
+#[test]
+fn audio_that_starts_after_the_video_plays_at_its_time() {
+    let Some(dir) = fixtures() else { return };
+    // In at 0.2 s: the beep is 0.3 s into the clip, at 1.3 s on the timeline.
+    let p = project(json!([{"id": "t_1", "kind": "video",
+        "clips": [{"id": "c_1", "asset": "a_late", "start": 1.0, "in": 0.2, "out": 1.8}]}]));
+    let mut mixer = Mixer::new(&p, dir);
+    // One AAC frame: how far the beep may be from where it belongs.
+    let frame = 1024.0 / RATE;
+    for from in [0.0, 1.1] {
+        let out = mix(&mut mixer, from, 2.6);
+        let beep = out
+            .chunks(2)
+            .position(|lr| lr[0].abs() > 0.25)
+            .map(|n| from + n as f64 / RATE)
+            .unwrap();
+        assert!(
+            (beep - 1.3).abs() < frame,
+            "from {from}: the beep at {beep} s"
+        );
+    }
 }
 
 #[test]

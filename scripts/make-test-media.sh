@@ -64,6 +64,10 @@
 #   demo-clip-3.mp4    demo-clip-1.mp4 with testsrc and a 550 Hz tone
 #   demo-music.m4a     AAC stereo 48 kHz, 50 s, a 220 Hz tone that swells twice a second: Demo 2's
 #                      music
+#   flash-beep-late.mp4  H.264 160x90, 30 fps, 2 s, black (luma 16) but white (235) for frames 15
+#                      to 17, from 0.5 s; AAC stereo 48 kHz whose stream starts 0.5 s after the
+#                      video (FFmpeg stamps its first packet, the encoder delay, at 0.478 s) with a
+#                      1 kHz beep for its first 0.1 s: the beep belongs with the flash (#153)
 #
 # Any FFmpeg 6 or newer works, Homebrew's included: these files are only test input.
 set -eu
@@ -194,3 +198,10 @@ ff -f lavfi -i "testsrc=size=360x640:rate=30:duration=18" \
     -movflags +faststart "$OUT/demo-clip-3.mp4"
 ff -f lavfi -i "aevalsrc=0.2*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*2*t)):s=48000:d=50" -ac 2 \
     -c:a aac -b:a 64k "$OUT/demo-music.m4a"
+
+# Audio that starts after the video (#153): the beep plays with the flash, 0.5 s in.
+ff -f lavfi \
+    -i "color=c=black:s=160x90:r=30:d=2,format=yuv420p,geq=lum='if(between(N\\,15\\,17)\\,235\\,16)':cb=128:cr=128" \
+    -itsoffset 0.5 -f lavfi -i "aevalsrc='if(lt(t\\,0.1)\\,0.5*sin(2*PI*1000*t)\\,0)':s=48000:d=1.5" \
+    -map 0:v -map 1:a -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 2 -b:a 96k \
+    "$OUT/flash-beep-late.mp4"

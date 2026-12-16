@@ -1041,3 +1041,54 @@ fn damage_is_noted_with_its_time() {
     assert!(cut.seek(0.0).unwrap().is_none(), "no half picture");
     assert_eq!(cut.damaged(), Some(0.0));
 }
+
+/// Where the first sample over half the beep's level is, in seconds after the block's start.
+fn onset(samples: &[f32]) -> Option<f64> {
+    samples
+        .chunks(2)
+        .position(|lr| lr[0].abs() > 0.25)
+        .map(|n| n as f64 / 48_000.0)
+}
+
+/// Audio that starts after the video (#153): the decoder hands out silence from the time asked
+/// to the first sound, so the beep plays at 0.5 s, with the flash, whatever the seek.
+#[test]
+fn audio_that_starts_after_the_video_keeps_its_time() {
+    let Some(dir) = fixtures() else { return };
+    let path = dir.join("flash-beep-late.mp4");
+    let mut video = VideoDecoder::open(&path, VideoOptions::default()).unwrap();
+    let luma = |frame: Option<tandemcut_media::VideoFrame>| frame.unwrap().planes[0].data[0];
+    assert!(
+        luma(video.seek(0.45).unwrap()) < 40,
+        "dark before the flash"
+    );
+    assert!(luma(video.seek(0.5).unwrap()) > 200, "the flash at 0.5 s");
+
+    // One AAC frame: how far the beep may be from 0.5 s.
+    let frame = 1024.0 / 48_000.0;
+    let mut audio = AudioDecoder::open(&path, 48_000).unwrap();
+    for from in [0.0, 0.2, 0.49] {
+        audio.seek(from).unwrap();
+        let (start, samples) = decode_all(&mut audio);
+        assert_eq!(start, from);
+        let beep = from + onset(&samples).unwrap();
+        assert!(
+            (beep - 0.5).abs() < frame,
+            "from {from}: the beep at {beep} s"
+        );
+        // Silence up to the sound (AAC rings a little just before the beep), and the file's
+        // length in all.
+        let quiet = ((0.47 - from) * 48_000.0) as usize * 2;
+        assert!(samples[..quiet].iter().all(|s| *s == 0.0), "from {from}");
+        let end = from + samples.len() as f64 / 2.0 / 48_000.0;
+        assert!((end - 2.0).abs() < frame, "from {from}: ends at {end} s");
+    }
+    // A seek into the sound starts there, as before.
+    audio.seek(0.55).unwrap();
+    let block = audio.next_block().unwrap().unwrap();
+    assert_eq!(block.start, 0.55);
+    assert!(
+        block.samples.iter().any(|s| s.abs() > 0.25),
+        "still beeping"
+    );
+}
