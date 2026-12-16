@@ -1549,11 +1549,8 @@ fn subtitle_track<'a>(
 /// Sets a subtitle track's style to a preset, as one `set_track`.
 fn plan_subs_style(preset: CaptionPreset, track: Option<&str>, project: &Project) -> Result<Plan> {
     let chosen = subtitle_track(project, track)?;
-    let kept = chosen.style.as_ref();
-    let font = kept.and_then(|s| s.font.clone());
-    let family = kept.and_then(|s| s.family.clone());
     let name = preset.name();
-    let style = tandemcut_core::caption::preset(name, &project.settings, font, family)
+    let style = tandemcut_core::caption::preset(name, &project.settings, chosen.style.as_ref())
         .expect("every CaptionPreset is a preset");
     let id = chosen.id.clone();
     let mut fields = Map::new();
