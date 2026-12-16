@@ -1139,6 +1139,44 @@ fn text_add_makes_the_title_track_and_text_set_keeps_what_it_leaves_out() {
     );
 }
 
+/// Absurd sizes are refused with exit 2 and the limit, not drawn as an empty frame (#145).
+#[test]
+fn out_of_range_text_sizes_exit_2_and_name_the_limit() {
+    let dir = Scratch::project("text-bounds");
+    let out = tandemcut(
+        &dir.0,
+        &["text", "add", "Huge", "--duration", "2", "--size", "1e7"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("size must be at most 4 times the output height"),
+        "{}",
+        stderr(&out)
+    );
+    ok(
+        &dir.0,
+        &["text", "add", "Fine", "--duration", "2", "--size", "40"],
+    );
+    let out = tandemcut(&dir.0, &["text", "set", "c_1", "--outline", "41"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("outline must be at most the text size (40 px), got 41"),
+        "{}",
+        stderr(&out)
+    );
+    ok(&dir.0, &["text", "set", "c_1", "--outline", "40"]);
+    let out = tandemcut(
+        &dir.0,
+        &["clip", "set", "c_1", "--set", r#"transform={"scale":21}"#],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("scale must be at most 20, got 21"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// `text set --x` keeps the title where `transform` draws it on the other axis: `position`,
 /// else the transform's x and y, else the middle, the order titles are drawn in.
 #[test]
@@ -1286,7 +1324,7 @@ fn a_transition_moves_the_clip_to_overlap_the_one_before_it() {
 }
 
 /// `subs style` keeps a font installed on the computer, by family, as it keeps a font asset
-/// (#157).
+/// (#157), and fields of the style this version does not know (#163).
 #[test]
 fn a_caption_preset_keeps_the_font_family() {
     let dir = Scratch::project("subs-family");
@@ -1298,7 +1336,7 @@ fn a_caption_preset_keeps_the_font_family() {
     ok(&dir.0, &["subs", "import", "in.srt"]);
     std::fs::write(
         dir.0.join("family.json"),
-        r#"{"op": "set_track", "args": {"id": "t_subs", "style": {"family": "Helvetica"}}}"#,
+        r#"{"op": "set_track", "args": {"id": "t_subs", "style": {"family": "Helvetica", "extra_field": 7}}}"#,
     )
     .unwrap();
     ok(&dir.0, &["apply", "family.json"]);
@@ -1309,7 +1347,7 @@ fn a_caption_preset_keeps_the_font_family() {
     assert_eq!(
         project["tracks"][1]["style"],
         json!({"family": "Helvetica", "size": 36, "color": "#FFFFFF", "outline": 2,
-               "y": 0.8, "max_chars": 32})
+               "y": 0.8, "max_chars": 32, "extra_field": 7})
     );
 }
 

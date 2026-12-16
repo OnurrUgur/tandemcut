@@ -53,10 +53,10 @@ pub enum ClipCmd {
     )]
     Add {
         /// The track to add to.
-        #[arg(long)]
+        #[arg(long, value_name = "TRACK")]
         track: String,
         /// Media clips: the asset to use.
-        #[arg(long, conflicts_with = "text")]
+        #[arg(long, value_name = "ASSET", conflicts_with = "text")]
         asset: Option<String>,
         /// Text clips: the text to show (the track must be a text track).
         #[arg(long)]
@@ -82,6 +82,7 @@ pub enum ClipCmd {
     #[command(after_help = "Example:\n  tandemcut clip trim c_12 --out 9.4")]
     Trim {
         /// The clip ID.
+        #[arg(value_name = "CLIP")]
         id: String,
         /// Where the clip begins on the timeline.
         #[arg(long, value_parser = time_arg)]
@@ -100,6 +101,7 @@ pub enum ClipCmd {
     #[command(after_help = "Example:\n  tandemcut clip split c_3 --at 0:42.150")]
     Split {
         /// The clip ID.
+        #[arg(value_name = "CLIP")]
         id: String,
         /// Project time of the cut; must be inside the clip.
         #[arg(long, value_parser = time_arg)]
@@ -112,18 +114,20 @@ pub enum ClipCmd {
     #[command(after_help = "Example:\n  tandemcut clip move c_3 --start 1:10 --track t_broll")]
     Move {
         /// The clip ID.
+        #[arg(value_name = "CLIP")]
         id: String,
         /// The new start on the timeline.
         #[arg(long, value_parser = time_arg)]
         start: Option<f64>,
         /// The track to move to (same kind as the clip's track).
-        #[arg(long)]
+        #[arg(long, value_name = "TRACK")]
         track: Option<String>,
     },
     /// Remove a clip.
     #[command(after_help = "Example:\n  tandemcut clip rm c_3")]
     Rm {
         /// The clip ID.
+        #[arg(value_name = "CLIP")]
         id: String,
     },
     /// Change a clip's volume, opacity, fades, text or any other field.
@@ -132,6 +136,7 @@ pub enum ClipCmd {
     )]
     Set {
         /// The clip ID.
+        #[arg(value_name = "CLIP")]
         id: String,
         /// 0 to 2; 1 is unchanged.
         #[arg(long)]
@@ -180,7 +185,7 @@ pub enum TextCmd {
         #[arg(long, value_parser = time_arg)]
         duration: f64,
         /// The text track. Default: the only one.
-        #[arg(long)]
+        #[arg(long, value_name = "TRACK")]
         track: Option<String>,
         #[command(flatten)]
         look: TextLook,
@@ -194,6 +199,7 @@ pub enum TextCmd {
     )]
     Set {
         /// The text clip's ID.
+        #[arg(value_name = "CLIP")]
         id: String,
         /// The text shown.
         #[arg(long)]
@@ -222,7 +228,7 @@ pub struct TextLook {
     #[arg(long)]
     pub outline: Option<f64>,
     /// A font asset's ID.
-    #[arg(long, conflicts_with = "family")]
+    #[arg(long, conflicts_with = "family", value_name = "ASSET")]
     pub font: Option<String>,
     /// A font installed on the computer, by family name, such as Helvetica.
     #[arg(long)]
@@ -268,6 +274,7 @@ pub enum TrackCmd {
     #[command(after_help = "Example:\n  tandemcut track rm t_4")]
     Rm {
         /// The track ID.
+        #[arg(value_name = "TRACK")]
         id: String,
     },
     /// Rename, mute or lock a track. A locked track refuses every other change.
@@ -276,6 +283,7 @@ pub enum TrackCmd {
     )]
     Set {
         /// The track ID.
+        #[arg(value_name = "TRACK")]
         id: String,
         /// The new name.
         #[arg(long)]
@@ -308,6 +316,7 @@ pub enum MarkerCmd {
     #[command(after_help = "Example:\n  tandemcut marker rm m_2")]
     Rm {
         /// The marker ID.
+        #[arg(value_name = "MARKER")]
         id: String,
     },
 }
@@ -322,7 +331,7 @@ pub enum SubsCmd {
         /// The .srt file.
         file: PathBuf,
         /// The subtitle track to fill.
-        #[arg(long)]
+        #[arg(long, value_name = "SUBTITLE_TRACK")]
         into: Option<String>,
         /// Shift every cue later by this much, or earlier when negative (`--offset -1.5`, `--offset -0:02`).
         #[arg(long, value_parser = signed_time_arg, allow_hyphen_values = true)]
@@ -339,7 +348,7 @@ pub enum SubsCmd {
         /// The .srt or .ass file to write.
         file: PathBuf,
         /// The subtitle track. Default: the only one.
-        #[arg(long)]
+        #[arg(long, value_name = "SUBTITLE_TRACK")]
         track: Option<String>,
     },
     /// Give a subtitle track the look of a preset. The track's font (asset or family) is kept.
@@ -351,7 +360,7 @@ pub enum SubsCmd {
         #[arg(long, value_enum)]
         preset: CaptionPreset,
         /// The subtitle track. Default: the only one.
-        #[arg(long)]
+        #[arg(long, value_name = "SUBTITLE_TRACK")]
         track: Option<String>,
     },
 }
@@ -1540,11 +1549,8 @@ fn subtitle_track<'a>(
 /// Sets a subtitle track's style to a preset, as one `set_track`.
 fn plan_subs_style(preset: CaptionPreset, track: Option<&str>, project: &Project) -> Result<Plan> {
     let chosen = subtitle_track(project, track)?;
-    let kept = chosen.style.as_ref();
-    let font = kept.and_then(|s| s.font.clone());
-    let family = kept.and_then(|s| s.family.clone());
     let name = preset.name();
-    let style = tandemcut_core::caption::preset(name, &project.settings, font, family)
+    let style = tandemcut_core::caption::preset(name, &project.settings, chosen.style.as_ref())
         .expect("every CaptionPreset is a preset");
     let id = chosen.id.clone();
     let mut fields = Map::new();

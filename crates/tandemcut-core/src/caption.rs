@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use crate::model::{Caption, CaptionBox, Extra, Project, Settings, Style, Track, Word};
 
 /// Caption size by default, as a share of the output height: 64 px at 1920.
-const SIZE: f64 = 1.0 / 30.0;
+pub const SIZE: f64 = 1.0 / 30.0;
 /// Where captions sit by default: the center of the caption, from 0 (top) to 1 (bottom).
 const Y: f64 = 0.8;
 
@@ -28,20 +28,16 @@ pub fn default_max_chars(settings: &Settings) -> usize {
 /// The presets, by name.
 pub const PRESETS: [&str; 3] = ["clean", "bold-highlight", "boxed"];
 
-/// The style a preset gives a track of a project with this output size. The font stays as it
-/// was, the font asset and the installed family both, so a chosen font survives a change of
-/// preset (#157).
-pub fn preset(
-    name: &str,
-    settings: &Settings,
-    font: Option<String>,
-    family: Option<String>,
-) -> Option<Style> {
+/// The style a preset gives a track of a project with this output size, over the track's `kept`
+/// style. The font stays as it was, the font asset and the installed family both, so a chosen
+/// font survives a change of preset (#157); so do fields this version does not know, which a
+/// newer TandemCut or another tool wrote (#163).
+pub fn preset(name: &str, settings: &Settings, kept: Option<&Style>) -> Option<Style> {
     let h = f64::from(settings.height);
     let px = |at_1920: f64| (at_1920 * h / 1920.0).round();
     let base = Style {
-        font,
-        family,
+        font: kept.and_then(|s| s.font.clone()),
+        family: kept.and_then(|s| s.family.clone()),
         size: Some(px(64.0)),
         color: Some("#FFFFFF".to_owned()),
         highlight: None,
@@ -50,7 +46,7 @@ pub fn preset(
         caption_box: None,
         uppercase: None,
         max_chars: None,
-        extra: Extra::new(),
+        extra: kept.map(|s| s.extra.clone()).unwrap_or_default(),
     };
     Some(match name {
         // White with a thin outline: readable on anything, out of the way.

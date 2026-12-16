@@ -41,10 +41,10 @@ const NEW_TRACK: &str = "t_subs";
 #[command(group(ArgGroup::new("what").required(true).args(["clip", "track"])))]
 pub struct TranscribeCmd {
     /// The clip to transcribe.
-    #[arg(long, conflicts_with = "all")]
+    #[arg(long, value_name = "CLIP", conflicts_with = "all")]
     pub clip: Option<String>,
     /// Transcribe the clips of this track (with --all).
-    #[arg(long, requires = "all")]
+    #[arg(long, value_name = "TRACK", requires = "all")]
     pub track: Option<String>,
     /// Every clip with sound on --track.
     #[arg(long, requires = "track")]
@@ -56,7 +56,7 @@ pub struct TranscribeCmd {
     #[arg(long, default_value = models::DEFAULT)]
     pub model: String,
     /// The subtitle track to write to. Default: the only subtitle track, or a new one.
-    #[arg(long)]
+    #[arg(long, value_name = "SUBTITLE_TRACK")]
     pub into: Option<String>,
     /// Run as transcription job ID, writing its progress and result into the job's record: the
     /// background process that the MCP server's transcribe tool starts.
@@ -138,7 +138,7 @@ impl std::error::Error for ModelFailure {}
 fn model_failure(e: models::Error, downloading: bool, name: &str) -> anyhow::Error {
     match e {
         models::Error::HashMismatch { .. } if !downloading => ModelFailure {
-            exit: 2,
+            exit: crate::edit::EXIT_VALIDATION,
             code: "MODEL_CHANGED",
             message: format!(
                 "{e}: the downloaded file changed; fetch it again with \

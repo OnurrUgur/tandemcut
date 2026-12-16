@@ -30,10 +30,11 @@ jobs:
       # FFmpeg 9.1 for tandemcut-media (decision D2), libass for tandemcut-ass (D4); the libass
       # tests compare with committed goldens and need no `ffmpeg`. Homebrew's FFmpeg is GPL:
       # fine for tests, never shipped. Its version is part of the cache key: ffmpeg-sys-next
-      # does not rebuild its bindings when Homebrew moves to a new FFmpeg.
+      # does not rebuild its bindings when Homebrew moves to a new FFmpeg. fish is for the
+      # completion tests, which fail on CI when a shell they run is missing.
       - id: ffmpeg
         run: |
-          brew install ffmpeg pkg-config libass
+          brew install ffmpeg pkg-config libass fish
           echo "version=$(pkg-config --modversion libavcodec)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

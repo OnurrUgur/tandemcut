@@ -1,0 +1,1 @@
+$.tracks[1].clips[0].transform.scale: size × scale must be at most 4 times the output height (7680 px), got 69120
