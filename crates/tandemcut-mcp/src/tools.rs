@@ -509,8 +509,9 @@ pub fn all() -> Vec<Tool> {
         )),
         read_only(tool(
             "history",
-            "The logged changes, newest last: who changed what, and what was undone. Also gives \
-             this connection's session ID. Example: {\"by\": \"human\", \"last\": 10}",
+            "The logged changes, newest last, under the ID of the session that made them: who \
+             changed what, and what was undone. Also gives this connection's session ID. Enough \
+             of a read for undo and redo. Example: {\"by\": \"human\", \"last\": 10}",
             Schema::new()
                 .prop(
                     "by",
