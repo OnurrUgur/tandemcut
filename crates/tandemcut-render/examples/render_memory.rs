@@ -3,11 +3,17 @@
 //! bad input and 1 when the render fails.
 //!
 //! ```sh
-//! cargo run --release -p tandemcut-render --example render_memory -- SOURCE MINUTES OUTPUT
+//! cargo run --release -p tandemcut-render --example render_memory -- SOURCE MINUTES OUTPUT [IMAGE]
 //! ```
 //!
 //! The project is 30-second clips of SOURCE, each from its own place in it (the same places on
 //! every run): a cut every 30 s, about the 20 cuts in 10 minutes of D10's benchmark.
+//!
+//! With IMAGE, the layered project of #22's "Done when" (#140): over those clips, a second video
+//! track of other 30-second clips of SOURCE as a picture in picture (scaled to 0.4, turned 15°,
+//! at 0.8 opacity), IMAGE over the whole length in a corner, and a caption every 4 s (150 in 10
+//! minutes). It renders on the engine TandemCut picks by default: the GPU where there is one,
+//! the CPU otherwise.
 
 use std::path::Path;
 
@@ -21,14 +27,18 @@ const CLIP: f64 = 30.0;
 /// Stops on bad input, with exit status 2.
 fn bad_input(message: impl std::fmt::Display) -> ! {
     eprintln!("render_memory: {message}");
-    eprintln!("usage: render_memory SOURCE MINUTES OUTPUT   (MINUTES: a whole number, 1 or more)");
+    eprintln!(
+        "usage: render_memory SOURCE MINUTES OUTPUT [IMAGE]   (MINUTES: a whole number, 1 or more)"
+    );
     std::process::exit(2);
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [source, minutes, output] = &args[..] else {
-        bad_input("three arguments are needed");
+    let (source, minutes, output, image) = match &args[..] {
+        [source, minutes, output] => (source, minutes, output, None),
+        [source, minutes, output, image] => (source, minutes, output, Some(image)),
+        _ => bad_input("three or four arguments are needed"),
     };
     let minutes = match minutes.parse::<u32>() {
         Ok(m) if m >= 1 => m,
@@ -55,28 +65,66 @@ fn main() {
         (state % 1_000_000) as f64 / 1_000_000.0
     };
     let total = f64::from(minutes) * 60.0;
-    let mut clips = Vec::new();
-    let mut start = 0.0;
-    while start < total - 1e-9 {
-        let take = CLIP.min(total - start);
-        let at = ((length - take) * next() * 1000.0).floor() / 1000.0;
-        clips.push(json!({
-            "id": format!("c_{}", clips.len()),
-            "asset": "a_src",
-            "start": start,
-            "in": at,
-            "out": at + take,
-        }));
-        start += take;
-    }
+    // 30-second clips of SOURCE across the whole length, each from its own place in it.
+    let mut cut = |prefix: &str, extra: &serde_json::Value| {
+        let mut clips = Vec::new();
+        let mut start = 0.0;
+        while start < total - 1e-9 {
+            let take = CLIP.min(total - start);
+            let at = ((length - take) * next() * 1000.0).floor() / 1000.0;
+            let mut clip = json!({
+                "id": format!("{prefix}_{}", clips.len()),
+                "asset": "a_src",
+                "start": start,
+                "in": at,
+                "out": at + take,
+            });
+            if let (Some(clip), Some(extra)) = (clip.as_object_mut(), extra.as_object()) {
+                clip.extend(extra.clone());
+            }
+            clips.push(clip);
+            start += take;
+        }
+        clips
+    };
+    let clips = cut("c", &json!({}));
     let cuts = clips.len() - 1;
+    let mut assets = vec![json!({"id": "a_src", "kind": "video", "path": source})];
+    let mut tracks = vec![json!({"id": "t_v", "kind": "video", "clips": clips})];
+    if let Some(image) = image {
+        let image = std::fs::canonicalize(image)
+            .unwrap_or_else(|e| bad_input(format!("the image {image}: {e}")));
+        let pip = cut(
+            "p",
+            &json!({"transform": {"scale": 0.4, "x": 0.75, "y": 0.25, "rotation": 15.0},
+                    "opacity": 0.8}),
+        );
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf");
+        assets.push(json!({"id": "a_img", "kind": "image", "path": image}));
+        assets.push(json!({"id": "a_font", "kind": "font", "path": font}));
+        tracks.push(json!({"id": "t_pip", "kind": "video", "clips": pip}));
+        tracks.push(json!({"id": "t_img", "kind": "video", "clips": [{
+            "id": "i_0", "asset": "a_img", "start": 0.0, "duration": total,
+            "transform": {"scale": 0.25, "x": 0.15, "y": 0.85}}]}));
+        let captions: Vec<_> = (0..(total / 4.0) as u32)
+            .map(|i| {
+                let start = f64::from(i) * 4.0;
+                json!({"id": format!("s_{i}"), "start": start, "end": start + 3.0,
+                       "text": format!("Altyazı {}: iki satıra yakın, biraz uzun bir cümle", i + 1)})
+            })
+            .collect();
+        tracks.push(json!({"id": "t_s", "kind": "subtitle",
+            "style": {"font": "a_font", "size": 54, "color": "#FFFFFF"},
+            "captions": captions}));
+    }
     let project: Project = serde_json::from_value(json!({
         "tandemcut": "0.1",
         "rev": 0,
         "head": "0000000000000000",
         "settings": {"width": 1920, "height": 1080, "fps": 30, "sample_rate": 48000},
-        "assets": [{"id": "a_src", "kind": "video", "path": source}],
-        "tracks": [{"id": "t_v", "kind": "video", "clips": clips}]
+        "assets": assets,
+        "tracks": tracks
     }))
     .expect("a valid project");
 
@@ -95,6 +143,8 @@ fn main() {
         "{}",
         json!({
             "minutes": minutes,
+            "project": if image.is_some() { "layered" } else { "single" },
+            "engine": rendered.engine.to_string(),
             "cuts": cuts,
             "frames": rendered.frames,
             "seconds": (seconds * 10.0).round() / 10.0,

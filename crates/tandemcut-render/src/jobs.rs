@@ -620,7 +620,8 @@ pub fn run(
             if let Some(peak) = rendered.peak_memory {
                 job.peak_rss_mb = Some(megabytes(peak));
             }
-            job.warnings = rendered.warnings;
+            // After any the job began with, such as why its engine is the CPU.
+            job.warnings.extend(rendered.warnings);
         }
         Err(e) if stop.load(Ordering::Relaxed) && is_stopped(&e) => {
             job.state = State::Cancelled;

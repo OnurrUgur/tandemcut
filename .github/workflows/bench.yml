@@ -1,6 +1,7 @@
 name: Memory benchmark
 
-# Peak memory while rendering 1080p30 (#13, decision D10): bench/memory.sh.
+# Peak memory while rendering 1080p30 (#13, decision D10): bench/memory.sh, for the single-track
+# project and #22's layered one (#140).
 # - Every push to main, and pull requests that change the benchmark: 1 and 10 minutes.
 # - Weekly, and by hand from the Actions tab: 1, 10 and 60 minutes (the 60-minute render takes
 #   most of an hour on the runner).
@@ -10,6 +11,7 @@ on:
   pull_request:
     paths:
       - "bench/**"
+      - "crates/tandemcut-render/examples/render_memory.rs"
       - ".github/workflows/bench.yml"
   schedule:
     - cron: "17 3 * * 1"
@@ -35,7 +37,7 @@ jobs:
   memory:
     name: Peak memory while rendering
     runs-on: macos-latest
-    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 180 || 45 }}
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 240 || 60 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,7 +63,9 @@ jobs:
           restore-keys: bench-${{ runner.os }}-avcodec-${{ steps.ffmpeg.outputs.version }}-libass-${{ steps.ffmpeg.outputs.libass }}-
       # The runner is a virtual Mac: H.264 decodes in software there (#86), so its numbers
       # differ from a real Mac's. The script sees that and uses D10's 500 MB limit; on a real
-      # Mac it uses #12's 300 MB (see bench/README.md).
+      # Mac it uses #12's 300 MB (see bench/README.md). The layered project's limit is 500 MB
+      # on both, and it renders on the GPU where the runner has a Metal adapter, else on the
+      # CPU: the table's Engine column says which.
       - name: Render and measure
         env:
           MINUTES: ${{ github.event_name == 'workflow_dispatch' && inputs.minutes || (github.event_name == 'schedule' && '1 10 60' || '1 10') }}

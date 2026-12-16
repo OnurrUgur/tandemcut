@@ -121,8 +121,9 @@ impl std::fmt::Display for Engine {
 /// The engine a render of `project` at `size` (its own when `None`) takes when none is asked
 /// for, and why when that is the CPU. The GPU when this computer has a hardware GPU adapter and
 /// every frame and picture of the render fits in it; the CPU otherwise, also beside a software
-/// adapter such as lavapipe, which is no faster. The first call starts the GPU, once per
-/// process; with a GPU, it reads the size of each picture on the timeline from its file.
+/// adapter such as lavapipe, which is no faster. The first call looks for the GPU adapter, once
+/// per process, and starts no device on it; with a GPU, it reads the size of each picture on
+/// the timeline from its file.
 pub fn default_engine(
     project: &Project,
     base: &Path,
@@ -143,13 +144,45 @@ pub fn default_engine(
     }
 }
 
+/// The engine a render with no engine asked for uses in this process, and why when that is the
+/// CPU: [`default_engine`], then the CPU when the GPU's device does not start here. Starts the
+/// device, so it is for the process that renders, not one that only starts a job.
+pub fn engine_here(
+    project: &Project,
+    base: &Path,
+    size: Option<(u32, u32)>,
+) -> (Engine, Option<String>) {
+    falls_back(default_engine(project, base, size), || {
+        crate::gpu::shared().map(|_| ())
+    })
+}
+
+/// `chosen`, or the CPU with why when it is the GPU and `start` finds that its device does
+/// not start.
+fn falls_back(
+    chosen: (Engine, Option<String>),
+    start: impl FnOnce() -> Result<(), String>,
+) -> (Engine, Option<String>) {
+    match chosen {
+        (Engine::Gpu, _) => match start() {
+            Ok(()) => (Engine::Gpu, None),
+            Err(why) => (
+                Engine::Cpu,
+                Some(format!("{why}; composing the layers on the CPU")),
+            ),
+        },
+        cpu => cpu,
+    }
+}
+
 /// Why the process's GPU cannot compose `project` at `size`: there is none, or the frame or a
 /// picture on the timeline is too large for it. Checked before anything is decoded, so a long
-/// render does not fail at the first frame of a large image. A file whose size cannot be read
-/// is left to fail as it is decoded.
+/// render does not fail at the first frame of a large image, and on the adapter alone, with no
+/// device started. A file whose size cannot be read, or reads as 0 a side (a file named `.png`
+/// that is not one), is left to fail as it is decoded, with why.
 fn gpu_refuses(project: &Project, base: &Path, size: Option<(u32, u32)>) -> Option<String> {
-    let gpu = match crate::gpu::shared() {
-        Ok(gpu) => gpu,
+    let gpu = match crate::gpu::adapter() {
+        Ok(adapter) => &adapter.capacity,
         Err(why) => return Some(why),
     };
     let (width, height) = size.unwrap_or((project.settings.width, project.settings.height));
@@ -165,7 +198,7 @@ fn gpu_refuses(project: &Project, base: &Path, size: Option<(u32, u32)>) -> Opti
             let Ok(probed) = tandemcut_media::probe_cached(&shown.path) else {
                 continue;
             };
-            if let (Some(w), Some(h)) = (probed.info.width, probed.info.height)
+            if let (Some(w @ 1..), Some(h @ 1..)) = (probed.info.width, probed.info.height)
                 && let Err(why) = gpu.picture_fits(w, h)
             {
                 return Some(shown.in_file(Error::Media(why)).to_string());
@@ -582,14 +615,18 @@ impl Plan {
         let engine = match options.engine {
             Some(Engine::Cpu) => Engine::Cpu,
             Some(Engine::Gpu) => {
-                if let Some(why) = gpu_refuses(project, base, Some((width, height))) {
+                let refused = gpu_refuses(project, base, Some((width, height)))
+                    .or_else(|| crate::gpu::shared().err());
+                if let Some(why) = refused {
                     return Err(Error::Media(format!(
                         "cannot render on the GPU: {why}; use --engine cpu"
                     )));
                 }
                 Engine::Gpu
             }
-            None => default_engine(project, base, Some((width, height))).0,
+            // The device starts here, in the process that renders: an adapter whose device
+            // does not start leaves the layers to the CPU, as no adapter does.
+            None => engine_here(project, base, Some((width, height))).0,
         };
 
         // Picture clips of each video track, bottom to top: (start, end, what shows).
@@ -2704,7 +2741,7 @@ mod tests {
         if !crate::gpu::tests::has_gpu_or_skip() {
             return;
         }
-        let side = crate::gpu::shared().unwrap().max_picture_side() + 2;
+        let side = crate::gpu::adapter().unwrap().capacity.max_picture_side() + 2;
         let (Some(strip), Some(badge)) = (
             png("strip-too-wide.png", &format!("color=c=red:s={side}x2")),
             png("badge-fits.png", "color=c=yellow:s=80x40"),
@@ -2751,6 +2788,72 @@ mod tests {
             Plan::new(&p, Path::new("/"), &on_gpu).unwrap().engine,
             Engine::Gpu
         );
+    }
+
+    #[test]
+    fn a_gpu_whose_device_does_not_start_leaves_the_render_to_the_cpu_with_why() {
+        let gpu = (Engine::Gpu, None);
+        assert_eq!(falls_back(gpu.clone(), || Ok(())), (Engine::Gpu, None));
+        assert_eq!(
+            falls_back(
+                gpu,
+                || Err("the GPU M1 did not start: out of memory".into())
+            ),
+            (
+                Engine::Cpu,
+                Some(
+                    "the GPU M1 did not start: out of memory; composing the layers on the CPU"
+                        .into()
+                )
+            )
+        );
+        // A render already going to the CPU starts no device.
+        let cpu = (Engine::Cpu, Some("no GPU found".to_string()));
+        assert_eq!(
+            falls_back(cpu.clone(), || panic!("no device starts for the CPU")),
+            cpu
+        );
+    }
+
+    #[test]
+    fn a_file_named_png_that_is_not_a_picture_fails_as_it_is_decoded_on_every_engine() {
+        // Words saved as `.png` probe as a 0×0 image: not a picture too large for the GPU, but
+        // one that cannot be decoded, which each engine says the same way (#140).
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tandemcut-not-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _gone = Gone(dir.clone());
+        let fake = dir.join("not-a-picture.png");
+        std::fs::write(&fake, "these are words, not a picture\n").unwrap();
+        let p = layered(
+            "#000000",
+            &[],
+            &[("a_img", "image", &fake)],
+            &[json!([{"id": "c_1", "asset": "a_img", "start": 0.0, "duration": 1.0}])],
+        );
+        let mut engines = vec![Some(Engine::Cpu), None];
+        if crate::gpu::tests::has_gpu_or_skip() {
+            assert_eq!(gpu_refuses(&p, Path::new("/"), None), None);
+            engines.push(Some(Engine::Gpu));
+        }
+        for engine in engines {
+            let options = RenderOptions {
+                engine,
+                ..RenderOptions::new(dir.join("out.mp4"))
+            };
+            let error = render(&p, Path::new("/"), &options, |_| {})
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("not-a-picture.png: part of the picture cannot be decoded"),
+                "{engine:?}: {error}"
+            );
+        }
     }
 
     #[test]
