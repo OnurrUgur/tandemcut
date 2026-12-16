@@ -1277,7 +1277,9 @@ fn hevc_damage_is_found_by_the_picture_hash() {
             "{frames} frames: the damaged ones are left out"
         );
     } else {
-        assert_eq!(frames, 100, "FFmpeg 7.1 and later put every frame out");
+        // From 7.1 a frame that fails its hash can still come out (it did in one CI run, all
+        // 100, and not in the next, 85), so only the count's range is checked.
+        assert!((50..=100).contains(&frames), "{frames} frames");
     }
     let at = damaged
         .damaged()

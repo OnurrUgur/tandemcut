@@ -224,7 +224,7 @@ impl VideoDecoder {
         // hash some encoders write after each frame (x265 `--hash`): with `crccheck` it compares
         // the hash, and with `explode` a frame that fails comes out as an error, so it is noted as
         // damage. Before FFmpeg 7.1 the frame is also left out, so the frame before it shows; from
-        // 7.1 the error comes from receiving a frame and the failed one still comes out later,
+        // 7.1 the error comes from receiving a frame and the failed one may still come out later,
         // as FFmpeg concealed it. A file without the hash (most cameras, iPhone too) still
         // decodes as before, its damage unreported.
         let id = stream.parameters().id();

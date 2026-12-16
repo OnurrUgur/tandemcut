@@ -72,12 +72,12 @@ pub fn avcodec_version() -> (u32, u32, u32) {
     (v >> 16, (v >> 8) & 0xff, v & 0xff)
 }
 
-/// The first libavcodec whose HEVC decoder puts out a frame that failed its decoded picture hash
-/// (FFmpeg 7.1's). Its error now comes from receiving a frame, after the frame went into the
-/// picture buffer, so the frame still comes out later (#131, D21).
+/// The first libavcodec whose HEVC decoder can put out a frame that failed its decoded picture
+/// hash (FFmpeg 7.1's). Its error now comes from receiving a frame, after the frame went into the
+/// picture buffer, so the frame may still come out later (#131, D21).
 pub const HEVC_SHOWS_FAILED_HASH_SINCE: (u32, u32) = (61, 19);
 
-/// Whether the linked HEVC decoder leaves a frame that fails its hash out
+/// Whether the linked HEVC decoder always leaves a frame that fails its hash out
 /// ([`HEVC_SHOWS_FAILED_HASH_SINCE`]).
 pub fn hevc_leaves_failed_hash_out() -> bool {
     let (major, minor, _) = avcodec_version();
