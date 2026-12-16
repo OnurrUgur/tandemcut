@@ -1112,8 +1112,9 @@ async fn a_picture_of_a_logged_project_with_a_hand_edit_says_so_and_logs_nothing
     );
 }
 
-/// `media/clip.mp4` (one second of video with sound) and `media/still.png` in `dir`, made with
-/// the `ffmpeg` command; `false` when it is not installed.
+/// `media/clip.mp4` (one second of video with sound), `media/still.png` and `media/tone.wav`
+/// (two seconds of sound) in `dir`, made with the `ffmpeg` command; `false` when it is not
+/// installed.
 fn media(dir: &Path) -> bool {
     let ffmpeg = |args: &[&str]| {
         std::process::Command::new("ffmpeg")
@@ -1151,6 +1152,7 @@ fn media(dir: &Path) -> bool {
             "1",
             "media/still.png",
         ][..],
+        &["-f", "lavfi", "-i", "sine=duration=2", "media/tone.wav"][..],
     ] {
         let out = ffmpeg(args).unwrap();
         assert!(
@@ -1268,6 +1270,81 @@ async fn adds_media_as_assets_and_clips_in_one_change() {
         ])
     );
     ok(&client, "undo", json!({})).await;
+
+    // Onto a track that has a clip, the new one follows it; on an audio track, audio says how
+    // long it is; a font has no length.
+    ok(
+        &client,
+        "add_media",
+        json!({"files": ["media/clip.mp4"], "track": "t_1"}),
+    )
+    .await;
+    let after = ok(
+        &client,
+        "add_media",
+        json!({"files": ["media/clip.mp4"], "track": "t_1"}),
+    )
+    .await;
+    let entry = &after["added"][0];
+    assert_eq!(
+        (entry["start"].as_f64(), entry["end"].as_f64()),
+        (Some(length), Some(2.0 * length))
+    );
+    ok(&client, "add_track", json!({"track": {"kind": "audio"}})).await;
+    let sound = call(
+        &client,
+        "add_media",
+        json!({"files": ["media/tone.wav"], "track": "t_2"}),
+    )
+    .await;
+    let entry = &data(&sound)["added"][0];
+    let tone = entry["length"].as_f64().unwrap();
+    assert!((tone - 2.0).abs() < 0.01, "{tone}");
+    assert_eq!(entry["kind"], "audio");
+    assert_eq!(
+        text(&sound).lines().nth(1),
+        Some(
+            format!(
+                "{} 0:00.000–{} {} ({} long)",
+                entry["clip"].as_str().unwrap(),
+                at(tone),
+                entry["asset"].as_str().unwrap(),
+                at(tone)
+            )
+            .as_str()
+        ),
+        "{}",
+        text(&sound)
+    );
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf"),
+        scratch.path("media/DejaVuSans.ttf"),
+    )
+    .unwrap();
+    let font = call(
+        &client,
+        "add_media",
+        json!({"files": ["media/DejaVuSans.ttf"]}),
+    )
+    .await;
+    assert_ne!(font.is_error, Some(true), "{}", text(&font));
+    let entry = &data(&font)["added"][0];
+    assert_eq!(entry["length"], Value::Null, "{entry}");
+    assert_eq!(
+        text(&font).lines().nth(1),
+        Some(
+            format!(
+                "{} has no length (a font)",
+                entry["asset"].as_str().unwrap()
+            )
+            .as_str()
+        ),
+        "{}",
+        text(&font)
+    );
+    for _ in 0..5 {
+        ok(&client, "undo", json!({})).await;
+    }
 
     for (args, code, words) in [
         (
