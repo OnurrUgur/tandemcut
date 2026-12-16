@@ -1387,7 +1387,7 @@ fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>
     let base = Args(args.clone()).base()?;
     args.remove("base");
     if name == "set_settings"
-        && let Some(preset) = args.remove("preset")
+        && let Some(preset) = args.remove("preset").filter(|v| !v.is_null())
     {
         // A size by name, as `new_project` and `tandemcut settings --preset` take it (#149).
         if args.contains_key("width") || args.contains_key("height") {

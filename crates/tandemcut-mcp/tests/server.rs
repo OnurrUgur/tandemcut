@@ -2105,6 +2105,17 @@ async fn set_settings_takes_a_size_by_preset_name() {
     )
     .await;
     assert_eq!(size(&scratch), (1080, 1080));
+    let fps = || {
+        let file = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+        let project: Value = serde_json::from_str(&file).unwrap();
+        project["settings"]["fps"].as_f64()
+    };
+    assert_eq!(fps(), Some(25.0));
+
+    // A null preset is no preset: the other settings still change, and the size stays.
+    ok(&client, "set_settings", json!({"preset": null, "fps": 30})).await;
+    assert_eq!(fps(), Some(30.0));
+    assert_eq!(size(&scratch), (1080, 1080));
 
     let file = || std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
     let before = file();

@@ -2027,3 +2027,23 @@ fn describe_record(r: &Record) -> String {
     }
     format!("{} at rev {}: {} {}", r.by, r.rev, r.op, shown(&r.args))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--preset` takes the same names as `new_project` and `set_settings`, and each maps to the
+    /// preset of that name (#158).
+    #[test]
+    fn the_size_preset_names_match_the_core_names() {
+        let names: Vec<String> = PresetArg::value_variants()
+            .iter()
+            .map(|v| v.to_possible_value().unwrap().get_name().to_string())
+            .collect();
+        assert_eq!(names, Preset::NAMES);
+        for arg in PresetArg::value_variants() {
+            let name = arg.to_possible_value().unwrap().get_name().to_string();
+            assert_eq!(Preset::from_name(&name), Some(Preset::from(*arg)), "{name}");
+        }
+    }
+}
