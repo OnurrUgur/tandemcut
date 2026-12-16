@@ -158,7 +158,7 @@ Every media file the project uses, listed once.
 | Field | Required | Meaning |
 |---|---|---|
 | `id` | yes | Unique ID, referenced by clips. |
-| `kind` | yes | `video`, `audio`, `image`, `font` |
+| `kind` | yes | `video`, `audio`, `image`, `font`. An `image` shows its file's first frame for the whole clip: an animated GIF given as `image` is still; give it as `video` to play it. |
 | `path` | yes | Relative to the project file. Absolute paths are allowed but make projects non-portable. |
 
 Probe data (duration, size, codecs) is not stored here; tools read it from the file and cache it outside the project.

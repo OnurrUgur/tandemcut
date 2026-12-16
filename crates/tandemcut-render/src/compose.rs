@@ -922,8 +922,9 @@ impl Compositor {
     }
 
     /// Makes each image in `layers` ready once, and again only after a frame without it. The same
-    /// pixels are made ready once, however many layers show them: the same image on two tracks
-    /// comes decoded twice. Those of the last frame that are not shown now are let go.
+    /// pixels are made ready once, however many layers show them: a render shows one decoded
+    /// copy of a file on two tracks (#137), but a still decodes it for each track, and two files
+    /// can hold the same pixels. Those of the last frame that are not shown now are let go.
     fn prepare(&mut self, layers: &[Layer<'_>]) {
         let mut last = std::mem::take(&mut self.images);
         let mut images: Vec<Prepared> = Vec::new();
