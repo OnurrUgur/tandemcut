@@ -272,7 +272,7 @@ fn every_tool_on_the_page_is_listed() {
                 || values.contains(word)
                 || PROGRAMS.contains(&word.as_str()),
             "docs/mcp-setup.md names `{word}`, which is no tool, no value a tool takes and no \
-             program it knows"
+             program it knows; for a program, add it to PROGRAMS in this test"
         );
     }
     assert!(
@@ -550,26 +550,33 @@ fn crate_sources() -> String {
     code
 }
 
-/// `source` without the items marked `#[cfg(test)]`: each runs to the `;` or `,` that ends it
-/// (a field), or to the `}` that closes its first `{`, past braces inside comments, strings and
-/// character literals.
+/// `source` without the items marked `#[cfg(test)]` on a line of its own (the marker inside a
+/// comment or a string is not one). Each item runs to the `;` that ends it, to the `,` that ends
+/// it as a field or variant, or to the `}` that closes its first `{`, past brackets inside
+/// comments, strings and character literals.
 fn without_tests(source: &str) -> String {
     const MARK: &str = "#[cfg(test)]";
     let mut kept = String::new();
-    let mut rest = source;
-    while let Some(at) = rest.find(MARK) {
-        kept.push_str(&rest[..at]);
-        let item = &rest[at + MARK.len()..];
-        rest = &item[item_end(item)..];
+    let mut at = 0;
+    while at < source.len() {
+        let line_end = source[at..].find('\n').map_or(source.len(), |n| at + n + 1);
+        if source[at..line_end].trim() == MARK {
+            at = line_end + item_end(&source[line_end..]);
+        } else {
+            kept.push_str(&source[at..line_end]);
+            at = line_end;
+        }
     }
-    kept.push_str(rest);
     kept
 }
 
-/// Where the item that starts `text` ends.
+/// Where the item that starts `text` ends. `()`, `[]` and `{}` all count for depth, so the commas
+/// of a parameter list or a tuple never end it, and outside them so do `<>` (except in `->` and
+/// `=>`), so neither do the commas of `HashMap<K, V>`.
 fn item_end(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
+    let mut angles = 0usize;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -579,16 +586,22 @@ fn item_end(text: &str) -> usize {
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 i = text[i..].find("*/").map_or(bytes.len(), |n| i + n + 1);
             }
-            b';' | b',' if depth == 0 => return i + 1,
-            // The end of the struct or list whose last member the item was.
-            b'}' if depth == 0 => return i,
-            b'{' => depth += 1,
+            b';' if depth == 0 => return i + 1,
+            b',' if depth == 0 && angles == 0 => return i + 1,
+            b'<' if depth == 0 => angles += 1,
+            b'>' if depth == 0 && i > 0 && !matches!(bytes[i - 1], b'-' | b'=') => {
+                angles = angles.saturating_sub(1);
+            }
+            // The end of the struct, list or call whose last member the item was.
+            b'}' | b')' | b']' if depth == 0 => return i,
+            b'{' | b'(' | b'[' => depth += 1,
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
                     return i + 1;
                 }
             }
+            b')' | b']' => depth -= 1,
             b'"' => {
                 // A raw string `r#"…"#` ends at `"` and as many `#` as it opened with.
                 let hashes = text[..i].len() - text[..i].trim_end_matches('#').len();
@@ -624,8 +637,20 @@ fn without_tests_drops_test_items_only() {
                   r#\"}\"#; \"\\\"}\"; } // }\n/* } */ }\nfn d() {}\n#[cfg(test)]\nuse e;\nfn f() {}\nstruct G {\n    h: u8,\n    #[cfg(test)]\n    i: u8,\n}\n";
     assert_eq!(
         without_tests(source),
-        "fn a() { \"A\" }\n\nfn d() {}\n\nfn f() {}\nstruct G {\n    h: u8,\n    \n}\n"
+        "fn a() { \"A\" }\n\nfn d() {}\n\nfn f() {}\nstruct G {\n    h: u8,\n\n}\n"
     );
+
+    // The commas of a parameter list or of `HashMap<K, V>` do not end the item (#173).
+    let source = "#[cfg(test)]\nfn helper(a: u8, b: u8) -> Vec<(u8, u8)> { vec![(a, b)]; \"LEAKED\" }\n\
+                  fn kept() {}\nstruct H {\n    #[cfg(test)]\n    j: HashMap<u8, u8>,\n    k: u8,\n}\n";
+    assert_eq!(
+        without_tests(source),
+        "\nfn kept() {}\nstruct H {\n\n    k: u8,\n}\n"
+    );
+    // The marker counts only on a line of its own, not in a comment or a string.
+    let source = "/// Unlike `#[cfg(test)]` items, this one ships.\nfn shipped() { \"KEPT\" }\n\
+                  const S: &str = \"#[cfg(test)]\";\nfn after() { \"ALSO\" }\n";
+    assert_eq!(without_tests(source), source);
 }
 
 #[test]

@@ -1375,7 +1375,7 @@ impl State {
             if last_session != Some(&change.session) {
                 lines.push(match &change.session {
                     Some(id) => format!("Session {id}:"),
-                    None => "No session:".to_owned(),
+                    None => "No session (undo by rev):".to_owned(),
                 });
                 last_session = Some(&change.session);
             }
