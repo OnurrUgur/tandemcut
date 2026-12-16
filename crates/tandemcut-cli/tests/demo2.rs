@@ -335,10 +335,24 @@ fn demo_2_plays_end_to_end_over_mcp() {
         "add_track",
         json!({"track": {"id": "t_music", "kind": "audio"}}),
     );
-    mcp.ok(
+    let added = mcp.ok(
         "add_media",
         json!({"files": ["media/demo-clip-1.mp4", "media/demo-clip-2.mp4",
                          "media/demo-clip-3.mp4"], "track": "t_main"}),
+    );
+    // The reply already says how long each clip is (#151): the cut can be planned from it.
+    let lengths: Vec<f64> = added["structuredContent"]["added"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["length"].as_f64())
+        .collect();
+    assert_eq!(lengths.len(), 3, "{added}");
+    assert!(lengths.iter().all(|l| (l - 18.0).abs() < 0.1), "{added}");
+    assert!(
+        text(&added).contains("c_1 0:00.000–0:18."),
+        "{}",
+        text(&added)
     );
     mcp.ok(
         "add_media",

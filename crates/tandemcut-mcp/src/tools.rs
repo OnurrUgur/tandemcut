@@ -345,7 +345,8 @@ pub fn all() -> Vec<Tool> {
             "Add media files to the project: probes each file and lists it as an asset (video, \
              audio, image or font, found from the file), and with track also puts each on that \
              track as a clip covering the whole file, one after another; images get 5 seconds. \
-             One change, one undo step. Files must be inside the folder the server runs in. \
+             The reply gives each clip's place and length, or each asset's length without a track \
+             (`added` holds the numbers). One change, one undo step. Files must be inside the folder the server runs in. \
              Example: {\"files\": [\"media/talk.mp4\"], \"track\": \"t_main\"}",
             Schema::new()
                 .prop(

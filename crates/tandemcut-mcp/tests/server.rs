@@ -1209,11 +1209,65 @@ async fn adds_media_as_assets_and_clips_in_one_change() {
     assert_eq!(clips[1]["start"], clips[0]["out"]);
     assert_eq!(clips[1]["duration"], 5.0);
 
+    // The reply says where each clip went and how long it is, as `summary` writes it, so the
+    // agent can plan a cut without reading the project again (#151).
+    let at = |s: f64| tandemcut_core::time::format_time(s);
+    assert_eq!(
+        text(&added).lines().skip(1).take(2).collect::<Vec<_>>(),
+        [
+            format!("c_1 0:00.000–{} a_clip ({} long)", at(length), at(length)),
+            format!(
+                "c_2 {}–{} a_still (an image, 5 s)",
+                at(length),
+                at(length + 5.0)
+            ),
+        ],
+        "{}",
+        text(&added)
+    );
+    assert_eq!(
+        data(&added)["added"],
+        json!([
+            {"asset": "a_clip", "kind": "video", "length": length, "clip": "c_1",
+             "start": 0.0, "end": length},
+            {"asset": "a_still", "kind": "image", "length": 5.0, "clip": "c_2",
+             "start": length, "end": length + 5.0},
+        ])
+    );
+
     // One undo step takes all of it back.
     ok(&client, "undo", json!({})).await;
     let project: Value =
         serde_json::from_str(&text(&call(&client, "get_project", json!({})).await)).unwrap();
     assert_eq!(project["assets"], json!([]));
+
+    // Without a track, each asset still says how long it is.
+    let alone = call(
+        &client,
+        "add_media",
+        json!({"files": ["media/clip.mp4", "media/still.png"]}),
+    )
+    .await;
+    assert_ne!(alone.is_error, Some(true), "{}", text(&alone));
+    let ids = data(&alone)["assets"].clone();
+    let (clip, still) = (ids[0].as_str().unwrap(), ids[1].as_str().unwrap());
+    assert_eq!(
+        text(&alone).lines().skip(1).take(2).collect::<Vec<_>>(),
+        [
+            format!("{clip} {} long", at(length)),
+            format!("{still} is an image: 5 s as a clip"),
+        ],
+        "{}",
+        text(&alone)
+    );
+    assert_eq!(
+        data(&alone)["added"],
+        json!([
+            {"asset": clip, "kind": "video", "length": length},
+            {"asset": still, "kind": "image", "length": 5.0},
+        ])
+    );
+    ok(&client, "undo", json!({})).await;
 
     for (args, code, words) in [
         (
