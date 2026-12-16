@@ -952,6 +952,15 @@ impl AudioBlock {
 /// that the next frame takes back: only an offset that persists moves the sound (#154).
 const AUDIO_GAP: f64 = 0.01;
 
+/// A last frame that overlaps the one before it by at most this keeps its sound, as the end of
+/// a file from some AAC encoders needs (#154); a longer overlap is dropped as anywhere else.
+const LAST_FRAME_OVERLAP: f64 = 0.025;
+
+/// A seek starts decoding at least this far before the time asked, and at least two frames
+/// before it, so the frame at that time is placed after the one before it, as when reading
+/// from the start: a frame the timestamps put out of line is resynced or not the same way (#154).
+const SEEK_LEAD: f64 = 0.1;
+
 /// Length of the fades around a resync, in milliseconds: before and after the silence for a
 /// gap, and across the join where an overlap was dropped, so neither clicks (#154).
 const RESYNC_FADE_MS: u32 = 3;
@@ -976,7 +985,7 @@ struct CrossFade {
 }
 
 /// How a decoded frame is placed in the sound.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
     /// At its timestamp, which is within jitter of where the sound has got to.
     AtStamp,
@@ -1092,7 +1101,13 @@ impl AudioDecoder {
     pub fn seek(&mut self, t: f64) -> Result<(), Error> {
         let t = t.max(0.0);
         self.seek_to = Some(t);
-        self.seek_file(t, 0.0)
+        let rate = self.decoder.rate();
+        let frame = if rate > 0 {
+            f64::from(self.decoder.frame_size()) / f64::from(rate)
+        } else {
+            0.0
+        };
+        self.seek_file(t, SEEK_LEAD.max(2.0 * frame))
     }
 
     /// Test hook: the next seek that searches the file lands about 50 ms after its target, as a
@@ -1167,15 +1182,10 @@ impl AudioDecoder {
                 Err(ffmpeg::Error::Eof) => {
                     if let Some((frame, start)) = self.held.take() {
                         // Nothing follows to show the offset persists. A gap still gets its
-                        // silence; an overlap at the very end (the last frame of some AAC
-                        // encoders) keeps its sound.
+                        // silence; a short overlap at the very end (the last frame of some AAC
+                        // encoders) keeps its sound, a longer one is dropped.
                         let end = self.frame_end.unwrap_or(start);
-                        let place = if start > end {
-                            Place::Resync
-                        } else {
-                            Place::Continuing
-                        };
-                        self.place(frame, start, place)?;
+                        self.place(frame, start, last_place(start, end))?;
                     } else if !self.flushed && self.resampler.is_some() {
                         self.flushed = true;
                         self.flush_resampler()?;
@@ -1420,17 +1430,25 @@ impl AudioDecoder {
         let count = out.samples();
         let drop = self.skip.min(count);
         self.skip -= drop;
-        let mut samples: Vec<f32> = if self.mono {
-            out.plane::<f32>(0)[drop..count]
-                .iter()
-                .flat_map(|&s| [s, s])
-                .collect()
+        // The new sound goes after what the last frame kept back, in one buffer: the frame is
+        // copied once.
+        let kept_back = self.tail.len();
+        let mut all = Vec::with_capacity(kept_back + (count - drop) * 2);
+        all.append(&mut self.tail);
+        if self.mono {
+            all.extend(
+                out.plane::<f32>(0)[drop..count]
+                    .iter()
+                    .flat_map(|&s| [s, s]),
+            );
         } else {
-            out.plane::<(f32, f32)>(0)[drop..count]
-                .iter()
-                .flat_map(|&(l, r)| [l, r])
-                .collect()
-        };
+            all.extend(
+                out.plane::<(f32, f32)>(0)[drop..count]
+                    .iter()
+                    .flat_map(|&(l, r)| [l, r]),
+            );
+        }
+        let samples = &mut all[kept_back..];
         let fade = self.fade_frames();
         if let Some(passed) = self.fade_in.as_mut() {
             *passed += drop;
@@ -1465,12 +1483,13 @@ impl AudioDecoder {
                 self.cross = None;
             }
         }
-        self.tail.extend_from_slice(&samples);
         let keep = fade * 2;
-        if self.tail.len() > keep {
-            let rest = self.tail.split_off(self.tail.len() - keep);
-            let ready = std::mem::replace(&mut self.tail, rest);
-            self.pending.push_back(Pending::Samples(ready));
+        if all.len() > keep {
+            self.tail = all[all.len() - keep..].to_vec();
+            all.truncate(all.len() - keep);
+            self.pending.push_back(Pending::Samples(all));
+        } else {
+            self.tail = all;
         }
     }
 
@@ -1481,6 +1500,17 @@ impl AudioDecoder {
         } else {
             ffmpeg::ChannelLayout::STEREO
         }
+    }
+}
+
+/// Where a held frame goes when it is the last one, at `start`, after sound up to `end`: a gap
+/// gets its silence, an overlap up to [`LAST_FRAME_OVERLAP`] keeps its sound, a longer one is
+/// dropped.
+fn last_place(start: f64, end: f64) -> Place {
+    if start > end || end - start > LAST_FRAME_OVERLAP {
+        Place::Resync
+    } else {
+        Place::Continuing
     }
 }
 
@@ -1503,5 +1533,23 @@ mod tests {
         assert_eq!(rotate(p, 3, 2, 1, 270), (b"daebfc".to_vec(), 2, 3));
         // Two bytes per element stay together.
         assert_eq!(rotate(b"aAbB", 2, 1, 2, 90), (b"bBaA".to_vec(), 1, 2));
+    }
+
+    /// FFmpeg keeps timestamps in order when it writes a file, so the fixtures cannot hold a
+    /// last frame stamped far too early; the rule is checked here instead (#154).
+    #[test]
+    fn a_last_frame_keeps_a_short_overlap_only() {
+        assert_eq!(
+            last_place(8.0, 8.012),
+            Place::Continuing,
+            "12 ms, as AAC ends"
+        );
+        assert_eq!(
+            last_place(8.0, 8.024),
+            Place::Continuing,
+            "just under the limit"
+        );
+        assert_eq!(last_place(7.0, 8.0), Place::Resync, "1 s early");
+        assert_eq!(last_place(8.03, 8.0), Place::Resync, "a gap");
     }
 }

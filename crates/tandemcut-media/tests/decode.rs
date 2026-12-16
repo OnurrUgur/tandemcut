@@ -869,15 +869,17 @@ fn click(steady: &[f32]) -> f32 {
     steps[steps.len() / 1000] * 1.25
 }
 
-/// Runs of exact silence of 1 ms or more in the sound, away from its ends.
+/// Runs of silence of 1 ms or more in the sound, after its first two AAC frames (where the
+/// chirp's encoding comes in quiet). Near silence counts too: an encoder's padding is a few
+/// ten-thousandths, not exact zeros.
 fn silent_runs(left: &[f32]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut from = None;
     for (i, &s) in left.iter().enumerate() {
-        match (s == 0.0, from) {
+        match (s.abs() < 1e-3, from) {
             (true, None) => from = Some(i),
             (false, Some(f)) => {
-                if i - f >= 48 && f > 0 {
+                if i - f >= 48 && f >= 2048 {
                     runs.push((f, i));
                 }
                 from = None;
@@ -1011,25 +1013,54 @@ fn a_last_frame_stamped_early_keeps_its_sound() {
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max);
     assert!(off < 0.01, "the last frame differs by up to {off}");
+    // A seek onto the last frame or just before it ends where reading from the start does.
+    let mut decoder = AudioDecoder::open(&dir.join("chirp-end.ts"), 48_000).unwrap();
+    for t in [7.97, 7.99, 7.995] {
+        decoder.seek(t).unwrap();
+        let (start, samples) = decode_all(&mut decoder);
+        assert_eq!(start, t);
+        let at = (t * 48_000.0).round() as usize;
+        assert_eq!(
+            samples.len(),
+            end.len() - at * 2,
+            "the sound after a seek to {t} s runs to the end"
+        );
+        let off = samples
+            .iter()
+            .zip(&end[at * 2..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(off < 0.01, "a seek to {t} s differs by up to {off}");
+    }
 }
 
 /// Where FFmpeg's concat demuxer joins two MP4 files, the encoder delay makes the second
-/// overlap the first; dropping it must not click (#154).
+/// overlap the first; dropping it must not click, though the second starts at full level
+/// (#154). The first file's padding still plays as a short near silence before the join: a
+/// cost D20 names.
 #[test]
 fn a_concat_join_does_not_click() {
     let Some(dir) = fixtures() else { return };
     let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
-    let (_, joined) =
-        decode_all(&mut AudioDecoder::open(&dir.join("chirp-joined.mp4"), 48_000).unwrap());
-    let joined = left(&joined);
-    // From 100 ms before the join to 150 ms after it.
-    let join = &joined[(3.9 * 48_000.0) as usize..(4.15 * 48_000.0) as usize];
-    let (largest, limit) = (steps(join)[0], click(&steady));
-    assert!(
-        largest <= limit,
-        "a step of {largest} at the join, more than {limit}"
-    );
-    assert_eq!(silent_runs(&joined), [], "silent runs");
+    for rate in [48_000, 44_100] {
+        let (_, joined) =
+            decode_all(&mut AudioDecoder::open(&dir.join("chirp-joined.mp4"), rate).unwrap());
+        let joined = left(&joined);
+        let at = |t: f64| (t * f64::from(rate)) as usize;
+        // From 100 ms before the join to 150 ms after it.
+        let join = &joined[at(3.9)..at(4.15)];
+        let (largest, limit) = (steps(join)[0], click(&steady));
+        assert!(
+            largest <= limit,
+            "a step of {largest} at the join at {rate} Hz, more than {limit}"
+        );
+        let runs = silent_runs(&joined);
+        assert!(
+            runs.iter()
+                .all(|&(from, to)| from >= at(3.9) && to <= at(4.15) && to - from <= at(0.012)),
+            "silence at {rate} Hz other than the padding before the join: {runs:?}"
+        );
+    }
 }
 
 /// When FFmpeg trims the encoder delay off the first frame, as in an MP3 that LAME made, the

@@ -55,8 +55,9 @@
 #   chirp-end.ts       chirp-jitter.ts with only its last AAC packet (the 376th) stamped 12 ms
 #                      early, as some encoders leave the last frame of a file
 #   chirp-joined.mp4   two MP4 files of AAC stereo 48 kHz joined with FFmpeg's concat demuxer:
-#                      4 s of the chirp, then 4 s more going on with it from 4 s. The join
-#                      overlaps by the encoder delay, about 40 ms
+#                      4 s of the chirp, then 4 s of a 440 Hz cosine, so the second starts at full
+#                      level and a cut at the join would show. The join overlaps by the encoder
+#                      delay, about 40 ms, and the first file's padding is near silence
 #   sine.mp3           MP3 stereo 48 kHz, 4 s of a 440 Hz cosine, so it starts at full level, from
 #                      LAME, whose encoder delay FFmpeg trims off the first frame
 #   index-long-gop.mp4  H.264 High 128x96 at a 10 fps clock, with B-frames and one keyframe only,
@@ -179,7 +180,7 @@ ff -i "$OUT/chirp-jitter.m4a" -map 0 -c copy \
 rm "$OUT/chirp-jitter.m4a"
 ff -f lavfi -i "aevalsrc=0.3*sin(2*PI*(200*t+150*t*t)):s=48000:d=4" -ac 2 -c:a aac -b:a 192k \
     "$OUT/chirp-join-1.mp4"
-ff -f lavfi -i "aevalsrc=0.3*sin(2*PI*(200*(t+4)+150*(t+4)*(t+4))):s=48000:d=4" -ac 2 \
+ff -f lavfi -i "aevalsrc=0.3*cos(2*PI*440*t):s=48000:d=4" -ac 2 \
     -c:a aac -b:a 192k "$OUT/chirp-join-2.mp4"
 printf "file '%s'\nfile '%s'\n" "$OUT/chirp-join-1.mp4" "$OUT/chirp-join-2.mp4" > "$OUT/chirp-join.txt"
 ff -f concat -safe 0 -i "$OUT/chirp-join.txt" -c copy "$OUT/chirp-joined.mp4"
