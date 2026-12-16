@@ -73,6 +73,7 @@ pub enum RenderCmd {
     )]
     Status {
         /// The job ID that `render --detach` printed. Default: the newest job.
+        #[arg(value_name = "JOB")]
         id: Option<String>,
         /// Print the job's record as JSON.
         #[arg(long)]
@@ -88,6 +89,7 @@ pub enum RenderCmd {
     )]
     Cancel {
         /// The job ID that `render --detach` printed.
+        #[arg(value_name = "JOB")]
         id: String,
         /// Print the job's record as JSON.
         #[arg(long)]
