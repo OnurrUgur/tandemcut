@@ -947,7 +947,8 @@ impl AudioBlock {
 }
 
 /// A jump forward in the audio's timestamps longer than this is a gap in the sound, filled with
-/// silence: a recording that was paused, or files joined (#94). Shorter ones are timing jitter.
+/// silence: a recording that was paused, or files joined (#94). A jump back longer than this
+/// drops the overlap. Shorter ones are timing jitter and are left alone.
 const AUDIO_GAP: f64 = 0.01;
 
 /// Sample frames of silence in one block, at most: a gap can last hours.
@@ -1010,9 +1011,11 @@ impl AudioDecoder {
             .ok_or_else(|| Error::NoAudio(path.display().to_string()))?;
         let index = stream.index();
         let time_base = f64::from(stream.time_base());
-        let decoder = ffmpeg::codec::Context::from_parameters(stream.parameters())?
-            .decoder()
-            .audio()?;
+        let mut decoder = ffmpeg::codec::Context::from_parameters(stream.parameters())?.decoder();
+        // With the packets' time base, FFmpeg moves a frame's timestamp when it trims the
+        // encoder delay off it (MP3, an MP4 cut mid-stream), so the trim is not read as a gap.
+        decoder.set_packet_time_base(stream.time_base());
+        let decoder = decoder.audio()?;
         crate::demux::only(&mut input, index);
         let origin = origin(&input);
         Ok(AudioDecoder {
@@ -1185,6 +1188,13 @@ impl AudioDecoder {
             if gap > skipped {
                 self.pending.push_back(Pending::Silence(gap - skipped));
             }
+        } else if let Some(end) = self.frame_end
+            && start < end - AUDIO_GAP
+        {
+            // A frame that starts before the last one ended: its overlap is dropped, so the
+            // sound stays at its timestamps. A late frame after jitter got silence before it,
+            // and the next frame, on time again, gives that time back here.
+            self.skip += ((end - start) * f64::from(self.rate)).round() as usize;
         }
         self.frame_end = Some(start + frame.samples() as f64 / f64::from(frame.rate().max(1)));
         if frame.channel_layout().is_empty() {

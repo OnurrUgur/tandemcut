@@ -45,6 +45,11 @@
 #                      them: 4 s of chirp.ts's picture and sound, then a jump in the timestamps, then
 #                      4 s more whose sound goes on with the chirp from 4 s, starting at about
 #                      99.93 s. Nothing in the file covers the time between
+#   chirp-jitter.ts    chirp.ts's 8 s of sound alone, made the same way, with every 20th AAC packet
+#                      stamped 15 ms late, as timing jitter leaves a file: the sound itself does
+#                      not move
+#   sine.mp3           MP3 stereo 48 kHz, 4 s of a 440 Hz cosine, so it starts at full level, from
+#                      LAME, whose encoder delay FFmpeg trims off the first frame
 #   index-long-gop.mp4  H.264 High 128x96 at a 10 fps clock, with B-frames and one keyframe only,
 #                      luma 16 + 2 × the frame's index as in index.mp4, frames 30 to 39 dropped.
 #                      The video starts at 0.5 s; AAC stereo 48 kHz audio from 0 to 9 s. A long GOP,
@@ -138,6 +143,14 @@ ff -f lavfi -i "testsrc2=size=320x240:rate=30:duration=4" \
     -shortest -output_ts_offset 100 -f mpegts "$OUT/chirp-gap-2.ts"
 cat "$OUT/chirp-gap-1.ts" "$OUT/chirp-gap-2.ts" > "$OUT/chirp-gap.ts"
 rm "$OUT/chirp-gap-1.ts" "$OUT/chirp-gap-2.ts"
+ff -f lavfi -i "aevalsrc=0.3*sin(2*PI*(200*t+150*t*t)):s=48000:d=8" -ac 2 -c:a aac -b:a 192k \
+    "$OUT/chirp-jitter.m4a"
+ff -i "$OUT/chirp-jitter.m4a" -map 0 -c copy \
+    -bsf:a "setts=ts=TS+if(eq(mod(N\\,20)\\,10)\\,720\\,0)" -pes_payload_size 0 \
+    -f mpegts "$OUT/chirp-jitter.ts"
+rm "$OUT/chirp-jitter.m4a"
+ff -f lavfi -i "aevalsrc=0.25*cos(2*PI*440*t):s=48000:d=4" -ac 2 -c:a libmp3lame -b:a 128k \
+    "$OUT/sine.mp3"
 ff -itsoffset 0.5 -f lavfi \
     -i "color=c=gray:s=128x96:r=10:d=8,format=yuv420p,geq=lum='16+2*N':cb=128:cr=128,select='not(between(n,30,39))'" \
     -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=9" \

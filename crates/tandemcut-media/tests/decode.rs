@@ -823,6 +823,50 @@ fn an_audio_seek_around_a_timestamp_gap_that_lands_late_steps_back() {
     seeks_around_a_gap(true);
 }
 
+/// Jitter in the timestamps leaves the sound where it is: a frame stamped 15 ms late gets 15 ms
+/// of silence before it, and the next frame, on time again, gives the time back (#94).
+#[test]
+fn timestamp_jitter_does_not_make_the_sound_drift() {
+    let Some(dir) = fixtures() else { return };
+    let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
+    let mut decoder = AudioDecoder::open(&dir.join("chirp-jitter.ts"), 48_000).unwrap();
+    let (start, jittered) = decode_all(&mut decoder);
+    assert_eq!(start, 0.0);
+    let (frames, expected) = (jittered.len() / 2, steady.len() / 2);
+    assert!(
+        (frames as i64 - expected as i64).abs() <= 1024,
+        "{frames} sample frames, not about {expected}"
+    );
+    // Away from the late packets (every 20th from the 11th), up to the end, after 17 of them,
+    // the sound is still where chirp.ts has it.
+    for packet in [82, 182, 342] {
+        let at = packet * 1024;
+        let t = at as f64 / 48_000.0;
+        let (lag, error) = alignment(&jittered[at * 2..], &steady, at);
+        assert!(
+            lag.abs() <= 1 && error < 0.01,
+            "at {t} s the sound is {lag} samples off (error {error})"
+        );
+    }
+}
+
+/// When FFmpeg trims the encoder delay off the first frame, as in an MP3 that LAME made, the
+/// trim is not taken for a gap: the sound starts at once, with no silence before it.
+#[test]
+fn a_trimmed_first_frame_starts_with_sound() {
+    let Some(dir) = fixtures() else { return };
+    let mut decoder = AudioDecoder::open(&dir.join("sine.mp3"), 48_000).unwrap();
+    let (start, samples) = decode_all(&mut decoder);
+    assert_eq!(start, 0.0);
+    let silent = samples.chunks(2).position(|lr| lr[0] != 0.0);
+    assert_eq!(silent, Some(0), "the first sounding sample");
+    let frames = samples.len() / 2;
+    assert!(
+        (frames as i64 - 4 * 48_000).abs() <= 1152,
+        "{frames} sample frames"
+    );
+}
+
 /// Resident memory of this process in kilobytes, as `ps` reports it on macOS and Linux.
 fn rss_kb() -> u64 {
     let out = Command::new("ps")
