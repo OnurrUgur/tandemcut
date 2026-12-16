@@ -1,0 +1,2 @@
+$.tracks[1].clips[0].style.size: size must be at most 4 times the output height (7680 px), got 7681
+$.tracks[2].style.size: size must be at most 4 times the output height (7680 px), got 10000000

@@ -166,7 +166,7 @@ enum Command {
     },
     /// Change the output size, frame rate or background color.
     #[command(
-        after_help = "Examples:\n  tandemcut settings --preset horizontal\n  tandemcut settings --fps 25 --background \"#101010\"\n\nChanging the size keeps video and image clips on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it, and a caption or title line wider than the frame wraps. A size in pixels (--size, subs style) stays as set, so check a frame after the change."
+        after_help = "Examples:\n  tandemcut settings --preset horizontal\n  tandemcut settings --fps 25 --background \"#101010\"\n\nChanging the size keeps video and image clips on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it, and a caption or title line wider than the frame wraps. A size in pixels (--size, subs style) stays as set, so check a frame after the change. An outline may be at most its text size, and without a size the default size follows the output height, so a smaller output can be refused when an outline is now wider than the text."
     )]
     Settings {
         #[command(flatten)]

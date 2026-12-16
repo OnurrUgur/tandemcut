@@ -2071,6 +2071,74 @@ async fn caption_only_style_fields_on_a_title_warn() {
     client.cancel().await.unwrap();
 }
 
+/// Text far too large, an outline wider than its text and a huge scale are refused, naming the
+/// limit, instead of drawing nothing (#145).
+#[tokio::test]
+async fn out_of_range_text_sizes_are_refused() {
+    let scratch = Scratch::new("style-bounds");
+    let client = connect(&scratch.0).await;
+    ok(&client, "new_project", json!({"name": "film"})).await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_title", "kind": "text"}}),
+    )
+    .await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_subs", "kind": "subtitle"}}),
+    )
+    .await;
+    let refused = |out: &rmcp::model::CallToolResult, limit: &str| {
+        assert_eq!(out.is_error, Some(true), "{}", text(out));
+        assert_eq!(data(out)["error"]["code"], "INVALID", "{}", text(out));
+        assert!(text(out).contains(limit), "{}", text(out));
+    };
+    let big = call(
+        &client,
+        "add_text",
+        json!({"track": "t_title", "clip": {"text": "Hello", "start": 0, "duration": 2,
+            "style": {"size": 1e7}}}),
+    )
+    .await;
+    refused(&big, "size must be at most 4 times the output height");
+
+    ok(
+        &client,
+        "add_text",
+        json!({"track": "t_title", "clip": {"text": "Hello", "start": 0, "duration": 2,
+            "style": {"size": 40}}}),
+    )
+    .await;
+    let outline = call(
+        &client,
+        "set_text",
+        json!({"id": "c_1", "style": {"size": 40, "outline": 1e5}}),
+    )
+    .await;
+    refused(&outline, "outline must be at most the text size (40 px)");
+    let scale = call(
+        &client,
+        "set_clip",
+        json!({"id": "c_1", "transform": {"scale": 1e4}}),
+    )
+    .await;
+    refused(&scale, "scale must be at most 20");
+
+    let captions = call(
+        &client,
+        "set_track",
+        json!({"id": "t_subs", "style": {"size": 1e7}}),
+    )
+    .await;
+    refused(
+        &captions,
+        "$.tracks[1].style.size: size must be at most 4 times",
+    );
+    client.cancel().await.unwrap();
+}
+
 /// The style a subtitle track has in the project file.
 fn track_style(dir: &Path, track: &str) -> Value {
     let project: Value =

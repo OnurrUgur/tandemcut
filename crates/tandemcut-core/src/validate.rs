@@ -99,6 +99,13 @@ impl fmt::Display for Issue {
     }
 }
 
+/// The largest text `size` a style may set, as a multiple of the output height (#145): text
+/// this big already overflows the frame, and much bigger text draws nothing at all.
+pub const MAX_SIZE_HEIGHTS: f64 = 4.0;
+/// The largest `transform.scale` a clip may set (#145): far past this the renderer draws
+/// nothing, so a typo would give an empty frame with no error.
+pub const MAX_SCALE: f64 = 20.0;
+
 /// Returns every problem in the project; an empty list means it is valid.
 pub fn validate(project: &Project) -> Vec<Issue> {
     let mut v = Validator {
@@ -203,7 +210,7 @@ impl<'a> Validator<'a> {
                     );
                 }
                 if let Some(style) = &track.style {
-                    self.style(style, format!("{path}.style"));
+                    self.style(style, format!("{path}.style"), crate::caption::SIZE);
                 }
                 if let Some(language) = &track.language
                     && !is_language_tag(language)
@@ -277,14 +284,25 @@ impl<'a> Validator<'a> {
         }
         if let Some(t) = &clip.transform {
             let tpath = format!("{path}.transform");
-            if let Some(scale) = t.scale
-                && !above(scale, 0.0)
-            {
-                self.push(
-                    format!("{tpath}.scale"),
-                    "OUT_OF_RANGE",
-                    format!("scale must be above 0, got {scale}"),
-                );
+            if let Some(scale) = t.scale {
+                if !above(scale, 0.0) {
+                    self.push(
+                        format!("{tpath}.scale"),
+                        "OUT_OF_RANGE",
+                        format!("scale must be above 0, got {}", short_number(scale)),
+                    );
+                } else if above(scale, MAX_SCALE) {
+                    self.push(
+                        format!("{tpath}.scale"),
+                        "OUT_OF_RANGE",
+                        format!(
+                            "scale must be at most {MAX_SCALE}, got {}",
+                            short_number(scale)
+                        ),
+                    );
+                } else if track.kind == TrackKind::Text {
+                    self.scaled_text(clip, scale, format!("{tpath}.scale"));
+                }
             }
             if let Some(x) = t.x {
                 self.range(x, 0.0, 1.0, format!("{tpath}.x"), "x");
@@ -476,6 +494,32 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// On a text clip, `transform.scale` multiplies the text size (`\fscx`/`\fscy`), so the
+    /// product is held to the same limit as `size` alone (#145): past it libass draws nothing.
+    /// A size that is out of range on its own is reported there, not here.
+    fn scaled_text(&mut self, clip: &Clip, scale: f64, path: String) {
+        let height = f64::from(self.project.settings.height);
+        let max_size = height * MAX_SIZE_HEIGHTS;
+        let size = match clip.style.as_ref().and_then(|s| s.size) {
+            Some(size) if above(size, 0.0) && !above(size, max_size) => size,
+            Some(_) => return,
+            None => (height * crate::text::SIZE).round(),
+        };
+        let scaled = size * scale;
+        if height > 0.0 && above(scaled, max_size) {
+            self.push(
+                path,
+                "OUT_OF_RANGE",
+                format!(
+                    "size × scale must be at most {MAX_SIZE_HEIGHTS} times the output height \
+                     ({} px), got {}",
+                    short_number(max_size),
+                    short_number(scaled)
+                ),
+            );
+        }
+    }
+
     fn text_clip(&mut self, clip: &'a Clip, path: &str) {
         if clip.asset.is_some() || clip.source_in.is_some() || clip.source_out.is_some() {
             self.push(
@@ -508,7 +552,7 @@ impl<'a> Validator<'a> {
             );
         }
         if let Some(style) = &clip.style {
-            self.style(style, format!("{path}.style"));
+            self.style(style, format!("{path}.style"), crate::text::SIZE);
         }
         if let Some(p) = &clip.position {
             self.range(p.x, 0.0, 1.0, format!("{path}.position.x"), "x");
@@ -758,7 +802,9 @@ impl<'a> Validator<'a> {
         }
     }
 
-    fn style(&mut self, style: &Style, path: String) {
+    /// `default_size` is the share of the output height the text gets when `size` is not set:
+    /// [`crate::caption::SIZE`] for subtitle tracks, [`crate::text::SIZE`] for text clips.
+    fn style(&mut self, style: &Style, path: String, default_size: f64) {
         if let Some(font) = &style.font {
             match self.project.asset(font) {
                 None => self.push(
@@ -786,17 +832,45 @@ impl<'a> Validator<'a> {
                 "family must name a font, got an empty name".to_owned(),
             );
         }
-        if let Some(size) = style.size
-            && !above(size, 0.0)
-        {
-            self.push(
-                format!("{path}.size"),
-                "OUT_OF_RANGE",
-                format!("size must be above 0, got {size}"),
-            );
+        let height = f64::from(self.project.settings.height);
+        let max_size = height * MAX_SIZE_HEIGHTS;
+        if let Some(size) = style.size {
+            if !above(size, 0.0) {
+                self.push(
+                    format!("{path}.size"),
+                    "OUT_OF_RANGE",
+                    format!("size must be above 0, got {}", short_number(size)),
+                );
+            } else if height > 0.0 && above(size, max_size) {
+                self.push(
+                    format!("{path}.size"),
+                    "OUT_OF_RANGE",
+                    format!(
+                        "size must be at most {MAX_SIZE_HEIGHTS} times the output height \
+                         ({} px), got {}",
+                        short_number(max_size),
+                        short_number(size)
+                    ),
+                );
+            }
         }
         if let Some(outline) = style.outline {
-            self.non_negative(outline, format!("{path}.outline"), "outline");
+            let size = style
+                .size
+                .unwrap_or_else(|| (height * default_size).round());
+            if !at_least(outline, 0.0) {
+                self.non_negative(outline, format!("{path}.outline"), "outline");
+            } else if height > 0.0 && above(size, 0.0) && above(outline, size) {
+                self.push(
+                    format!("{path}.outline"),
+                    "OUT_OF_RANGE",
+                    format!(
+                        "outline must be at most the text size ({} px), got {}",
+                        short_number(size),
+                        short_number(outline)
+                    ),
+                );
+            }
         }
         if let Some(y) = style.y {
             self.range(y, 0.0, 1.0, format!("{path}.y"), "y");
