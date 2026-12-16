@@ -18,7 +18,7 @@ tones, not speech, so the captions are fixed text with word times (`replace_capt
 
 ## The calls, in order
 
-What came back on Linux, on 15 December 2026. Revs are the project's revision after the call.
+What came back on Linux, on 16 December 2026. Revs are the project's revision after the call.
 
 | # | Call | Answer |
 |---|------|--------|
@@ -29,16 +29,16 @@ What came back on Linux, on 15 December 2026. Revs are the project's revision af
 | | `add_media` the music onto `t_music` | `Done (rev 11). Created a_demo-music, c_4.` |
 | | `get_project` | The project, to read the clips' lengths (gap 4). |
 | 3 | `apply_batch`: three `trim_clip` to 15 s each, `move_clip` c_2 to 30 and c_3 to 15, `trim_clip` the music to 45 s | `Done (rev 17).` Moving c_3 to 15 s alone would overlap c_2, so the moves go in one batch. |
-| 4 | `add_track` subtitle `t_subs` with the bold-highlight fields written by hand | `Done (rev 18). Created t_subs.` (gap 1) |
-| | `replace_captions` three captions with word times | `Done (rev 19). Created s_1, s_2, s_3.` |
-| 5 | `add_track` text `t_title`, then `add_text` "One day, three places", 0–4 s, size 110, outline 6, position (0.5, 0.15) | `Done (rev 21). Created c_title.` |
-| 6 | `set_clip {"id": "c_4", "volume": 0.2, "fade_out": 3}` | `Done (rev 22).` |
+| 4 | `add_track` subtitle `t_subs`, then `style_captions {"track": "t_subs", "preset": "bold-highlight"}` | `Done (rev 18). Created t_subs.`, then rev 19 with size 84, `#FFD400` and 16 characters a line |
+| | `replace_captions` three captions with word times | `Done (rev 20). Created s_1, s_2, s_3.` |
+| 5 | `add_track` text `t_title`, then `add_text` "One day, three places", 0–4 s, size 110, outline 6, position (0.5, 0.15) | `Done (rev 22). Created c_title.` |
+| 6 | `set_clip {"id": "c_4", "volume": 0.2, "fade_out": 3}` | `Done (rev 23).` |
 | | `summary` | `0:45.000 long`, the clips in the order c_1, c_3, c_2, the captions, the title and the last five changes. |
 | 7 | `contact_sheet {"n": 9}` | A JPEG, 960 × 1256, and the nine times. |
-| | `preview_frame {"time": 1}` | A JPEG, `Frame 30 at 0:01.000 (rev 22), 960x1706.` The title, and the caption with PLACES in yellow. |
+| | `preview_frame {"time": 1}` | A JPEG, `Frame 30 at 0:01.000 (rev 23), 960x1706.` The title, and the caption with PLACES in yellow. |
 | 8 | `render_start {"output": "demo.mp4", "preset": "1080p"}`, then `render_status` until done | macOS only: the file is 45 s long and over 100 kB, and its frame at 1 s has the title where the preview has it. |
-| 9 | The person: `tandemcut undo --rev 21` | `Undid #21: removed clip c_title. Now at rev 23.` |
-| | `summary` | `t_title text: empty`, and in the last changes `#21 … added text c_title  (undone)` and `#23 cli undid #21`. |
+| 9 | The person: `tandemcut undo --rev 22` | `Undid #22: removed clip c_title. Now at rev 24.` |
+| | `summary` | `t_title text: empty`, and in the last changes `#22 … added text c_title  (undone)` and `#24 cli undid #22`. |
 | | `history {"last": 3}` | The same, with the times. |
 
 The test checks each step: the clips' places after `add_media` and after the batch, the length in
@@ -53,8 +53,8 @@ agent` would take back the music change, the agent's newest.
 Every step works today. These are the places where an agent needed a workaround or could
 misread an answer:
 
-1. **No caption preset over MCP** (#148). The CLI has `subs style bold-highlight`; over MCP the
-   agent writes the preset's sizes by hand, and they depend on the project's height.
+1. **No caption preset over MCP** (#148, fixed). The agent had to write `bold-highlight`'s sizes
+   by hand, and they depend on the project's height. `style_captions` now names the preset.
 2. **`set_settings` takes no preset name** (#149, fixed). `new_project` and `tandemcut settings`
    did; now `set_settings {"preset": "square"}` does too. Demo 2 starts vertical, so the run
    does not need it; a "make it square" would.
@@ -73,4 +73,4 @@ Not gaps, but worth knowing for the recording:
 - Picking the best parts from the transcript is not rehearsed: the cut uses fixed in and out points.
 - #33's "Undo the title." can read as a request to the agent (MCP `undo`); here the person undoes
   it from the CLI. There is no undo by clip, so the person needs `tandemcut log` to find the
-  change's number (#21 here).
+  change's number (#22 here).
