@@ -115,8 +115,9 @@ impl From<EngineArg> for Engine {
     }
 }
 
-/// The engine asked for, or the default for `project` at `size`, with a note when that is the
-/// CPU: for want of a GPU, or a frame or picture too large for it.
+/// The engine asked for, or the one this process renders on for `project` at `size`, with a note
+/// when that is the CPU: for want of a GPU, a frame or picture too large for it, or a device that
+/// does not start. Starts the GPU's device, so it is for the process that renders.
 fn engine(
     asked: Option<EngineArg>,
     project: &Project,
@@ -127,7 +128,7 @@ fn engine(
     if let Some(asked) = asked {
         return asked.into();
     }
-    let (engine, note) = tandemcut_render::default_engine(project, folder(path), size);
+    let (engine, note) = tandemcut_render::engine_here(project, folder(path), size);
     if let Some(note) = note
         && !json
     {
@@ -242,20 +243,14 @@ fn start(args: StartArgs, find: impl Fn() -> Result<PathBuf>) -> Result<ExitCode
         );
     }
     if let Some(id) = args.job {
-        // The process that started this job already chose the engine.
-        let engine = args.engine.map_or(Engine::Cpu, Engine::from);
-        return Ok(work(&jobs, &id, &path, &output, args.preset, engine));
+        // The engine the user asked for, if any; otherwise this process chooses it.
+        let asked = args.engine.map(Engine::from);
+        return Ok(work(&jobs, &id, &path, &output, args.preset, asked));
     }
     let project = read_project(&path)?;
     let id = Jobs::new_id();
-    let engine = engine(
-        args.engine,
-        &project,
-        &path,
-        Some(size(&project, args.preset)),
-        args.json,
-    );
     if args.detach {
+        // The process that renders chooses the engine, where the device starts.
         return detach(
             &jobs,
             &id,
@@ -263,10 +258,17 @@ fn start(args: StartArgs, find: impl Fn() -> Result<PathBuf>) -> Result<ExitCode
             &path,
             &output,
             args.preset,
-            engine,
+            args.engine.map(Engine::from),
             args.json,
         );
     }
+    let engine = engine(
+        args.engine,
+        &project,
+        &path,
+        Some(size(&project, args.preset)),
+        args.json,
+    );
     let hold = jobs.lock(&id)?;
     let job = jobs::queued(
         &id,
@@ -335,7 +337,7 @@ fn detach(
     path: &Path,
     output: &Path,
     preset: Option<SizePreset>,
-    engine: Engine,
+    asked: Option<Engine>,
     json: bool,
 ) -> Result<ExitCode> {
     let snapshot = jobs.snapshot(id);
@@ -345,24 +347,11 @@ fn detach(
     let exe = std::env::current_exe().context("cannot find the tandemcut program")?;
     let mut command = Command::new(exe);
     command
-        .args(["render", "--job", id, "--project"])
-        .arg(path)
-        .arg("--output")
-        .arg(output)
-        .args(["--engine", &engine.to_string()])
+        .args(child_args(id, path, output, preset, asked))
         .current_dir(folder(path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(preset) = preset {
-        command.args([
-            "--preset",
-            match preset {
-                SizePreset::P1080 => "1080p",
-                SizePreset::P720 => "720p",
-            },
-        ]);
-    }
     // A process group of its own: the terminal's hangup on close goes to the shell's groups,
     // not this one, and Ctrl-C in the terminal does not reach it either.
     #[cfg(unix)]
@@ -374,7 +363,13 @@ fn detach(
     let Some(job) = started(jobs, id, child)? else {
         if json {
             // The record the job will write once it starts, so a caller learns its ID (#30).
-            let queued = jobs::queued(id, path, project, output, size(project, preset), engine);
+            // With no engine asked for, the one the adapter points to: the job's process
+            // records the one it renders on.
+            let size = size(project, preset);
+            let engine = asked.unwrap_or_else(|| {
+                tandemcut_render::default_engine(project, folder(path), Some(size)).0
+            });
+            let queued = jobs::queued(id, path, project, output, size, engine);
             print_json(&serde_json::to_value(&queued)?);
         } else {
             println!(
@@ -397,6 +392,40 @@ fn detach(
         );
     }
     Ok(exit(&job))
+}
+
+/// The arguments of the background process of job `id`: `--engine` only when the user asked for
+/// one, so that otherwise the process that renders chooses it ([`work`]).
+fn child_args(
+    id: &str,
+    path: &Path,
+    output: &Path,
+    preset: Option<SizePreset>,
+    asked: Option<Engine>,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "render".into(),
+        "--job".into(),
+        id.into(),
+        "--project".into(),
+        path.into(),
+        "--output".into(),
+        output.into(),
+    ];
+    if let Some(engine) = asked {
+        args.extend(["--engine".into(), engine.to_string().into()]);
+    }
+    if let Some(preset) = preset {
+        args.extend([
+            "--preset".into(),
+            match preset {
+                SizePreset::P1080 => "1080p",
+                SizePreset::P720 => "720p",
+            }
+            .into(),
+        ]);
+    }
+    args
 }
 
 /// Waits for the background process of job `id` to write its record, which it does once it
@@ -434,7 +463,7 @@ fn work(
     path: &Path,
     output: &Path,
     preset: Option<SizePreset>,
-    engine: Engine,
+    asked: Option<Engine>,
 ) -> ExitCode {
     let snapshot = jobs.snapshot(id);
     let hold = match jobs.lock(id) {
@@ -451,7 +480,15 @@ fn work(
         let _ = std::fs::remove_file(&snapshot);
         return ExitCode::from(EXIT_RENDER_FAILED);
     };
-    let job = jobs::queued(id, path, &project, output, size(&project, preset), engine);
+    let size = size(&project, preset);
+    // Chosen here, where the render runs: no one reads this process's stderr, so a note on why
+    // it is the CPU goes into the job's warnings.
+    let (engine, note) = match asked {
+        Some(engine) => (engine, None),
+        None => tandemcut_render::engine_here(&project, folder(path), Some(size)),
+    };
+    let mut job = jobs::queued(id, path, &project, output, size, engine);
+    job.warnings.extend(note);
     let job = jobs::run(jobs, hold, job, &project, folder(path), |_| {});
     exit(&job)
 }
@@ -648,5 +685,36 @@ mod tests {
         p.settings.height = 750;
         // 960 x 720, both even.
         assert_eq!(size(&p, Some(SizePreset::P720)), (960, 720));
+    }
+
+    #[test]
+    fn a_detached_job_chooses_its_engine_where_it_renders_unless_one_was_asked_for() {
+        let args = |asked| {
+            child_args(
+                "r_1",
+                Path::new("/p/a.tandem.json"),
+                Path::new("/p/a.mp4"),
+                Some(SizePreset::P720),
+                asked,
+            )
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        assert_eq!(
+            args(None),
+            "render --job r_1 --project /p/a.tandem.json --output /p/a.mp4 --preset 720p"
+        );
+        assert_eq!(
+            args(Some(Engine::Gpu)),
+            "render --job r_1 --project /p/a.tandem.json --output /p/a.mp4 --engine gpu \
+             --preset 720p"
+        );
+        assert_eq!(
+            args(Some(Engine::Cpu)),
+            "render --job r_1 --project /p/a.tandem.json --output /p/a.mp4 --engine cpu \
+             --preset 720p"
+        );
     }
 }

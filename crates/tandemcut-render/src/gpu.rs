@@ -22,8 +22,8 @@
 //! One device serves the whole process ([`shared`]); every render's compositor has buffers of
 //! its own on it. The engine is chosen on the adapter alone ([`adapter`]), before any device
 //! starts. What wgpu reports outside an error scope, and the device's loss, end the render with
-//! an error ([`Trouble`]), and a frame waits at most [`READ_BACK_WAIT`] to come back. Captions are drawn afterwards on the CPU, as for the CPU engine, so both
-//! engines draw them the same.
+//! an error ([`Trouble`]), and a frame waits at most [`READ_BACK_WAIT`] to come back. Captions
+//! are drawn afterwards on the CPU, as for the CPU engine, so both engines draw them the same.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -39,8 +39,9 @@ use crate::compose::{Look, Mapping};
 /// Frames on the GPU at once, each with a staging buffer of its own to be read back through.
 pub(crate) const RING: usize = 3;
 
-/// The longest [`GpuCompositor::take`] waits for a frame. A 4K frame of many layers takes well
-/// under a second even on a software adapter.
+/// The longest [`GpuCompositor::take`] waits for a frame. Measured on the M1 Pro: 7 ms for a
+/// 1080p frame, 296 ms for an 8K frame of 7 layers; a software adapter is slower, by an amount
+/// not measured.
 const READ_BACK_WAIT: Duration = Duration::from_secs(10);
 
 /// Bytes of the shader's `Frame` and `Layer` uniforms.
@@ -195,6 +196,29 @@ pub(crate) fn has_hardware_gpu() -> bool {
     adapter().is_ok_and(|a| a.device_type != wgpu::DeviceType::Cpu)
 }
 
+/// wgpu's multi-line error text ("Validation Error\n\nCaused by:\n  …") as one line, for the
+/// CLI's `error:` line and the job's record.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `call` (a [`wgpu::Device::poll`]), with a panic in it as an error that names the GPU. wgpu
+/// 31 panics on a wait error other than a timeout or a wrong submission, such as a device lost
+/// on Vulkan or DX12, which would end the whole process rather than the render.
+fn unpanicked<T>(gpu: &Gpu, call: impl FnOnce() -> T) -> Result<T, Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|panic| {
+        if let Err(trouble) = gpu.trouble() {
+            return trouble;
+        }
+        let why = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no reason given");
+        Error::Media(format!("the GPU {} was lost: {}", gpu.name, one_line(why)))
+    })
+}
+
 /// Waits for a wgpu future. On the native backends they are ready at once or after a
 /// [`wgpu::Device::poll`], so polling on this thread is all an executor would do.
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -246,7 +270,9 @@ impl Gpu {
         let caught = Arc::clone(&trouble);
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
             let mut trouble = caught.lock().unwrap_or_else(PoisonError::into_inner);
-            trouble.uncaught.get_or_insert_with(|| error.to_string());
+            trouble
+                .uncaught
+                .get_or_insert_with(|| one_line(&error.to_string()));
         }));
         let lost = Arc::clone(&trouble);
         device.set_device_lost_callback(move |reason, message| {
@@ -256,7 +282,7 @@ impl Gpu {
                 wgpu::DeviceLostReason::Unknown if message.is_empty() => {
                     "no reason given".to_string()
                 }
-                wgpu::DeviceLostReason::Unknown => message,
+                wgpu::DeviceLostReason::Unknown => one_line(&message),
             });
         });
         let capacity = Capacity {
@@ -759,7 +785,6 @@ impl GpuCompositor {
         };
         let gpu = self.gpu;
         gpu.trouble()?;
-        let device = &gpu.device;
         let deadline = Instant::now() + self.wait;
         let too_long = || {
             Error::Media(format!(
@@ -768,10 +793,12 @@ impl GpuCompositor {
                 self.wait.as_secs_f64()
             ))
         };
-        let waited = device.poll(wgpu::PollType::Wait {
-            submission_index: frame.submission,
-            timeout: Some(self.wait),
-        });
+        let waited = unpanicked(gpu, || {
+            gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: frame.submission,
+                timeout: Some(self.wait),
+            })
+        })?;
         gpu.trouble()?;
         match waited {
             Ok(_) => {}
@@ -791,8 +818,7 @@ impl GpuCompositor {
                     if Instant::now() >= deadline {
                         return Err(too_long());
                     }
-                    device
-                        .poll(wgpu::PollType::Poll)
+                    unpanicked(gpu, || gpu.device.poll(wgpu::PollType::Poll))?
                         .map_err(|e| Error::Media(format!("the GPU stopped: {e}")))?;
                     gpu.trouble()?;
                     std::thread::yield_now();
@@ -1329,6 +1355,28 @@ pub(crate) mod tests {
         );
         let error = compositor.submit(&layers).unwrap_err().to_string();
         assert!(error.starts_with("the GPU noop was lost"), "{error}");
+    }
+
+    #[test]
+    fn a_panic_in_a_poll_ends_the_render_with_an_error_naming_the_gpu() {
+        // What wgpu 31 does when a wait finds the device lost on Vulkan or DX12.
+        let gpu = noop();
+        let error = unpanicked(gpu, || -> () {
+            panic!("Error in Device::poll: Parent device is lost\n\nCaused by:\n  lost")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&format!("the GPU {} ", gpu.name)), "{error}");
+        assert!(!error.contains('\n'), "{error}");
+        assert_eq!(unpanicked(gpu, || 7).unwrap(), 7);
+    }
+
+    #[test]
+    fn wgpu_error_text_goes_on_one_line() {
+        assert_eq!(
+            one_line("Validation Error\n\nCaused by:\n  In a set_pipeline command\n"),
+            "Validation Error Caused by: In a set_pipeline command"
+        );
     }
 
     #[test]

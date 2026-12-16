@@ -144,6 +144,37 @@ pub fn default_engine(
     }
 }
 
+/// The engine a render with no engine asked for uses in this process, and why when that is the
+/// CPU: [`default_engine`], then the CPU when the GPU's device does not start here. Starts the
+/// device, so it is for the process that renders, not one that only starts a job.
+pub fn engine_here(
+    project: &Project,
+    base: &Path,
+    size: Option<(u32, u32)>,
+) -> (Engine, Option<String>) {
+    falls_back(default_engine(project, base, size), || {
+        crate::gpu::shared().map(|_| ())
+    })
+}
+
+/// `chosen`, or the CPU with why when it is the GPU and `start` finds that its device does
+/// not start.
+fn falls_back(
+    chosen: (Engine, Option<String>),
+    start: impl FnOnce() -> Result<(), String>,
+) -> (Engine, Option<String>) {
+    match chosen {
+        (Engine::Gpu, _) => match start() {
+            Ok(()) => (Engine::Gpu, None),
+            Err(why) => (
+                Engine::Cpu,
+                Some(format!("{why}; composing the layers on the CPU")),
+            ),
+        },
+        cpu => cpu,
+    }
+}
+
 /// Why the process's GPU cannot compose `project` at `size`: there is none, or the frame or a
 /// picture on the timeline is too large for it. Checked before anything is decoded, so a long
 /// render does not fail at the first frame of a large image, and on the adapter alone, with no
@@ -595,10 +626,7 @@ impl Plan {
             }
             // The device starts here, in the process that renders: an adapter whose device
             // does not start leaves the layers to the CPU, as no adapter does.
-            None => match default_engine(project, base, Some((width, height))).0 {
-                Engine::Gpu if crate::gpu::shared().is_err() => Engine::Cpu,
-                engine => engine,
-            },
+            None => engine_here(project, base, Some((width, height))).0,
         };
 
         // Picture clips of each video track, bottom to top: (start, end, what shows).
@@ -2763,11 +2791,43 @@ mod tests {
     }
 
     #[test]
+    fn a_gpu_whose_device_does_not_start_leaves_the_render_to_the_cpu_with_why() {
+        let gpu = (Engine::Gpu, None);
+        assert_eq!(falls_back(gpu.clone(), || Ok(())), (Engine::Gpu, None));
+        assert_eq!(
+            falls_back(
+                gpu,
+                || Err("the GPU M1 did not start: out of memory".into())
+            ),
+            (
+                Engine::Cpu,
+                Some(
+                    "the GPU M1 did not start: out of memory; composing the layers on the CPU"
+                        .into()
+                )
+            )
+        );
+        // A render already going to the CPU starts no device.
+        let cpu = (Engine::Cpu, Some("no GPU found".to_string()));
+        assert_eq!(
+            falls_back(cpu.clone(), || panic!("no device starts for the CPU")),
+            cpu
+        );
+    }
+
+    #[test]
     fn a_file_named_png_that_is_not_a_picture_fails_as_it_is_decoded_on_every_engine() {
         // Words saved as `.png` probe as a 0×0 image: not a picture too large for the GPU, but
         // one that cannot be decoded, which each engine says the same way (#140).
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("tandemcut-not-png-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _gone = Gone(dir.clone());
         let fake = dir.join("not-a-picture.png");
         std::fs::write(&fake, "these are words, not a picture\n").unwrap();
         let p = layered(

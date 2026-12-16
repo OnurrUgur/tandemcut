@@ -130,13 +130,21 @@ for p in $PROJECTS; do
     PREVIOUS_PEAK=""
     for m in $MINUTES; do
         echo "rendering the $p project, $m minutes"
-        /usr/bin/time -l "$BIN" "$SOURCE" "$m" "$WORK/out.mp4" "$@" >"$WORK/run.json" 2>"$WORK/time.txt" || {
+        # A failed render ends this project's runs, but the rows before it are still written.
+        if ! /usr/bin/time -l "$BIN" "$SOURCE" "$m" "$WORK/out.mp4" "$@" >"$WORK/run.json" 2>"$WORK/time.txt"; then
             cat "$WORK/time.txt" >&2
-            exit 1
-        }
+            FAILED="$FAILED
+the $p project, $m minutes: the render failed"
+            break
+        fi
         rm -f "$WORK/out.mp4"
         RUN=$(cat "$WORK/run.json")
         PEAK_BYTES=$(awk '/maximum resident set size/ {print $1}' "$WORK/time.txt")
+        if [ -z "$PEAK_BYTES" ]; then
+            FAILED="$FAILED
+the $p project, $m minutes: /usr/bin/time gave no maximum resident set size"
+            break
+        fi
         PEAK_MB=$(awk -v b="$PEAK_BYTES" 'BEGIN {printf "%.0f", b / 1048576}')
         # What macOS counts against the process, compressed memory included; older macOS has no line.
         FOOTPRINT_MB=$(awk '/peak memory footprint/ {printf "%.0f", $1 / 1048576}' "$WORK/time.txt")
