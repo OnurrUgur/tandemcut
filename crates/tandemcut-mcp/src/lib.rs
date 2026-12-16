@@ -1723,9 +1723,12 @@ fn started(
         }
         if let Some(status) = exited {
             // It ended before it wrote a record: its result, if it printed one, says why.
-            let printed = std::fs::read_to_string(jobs.output(id))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let printed = tandemcut_core::files::read_plain(
+                &jobs.output(id),
+                tandemcut_core::files::OUTPUT_MAX,
+            )
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
             let _ = std::fs::remove_file(jobs.output(id));
             return Err(match printed {
                 Some(outcome) => outcome_failure(id, &outcome),

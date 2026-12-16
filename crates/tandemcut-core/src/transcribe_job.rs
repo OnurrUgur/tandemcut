@@ -29,6 +29,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::files;
+
 /// How many ended jobs are kept.
 pub const KEEP: usize = 20;
 
@@ -169,11 +171,10 @@ impl TranscribeJobs {
     pub fn hold(&self, id: &str) -> io::Result<Hold> {
         check_id(id)?;
         fs::create_dir_all(&self.dir)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.lock_file(id))?;
+        let file = files::open_plain(
+            &self.lock_file(id),
+            OpenOptions::new().write(true).create(true).truncate(false),
+        )?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -193,17 +194,21 @@ impl TranscribeJobs {
     /// [`ErrorKind::WouldBlock`] and a message that names the job running, when it is one.
     pub fn take(&self, holder: &str) -> io::Result<Hold> {
         fs::create_dir_all(&self.dir)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.dir.join("transcribe.lock"))?;
+        let mut file = files::open_plain(
+            &self.dir.join("transcribe.lock"),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 let mut running = String::new();
-                let _ = file.read_to_string(&mut running);
+                let _ = (&mut file)
+                    .take(files::LOCK_MAX)
+                    .read_to_string(&mut running);
                 return Err(io::Error::new(
                     ErrorKind::WouldBlock,
                     self.busy_message(running.trim()),
@@ -232,7 +237,8 @@ impl TranscribeJobs {
 
     /// Whether a process holds the lock of job `id`.
     fn held(&self, id: &str) -> bool {
-        let Ok(file) = OpenOptions::new().write(true).open(self.lock_file(id)) else {
+        let Ok(file) = files::open_plain(&self.lock_file(id), OpenOptions::new().write(true))
+        else {
             return false;
         };
         matches!(file.try_lock(), Err(TryLockError::WouldBlock))
@@ -259,7 +265,7 @@ impl TranscribeJobs {
     /// holds is reported failed, with [`KILLED`].
     pub fn read(&self, id: &str) -> io::Result<TranscribeJob> {
         check_id(id)?;
-        let text = fs::read_to_string(self.record(id)).map_err(|e| {
+        let text = files::read_plain(&self.record(id), files::RECORD_MAX).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 io::Error::new(
                     ErrorKind::NotFound,
@@ -278,7 +284,7 @@ impl TranscribeJobs {
         // Read the record again after looking at the lock: the job may have ended in between,
         // letting go of its lock just after writing its last record.
         if !job.ended() && !self.held(id) {
-            if let Ok(again) = fs::read_to_string(self.record(id))
+            if let Ok(again) = files::read_plain(&self.record(id), files::RECORD_MAX)
                 && let Ok(again) = serde_json::from_str::<TranscribeJob>(&again)
                 && again.ended()
             {
@@ -352,6 +358,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Temp(dir)
+    }
+
+    /// The jobs folder can come with a cloned project: a record that is a link to `/dev/zero`, a
+    /// pipe or a huge file is refused at once and left out of the list, and a lock that is a
+    /// link is never opened, so nothing is written through it (#167).
+    #[cfg(unix)]
+    #[test]
+    fn planted_records_and_locks_are_refused_without_hanging() {
+        let t = temp("planted");
+        let project = t.0.join("film.tandem.json");
+        let jobs = TranscribeJobs::of(&project);
+        let mut done = TranscribeJob::started("x1", &project);
+        done.end(json!({"ok": true}));
+        jobs.write(&done).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", jobs.record("xzero")).unwrap();
+        File::create(jobs.record("xbig"))
+            .unwrap()
+            .set_len(files::RECORD_MAX + 1)
+            .unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(jobs.record("xpipe"))
+            .status()
+            .is_ok_and(|s| s.success());
+        for id in ["xzero", "xbig"].into_iter().chain(fifo.then_some("xpipe")) {
+            assert_eq!(
+                jobs.read(id).unwrap_err().kind(),
+                ErrorKind::InvalidData,
+                "{id}"
+            );
+        }
+        let ids: Vec<String> = jobs.list().into_iter().map(|j| j.id).collect();
+        assert_eq!(ids, ["x1"]);
+
+        let target = t.0.join("someone-elses.txt");
+        fs::write(&target, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&target, jobs.dir.join("transcribe.lock")).unwrap();
+        std::os::unix::fs::symlink(&target, jobs.lock_file("x3")).unwrap();
+        assert_eq!(jobs.take("x3").unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(jobs.hold("x3").unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me\n");
     }
 
     #[test]

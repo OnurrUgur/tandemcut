@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tandemcut_core::Project;
+use tandemcut_core::files::{self, LOCK_MAX, RECORD_MAX};
 use tandemcut_media::Error;
 
 use crate::render::{Engine, Progress, RenderOptions, STOPPED, render_until};
@@ -225,12 +226,14 @@ impl Jobs {
     /// It is held until the returned [`Hold`] is dropped or this process ends.
     pub fn lock(&self, id: &str) -> Result<Hold, StartError> {
         fs::create_dir_all(&self.dir)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.lock_file())?;
+        let mut file = files::open_plain(
+            &self.lock_file(),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )?;
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
             match file.try_lock() {
@@ -254,7 +257,7 @@ impl Jobs {
     pub fn holder(&self) -> Option<Box<Job>> {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            let id = fs::read_to_string(self.lock_file()).unwrap_or_default();
+            let id = files::read_plain(&self.lock_file(), LOCK_MAX).unwrap_or_default();
             if let Ok(job) = self.read(id.trim())
                 && !job.state.ended()
             {
@@ -269,10 +272,8 @@ impl Jobs {
 
     /// Whether a process holds the project's render for job `id`.
     fn holds(&self, id: &str) -> bool {
-        let Ok(mut file) = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.lock_file())
+        let Ok(mut file) =
+            files::open_plain(&self.lock_file(), OpenOptions::new().read(true).write(true))
         else {
             return false;
         };
@@ -281,7 +282,11 @@ impl Jobs {
             Ok(()) => false,
             Err(TryLockError::WouldBlock) => {
                 let mut holder = String::new();
-                file.read_to_string(&mut holder).is_ok() && holder.trim() == id
+                (&mut file)
+                    .take(LOCK_MAX)
+                    .read_to_string(&mut holder)
+                    .is_ok()
+                    && holder.trim() == id
             }
             Err(TryLockError::Error(_)) => false,
         }
@@ -342,7 +347,9 @@ impl Jobs {
     /// the render for is reported `failed`, with [`KILLED`].
     pub fn read(&self, id: &str) -> std::io::Result<Job> {
         check_id(id)?;
-        let text = read_record(&self.record(id)).map_err(|e| {
+        // The jobs folder sits next to the project and can come with a cloned one, so a record
+        // that is a device, a pipe or a huge file is refused before it is read.
+        let text = files::read_plain(&self.record(id), RECORD_MAX).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 std::io::Error::new(
                     ErrorKind::NotFound,
@@ -485,27 +492,6 @@ impl Jobs {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-}
-
-/// The largest job record read: a record is a few hundred bytes.
-const RECORD_MAX: u64 = 1 << 20;
-
-/// A job record's text. The jobs folder sits next to the project and can come with a cloned
-/// one, so a record that is a link to a device or a pipe, or a huge file, is refused before it
-/// is read rather than hanging or filling memory (`/dev/zero`, a FIFO).
-fn read_record(path: &Path) -> std::io::Result<String> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() || meta.len() > RECORD_MAX {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!("{} is not a job record", path.display()),
-        ));
-    }
-    let mut text = String::new();
-    File::open(path)?
-        .take(RECORD_MAX)
-        .read_to_string(&mut text)?;
-    Ok(text)
 }
 
 /// Refuses what is not a job ID, so no ID makes a path outside the jobs folder.
@@ -757,6 +743,25 @@ mod tests {
         let ids: Vec<String> = jobs.list().into_iter().map(|j| j.id).collect();
         assert_eq!(ids, ["jgood"]);
         assert_eq!(jobs.read("jnone").unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    /// A `render.lock` that is a link is never opened: taking the lock truncates the file and
+    /// writes the job's ID into it, which would land in whatever the link points to (#167).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_is_a_link_is_refused_and_its_target_left_alone() {
+        let t = temp("lock-link");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        fs::create_dir_all(jobs.dir()).unwrap();
+        let target = t.0.join("someone-elses.txt");
+        fs::write(&target, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&target, jobs.lock_file()).unwrap();
+        let Err(StartError::Io(error)) = jobs.lock("j1") else {
+            panic!("the lock was taken through a link");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(!jobs.holds("j1"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me\n");
     }
 
     /// A running job is alive while a process holds the render for it, whatever `pid` its

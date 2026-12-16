@@ -1434,6 +1434,51 @@ async fn transcribe_checks_its_arguments_and_needs_the_tandemcut_program() {
     assert_eq!(data(&result)["error"]["code"], "NOT_FOUND");
 }
 
+/// A transcription record that is a link to `/dev/zero`, a pipe or a huge file (a cloned
+/// project can hold one) is refused at once, and left out of the list of jobs (#167).
+#[cfg(unix)]
+#[tokio::test]
+async fn transcribe_status_refuses_a_record_that_is_not_a_small_file() {
+    use tandemcut_core::transcribe_job::{TranscribeJob, TranscribeJobs};
+
+    let scratch = Scratch::new("transcribe-planted");
+    let client = connect(&scratch.0).await;
+    talk(&client).await;
+    let project = scratch.path("film.tandem.json");
+    let jobs = TranscribeJobs::of(&project);
+    let mut done = TranscribeJob::started("x1", &project);
+    done.end(json!({"ok": true, "rev": 9, "changed": false, "summary": "Transcribed c_1"}));
+    jobs.write(&done).unwrap();
+    let folder = scratch.path(".film.tandem.jobs");
+    std::os::unix::fs::symlink("/dev/zero", folder.join("xzero.transcribe.json")).unwrap();
+    std::fs::File::create(folder.join("xbig.transcribe.json"))
+        .unwrap()
+        .set_len(tandemcut_core::files::RECORD_MAX + 1)
+        .unwrap();
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(folder.join("xpipe.transcribe.json"))
+        .status()
+        .is_ok_and(|s| s.success());
+    let started = std::time::Instant::now();
+    for job in ["xzero", "xbig"].into_iter().chain(fifo.then_some("xpipe")) {
+        let result = call(&client, "transcribe_status", json!({"job": job})).await;
+        assert_eq!(result.is_error, Some(true), "{job}");
+        assert!(
+            text(&result).contains("not a regular file") || text(&result).contains("larger than"),
+            "{job}: {}",
+            text(&result)
+        );
+    }
+    let result = call(&client, "transcribe_status", json!({})).await;
+    assert!(
+        text(&result).contains("Transcribed c_1"),
+        "{}",
+        text(&result)
+    );
+    assert!(!text(&result).contains("xzero"), "{}", text(&result));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
 #[tokio::test]
 async fn transcribe_status_shows_a_job_running_done_or_failed() {
     use tandemcut_core::transcribe_job::{TranscribeJob, TranscribeJobs};

@@ -1,7 +1,7 @@
 //! The change log `film.tandem.log.jsonl` (D7): one JSON record per line, appended, never
 //! rewritten.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -131,7 +131,7 @@ fn sibling(project: &Path, name: impl Fn(&str) -> String) -> std::path::PathBuf 
 /// Reads every complete record. A last line without a newline is a write that was cut off and is
 /// ignored; any other unreadable line is an error.
 pub fn read(path: &Path) -> io::Result<Vec<Record>> {
-    let text = match fs::read_to_string(path) {
+    let text = match crate::files::read_plain(path, crate::files::LOG_MAX) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -158,12 +158,14 @@ pub fn read(path: &Path) -> io::Result<Vec<Record>> {
 /// Appends records and flushes them to disk. A cut-off last line from a crashed writer is
 /// dropped first, so the log stays one record per line.
 pub fn append(path: &Path, records: &[Record]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
+    let mut file = crate::files::open_plain(
+        path,
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false),
+    )?;
     let mut text = Vec::new();
     file.read_to_end(&mut text)?;
     let keep = text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);

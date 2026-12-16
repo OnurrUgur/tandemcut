@@ -818,11 +818,10 @@ impl Session {
     /// directly is still kept out by the lock itself; it only skips the queue.
     fn lock(&self) -> Result<File, ApplyError> {
         let open = |path: PathBuf| {
-            OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path)
+            crate::files::open_plain(
+                &path,
+                OpenOptions::new().create(true).truncate(false).write(true),
+            )
         };
         let deadline = Instant::now() + LOCK_TIMEOUT;
         let turn = open(log::turn_path(&self.path))?;

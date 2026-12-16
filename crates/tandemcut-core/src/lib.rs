@@ -5,6 +5,7 @@
 pub mod adding;
 pub mod canonical;
 pub mod caption;
+pub mod files;
 pub mod history;
 pub mod load;
 pub mod log;

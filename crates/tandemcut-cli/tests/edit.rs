@@ -1374,3 +1374,44 @@ fn caption_only_style_fields_on_a_title_warn() {
     let out = tandemcut(&dir.0, &["validate", "--json"]);
     assert_eq!(json_out(&out), json!([]));
 }
+
+/// A project folder can come from someone else. A log that is a link is never written through
+/// (the edit is refused and the file it points to stays as it was), and a project that is
+/// `/dev/zero` or a pipe is refused at once instead of read forever (#167).
+#[cfg(unix)]
+#[test]
+fn planted_links_devices_and_pipes_are_refused() {
+    let dir = Scratch::project("planted");
+    let d = &dir.0;
+    let log = d.join("film.tandem.log.jsonl");
+    // The link points to a copy of the real log, so reading it works and only the write is left
+    // to refuse.
+    let target = d.join("elsewhere.jsonl");
+    std::fs::rename(&log, &target).unwrap();
+    let kept = std::fs::read_to_string(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &log).unwrap();
+    let before = std::fs::read(d.join("film.tandem.json")).unwrap();
+    let out = tandemcut(d, &["marker", "add", "--at", "1"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a regular file"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), kept);
+    assert_eq!(std::fs::read(d.join("film.tandem.json")).unwrap(), before);
+
+    let started = std::time::Instant::now();
+    let out = tandemcut(d, &["summary", "--project", "/dev/zero"]);
+    assert!(!out.status.success());
+    let pipe = d.join("pipe.tandem.json");
+    if Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let out = tandemcut(d, &["summary", "--project", pipe.to_str().unwrap()]);
+        assert!(!out.status.success());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}

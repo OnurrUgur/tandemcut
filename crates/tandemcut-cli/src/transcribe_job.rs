@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use serde_json::{Value, json};
+use tandemcut_core::files;
 use tandemcut_core::transcribe_job::{Hold, TranscribeJob, TranscribeJobs};
 use tandemcut_whisper::models::Model;
 
@@ -203,7 +204,7 @@ pub(crate) fn run(
         Err(failure) => failure.report(true),
     };
     let _ = std::io::stdout().flush();
-    let mut outcome = std::fs::read_to_string(jobs.output(id))
+    let mut outcome = files::read_plain(&jobs.output(id), files::OUTPUT_MAX)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .unwrap_or_else(|| {

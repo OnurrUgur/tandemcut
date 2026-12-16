@@ -62,9 +62,11 @@ pub fn parse(text: &str) -> Result<Project, LoadError> {
 
 /// Reads and parses a project file.
 pub fn read_file(path: &Path) -> Result<Project, LoadError> {
-    let text = fs::read_to_string(path).map_err(|source| LoadError::Io {
-        path: path.to_owned(),
-        source,
+    let text = crate::files::read_plain(path, crate::files::PROJECT_MAX).map_err(|source| {
+        LoadError::Io {
+            path: path.to_owned(),
+            source,
+        }
     })?;
     parse(&text)
 }

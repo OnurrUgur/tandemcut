@@ -264,10 +264,6 @@ fn short(text: &str) -> String {
     }
 }
 
-/// The largest project file `complete-ids` reads: a project is far smaller, so a bigger file is
-/// not one.
-const PROJECT_MAX: u64 = 64 << 20;
-
 /// `tandemcut complete-ids -- <words>`: the IDs the word at the cursor can be, one
 /// `id<TAB>description` a line. Silent, with nothing printed, whenever there is nothing to offer.
 ///
@@ -286,10 +282,7 @@ pub fn print(cli: &Command, words: &[String], dir: &Path) {
             Err(_) => return,
         },
     };
-    let a_file = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= PROJECT_MAX);
-    if !a_file {
-        return;
-    }
+    // `read_file` refuses a device, a pipe or a huge file before opening it (#167).
     let Ok(project) = tandemcut_core::read_file(&path) else {
         return;
     };
