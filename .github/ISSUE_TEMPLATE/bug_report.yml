@@ -33,3 +33,9 @@ body:
       placeholder: macOS 15, Apple M2
     validations:
       required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: tandemcut doctor --json
+      description: Paste the output of `tandemcut doctor --json`. It lists the FFmpeg, codecs, models and cache this machine has; paths under your home folder start with ~.
+      render: json
