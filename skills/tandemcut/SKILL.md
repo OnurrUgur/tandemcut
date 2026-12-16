@@ -197,9 +197,10 @@ captions with word times. After a change of size, set the look again.
 
 ## Changing the shape
 
-`tandemcut settings --preset vertical` (or `horizontal`, `square`; `set_settings` with `width` and
-`height` over MCP) changes the output size. Video and image clips stay on screen by their
-`framing`: video fills the frame and crops the edges, images fit inside it. A caption or title
+`tandemcut settings --preset vertical` (or `horizontal`, `square`; over MCP `set_settings
+{"preset": "square"}`, or `width` and `height`) changes the output size. Video and image
+clips stay on screen by their `framing`: video fills the frame and crops the edges, images fit
+inside it. A caption or title
 line wider than the new frame wraps into lines of even length, and one that fits stays as it is;
 a track's `max_chars` still breaks its captions at that many characters. Default sizes
 follow the output height, but a size you set in pixels (`text add --size`, `subs style --preset`,
