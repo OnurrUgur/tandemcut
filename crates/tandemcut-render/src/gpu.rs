@@ -5,9 +5,10 @@
 //! geometry and 16-bit images made ready.
 //!
 //! - **Upload.** An NV12 frame becomes two textures (luma, and chroma as two channels at half
-//!   size), an RGBA image one, of its own 8-bit texels. Each layer has a slot that keeps its
-//!   textures; a frame that shows again (a still image, a held video frame) is not uploaded
-//!   again. A frame that composes no layers lets every slot go
+//!   size), an RGBA image one, of its own 8-bit texels. Slots keep textures from frame
+//!   to frame, matched to the layers by the frame they hold: a frame that shows again (a still
+//!   image, a held video frame) is not uploaded again, even when a layer below it has gone. A
+//!   frame that composes no layers lets every slot go
 //!   ([`GpuCompositor::forget_images`]), as the CPU lets go of its images made ready.
 //! - **Compose.** Compute shaders (`compose.wgsl`) work in BT.709 limited-range Y'CbCr floats, as
 //!   the CPU does: the background, then each layer bottom to top, sampled bilinearly from the raw
@@ -19,14 +20,17 @@
 //!   to the encoder.
 //!
 //! One device serves the whole process ([`shared`]); every render's compositor has buffers of
-//! its own on it. Captions are drawn afterwards on the CPU, as for the CPU engine, so both
+//! its own on it. The engine is chosen on the adapter alone ([`adapter`]), before any device
+//! starts. What wgpu reports outside an error scope, and the device's loss, end the render with
+//! an error ([`Trouble`]), and a frame waits at most [`READ_BACK_WAIT`] to come back. Captions are drawn afterwards on the CPU, as for the CPU engine, so both
 //! engines draw them the same.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use tandemcut_media::{Error, PixelFormat, Plane, VideoFrame, Yuv};
 
@@ -35,9 +39,120 @@ use crate::compose::{Look, Mapping};
 /// Frames on the GPU at once, each with a staging buffer of its own to be read back through.
 pub(crate) const RING: usize = 3;
 
+/// The longest [`GpuCompositor::take`] waits for a frame. A 4K frame of many layers takes well
+/// under a second even on a software adapter.
+const READ_BACK_WAIT: Duration = Duration::from_secs(10);
+
 /// Bytes of the shader's `Frame` and `Layer` uniforms.
 const FRAME_UNIFORM: u64 = 32;
 const LAYER_UNIFORM: u64 = 80;
+
+/// What a GPU takes: frames and pictures up to the sizes its limits allow.
+pub(crate) struct Capacity {
+    /// The adapter's name, to say which GPU refused.
+    name: String,
+    limits: wgpu::Limits,
+}
+
+impl Capacity {
+    /// Whether frames of `width` × `height` fit in this GPU's buffers, or why not.
+    pub(crate) fn frame_fits(&self, width: u32, height: u32) -> Result<(), String> {
+        let pixels = u64::from(width) * u64::from(height);
+        // Luma as `f32` is the largest buffer.
+        if pixels * 4 > self.limits.max_storage_buffer_binding_size
+            || pixels * 4 > self.limits.max_buffer_size
+        {
+            return Err(format!(
+                "{width}×{height} is too large for the GPU {}",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// The longest side of a picture this GPU takes.
+    pub(crate) fn max_picture_side(&self) -> u32 {
+        self.limits.max_texture_dimension_2d
+    }
+
+    /// Whether a picture of `width` × `height` fits in a texture of this GPU, or why not, as
+    /// "a {width}×{height} picture does not fit …".
+    pub(crate) fn picture_fits(&self, width: u32, height: u32) -> Result<(), String> {
+        let max = self.max_picture_side();
+        if width == 0 || height == 0 || width > max || height > max {
+            return Err(format!(
+                "a {width}×{height} picture does not fit in a texture of the GPU {} (at most {max} a side)",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The GPU adapter of this process, found once without starting a device on it (#140): the
+/// engine is chosen by it alone, so `render --detach` does not start a device in the process
+/// that only starts the job.
+pub(crate) struct Adapter {
+    adapter: wgpu::Adapter,
+    name: String,
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    /// The limits of the device [`shared`] starts on it, which asks for all the adapter allows.
+    pub(crate) capacity: Capacity,
+}
+
+/// The process's GPU adapter, found on first use; why there is none, when there is none.
+pub(crate) fn adapter() -> Result<&'static Adapter, String> {
+    static ADAPTER: OnceLock<Result<Adapter, String>> = OnceLock::new();
+    ADAPTER
+        .get_or_init(Adapter::find)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+impl Adapter {
+    fn find() -> Result<Adapter, String> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let info = adapter.get_info();
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            return Err(format!("the GPU {} has no compute shaders", info.name));
+        }
+        let capacity = Capacity {
+            name: info.name.clone(),
+            limits: adapter.limits(),
+        };
+        Ok(Adapter {
+            adapter,
+            name: info.name,
+            backend: info.backend,
+            device_type: info.device_type,
+            capacity,
+        })
+    }
+}
+
+/// What wgpu reported outside the error scopes of [`GpuCompositor::submit`]: an error no scope
+/// caught (an out-of-memory error while a frame was read back, say), and the loss of the
+/// device. Without handlers of its own, wgpu panics on the first and the job ends as "killed
+/// or crashed" (#140); here both come back as an [`Error`] at the next `submit` or `take`.
+#[derive(Default)]
+struct Trouble {
+    /// The first error no scope caught, until it is reported: once, to whichever render of the
+    /// process asks first.
+    uncaught: Option<String>,
+    /// Why the device was lost. It stays lost: every later call fails.
+    lost: Option<String>,
+}
 
 /// The wgpu device the GPU compositors of this process share, with the compositor's pipelines.
 pub(crate) struct Gpu {
@@ -45,8 +160,8 @@ pub(crate) struct Gpu {
     queue: wgpu::Queue,
     /// The adapter's name, backend and kind.
     name: String,
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    capacity: Capacity,
+    trouble: Arc<Mutex<Trouble>>,
     frame_layout: wgpu::BindGroupLayout,
     layer_layout: wgpu::BindGroupLayout,
     clear: wgpu::ComputePipeline,
@@ -61,7 +176,8 @@ pub(crate) struct Gpu {
     blank: wgpu::TextureView,
 }
 
-/// The process's GPU, started on first use; why there is none, when there is none.
+/// The process's GPU, started on first use on [`adapter`]; why there is none, when there is
+/// none.
 pub(crate) fn shared() -> Result<&'static Gpu, String> {
     static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
     GPU.get_or_init(Gpu::new).as_ref().map_err(Clone::clone)
@@ -70,13 +186,13 @@ pub(crate) fn shared() -> Result<&'static Gpu, String> {
 /// The GPU adapter the GPU engine renders on, as "name (backend, type)", or why there is none.
 /// `WGPU_BACKEND` (such as `vulkan` or `metal`) limits where it looks.
 pub fn gpu_adapter() -> Result<String, String> {
-    shared().map(|gpu| format!("{} ({:?}, {:?})", gpu.name, gpu.backend, gpu.device_type))
+    adapter().map(|a| format!("{} ({:?}, {:?})", a.name, a.backend, a.device_type))
 }
 
 /// Whether the GPU is real hardware: a software adapter (such as Mesa's lavapipe) composes no
 /// faster than the CPU engine, so the default leaves it alone.
 pub(crate) fn has_hardware_gpu() -> bool {
-    shared().is_ok_and(|gpu| gpu.device_type != wgpu::DeviceType::Cpu)
+    adapter().is_ok_and(|a| a.device_type != wgpu::DeviceType::Cpu)
 }
 
 /// Waits for a wgpu future. On the native backends they are ready at once or after a
@@ -94,79 +210,59 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 impl Gpu {
     fn new() -> Result<Gpu, String> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
-        let info = adapter.get_info();
-        if !adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-        {
-            return Err(format!("the GPU {} has no compute shaders", info.name));
-        }
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let found = adapter()?;
+        let (device, queue) = block_on(found.adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("tandemcut compositor"),
             // As large as the adapter allows: textures and buffers grow with the picture.
-            required_limits: adapter.limits(),
+            required_limits: found.capacity.limits.clone(),
             ..Default::default()
         }))
-        .map_err(|e| format!("the GPU {} did not start: {e}", info.name))?;
-        Ok(Gpu::on(
-            device,
-            queue,
-            info.name,
-            info.backend,
-            info.device_type,
-        ))
+        .map_err(|e| format!("the GPU {} did not start: {e}", found.name))?;
+        Ok(Gpu::on(device, queue, found.name.clone()))
     }
 
-    /// Whether frames of `width` × `height` fit in this GPU's buffers, or why not.
-    pub(crate) fn frame_fits(&self, width: u32, height: u32) -> Result<(), String> {
-        let pixels = u64::from(width) * u64::from(height);
-        let limits = self.device.limits();
-        // Luma as `f32` is the largest buffer.
-        if pixels * 4 > limits.max_storage_buffer_binding_size
-            || pixels * 4 > limits.max_buffer_size
-        {
-            return Err(format!(
-                "{width}×{height} is too large for the GPU {}",
+    /// An error wgpu reported outside a scope, or the device's loss, as an [`Error`] that
+    /// names the GPU.
+    fn trouble(&self) -> Result<(), Error> {
+        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(why) = &trouble.lost {
+            return Err(Error::Media(format!(
+                "the GPU {} was lost: {why}",
                 self.name
-            ));
+            )));
         }
-        Ok(())
-    }
-
-    /// The longest side of a picture this GPU takes.
-    pub(crate) fn max_picture_side(&self) -> u32 {
-        self.device.limits().max_texture_dimension_2d
-    }
-
-    /// Whether a picture of `width` × `height` fits in a texture of this GPU, or why not, as
-    /// "a {width}×{height} picture does not fit …".
-    pub(crate) fn picture_fits(&self, width: u32, height: u32) -> Result<(), String> {
-        let max = self.max_picture_side();
-        if width == 0 || height == 0 || width > max || height > max {
-            return Err(format!(
-                "a {width}×{height} picture does not fit in a texture of the GPU {} (at most {max} a side)",
+        if let Some(error) = trouble.uncaught.take() {
+            return Err(Error::Media(format!(
+                "the GPU {} failed: {error}",
                 self.name
-            ));
+            )));
         }
         Ok(())
     }
 
     /// The compositor's pipelines on `device`.
-    fn on(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        name: String,
-        backend: wgpu::Backend,
-        device_type: wgpu::DeviceType,
-    ) -> Gpu {
+    fn on(device: wgpu::Device, queue: wgpu::Queue, name: String) -> Gpu {
+        let trouble = Arc::new(Mutex::new(Trouble::default()));
+        let caught = Arc::clone(&trouble);
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            let mut trouble = caught.lock().unwrap_or_else(PoisonError::into_inner);
+            trouble.uncaught.get_or_insert_with(|| error.to_string());
+        }));
+        let lost = Arc::clone(&trouble);
+        device.set_device_lost_callback(move |reason, message| {
+            let mut trouble = lost.lock().unwrap_or_else(PoisonError::into_inner);
+            trouble.lost.get_or_insert(match reason {
+                wgpu::DeviceLostReason::Destroyed => "the device was destroyed".to_string(),
+                wgpu::DeviceLostReason::Unknown if message.is_empty() => {
+                    "no reason given".to_string()
+                }
+                wgpu::DeviceLostReason::Unknown => message,
+            });
+        });
+        let capacity = Capacity {
+            name: name.clone(),
+            limits: device.limits(),
+        };
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -242,8 +338,8 @@ impl Gpu {
             device,
             queue,
             name,
-            backend,
-            device_type,
+            capacity,
+            trouble,
             frame_layout,
             layer_layout,
             clear,
@@ -289,6 +385,46 @@ struct Slot {
     group: wgpu::BindGroup,
 }
 
+impl Slot {
+    /// Whether its textures have the size and format of `frame`'s planes.
+    fn fits(&self, frame: &VideoFrame) -> bool {
+        let planes = planes(frame);
+        self.textures.len() == planes.len()
+            && self
+                .textures
+                .iter()
+                .zip(&planes)
+                .all(|(t, p)| t.format() == p.0 && t.width() == p.1 && t.height() == p.2)
+    }
+}
+
+/// The textures `frame` is uploaded to: format, width, height and bytes a texel of each plane.
+fn planes(frame: &VideoFrame) -> Vec<(wgpu::TextureFormat, u32, u32, u32)> {
+    let (w, h) = (frame.width, frame.height);
+    match frame.format {
+        PixelFormat::Nv12 => vec![
+            (wgpu::TextureFormat::R8Uint, w, h, 1),
+            (
+                wgpu::TextureFormat::Rg8Uint,
+                w.div_ceil(2),
+                h.div_ceil(2),
+                2,
+            ),
+        ],
+        PixelFormat::Rgba => vec![(wgpu::TextureFormat::Rgba8Uint, w, h, 4)],
+    }
+}
+
+/// A layer that shows in a frame, before it has a slot: its frame, the bytes of its `Layer`
+/// uniform, its blocks to dispatch, across and down, and whether it is blended with the layer
+/// drawn before it.
+struct Showing<'a> {
+    frame: &'a Arc<VideoFrame>,
+    params: Vec<u8>,
+    blocks: (u32, u32),
+    with_previous: bool,
+}
+
 /// A frame on the GPU, on its way back.
 struct InFlight {
     buffer: usize,
@@ -312,12 +448,17 @@ pub(crate) struct GpuCompositor {
     /// Workgroups of the `pack` dispatch, across and down.
     pack_groups: (u32, u32),
     slots: Vec<Slot>,
+    /// Frames written to a slot's textures, for the tests.
+    #[cfg(test)]
+    uploads: usize,
     ring: Vec<wgpu::Buffer>,
     next_buffer: usize,
     in_flight: VecDeque<InFlight>,
     /// The planes below a cross-fade and their bind group, made at the first one (#28): most
     /// renders have none, and they take 6 bytes a pixel.
     kept: Option<wgpu::BindGroup>,
+    /// The longest [`GpuCompositor::take`] waits: [`READ_BACK_WAIT`].
+    wait: Duration,
 }
 
 impl GpuCompositor {
@@ -335,7 +476,8 @@ impl GpuCompositor {
         background: Yuv,
     ) -> Result<GpuCompositor, Error> {
         let device = &gpu.device;
-        gpu.frame_fits(width, height)
+        gpu.capacity
+            .frame_fits(width, height)
             .map_err(|why| Error::Media(format!("{why}: use --engine cpu")))?;
         let pixels = u64::from(width) * u64::from(height);
         let limits = device.limits();
@@ -414,10 +556,13 @@ impl GpuCompositor {
             padded,
             pack_groups,
             slots: Vec::new(),
+            #[cfg(test)]
+            uploads: 0,
             ring,
             next_buffer: 0,
             in_flight: VecDeque::new(),
             kept: None,
+            wait: READ_BACK_WAIT,
         })
     }
 
@@ -455,13 +600,15 @@ impl GpuCompositor {
             ));
         }
         let gpu = self.gpu;
+        gpu.trouble()?;
         let device = &gpu.device;
         let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
-        // Each layer that shows: its slot, its blocks to dispatch, and whether it is blended
-        // with the one drawn before it (only while that one shows, as on the CPU).
-        let mut drawn: Vec<(usize, (u32, u32), bool)> = Vec::with_capacity(layers.len());
+        // Each layer that shows: its frame, its uniform's bytes, its blocks to dispatch, and
+        // whether it is blended with the one drawn before it (only while that one shows, as on
+        // the CPU).
+        let mut shown: Vec<Showing<'_>> = Vec::with_capacity(layers.len());
         let mut previous_shows = false;
         for (frame, look) in layers {
             let map = Mapping::new((frame.width, frame.height), (self.width, self.height), look);
@@ -476,8 +623,6 @@ impl GpuCompositor {
                 (right.div_ceil(2) - left / 2) as u32,
                 (bottom.div_ceil(2) - top / 2) as u32,
             );
-            let slot = drawn.len();
-            self.upload(slot, frame)?;
             let (m, b, k, crop) = map.parts();
             let mut values = Vec::with_capacity(LAYER_UNIFORM as usize);
             let opacity = look.opacity.clamp(0.0, 1.0);
@@ -494,8 +639,21 @@ impl GpuCompositor {
             for v in [kind, first.0, first.1, 0] {
                 values.extend(v.to_le_bytes());
             }
-            gpu.queue.write_buffer(&self.slots[slot].params, 0, &values);
-            drawn.push((slot, blocks, with_previous));
+            shown.push(Showing {
+                frame,
+                params: values,
+                blocks,
+                with_previous,
+            });
+        }
+        let frames: Vec<&Arc<VideoFrame>> = shown.iter().map(|s| s.frame).collect();
+        let slots = self.place(&frames);
+        let mut drawn: Vec<(usize, (u32, u32), bool)> = Vec::with_capacity(shown.len());
+        for (layer, slot) in shown.into_iter().zip(slots) {
+            self.upload(slot, layer.frame)?;
+            gpu.queue
+                .write_buffer(&self.slots[slot].params, 0, &layer.params);
+            drawn.push((slot, layer.blocks, layer.with_previous));
         }
         if drawn.iter().any(|d| d.2) && self.kept.is_none() {
             let pixels = u64::from(self.width) * u64::from(self.height);
@@ -580,6 +738,7 @@ impl GpuCompositor {
         });
 
         let failed = block_on(validation.pop()).or(block_on(out_of_memory.pop()));
+        gpu.trouble()?;
         if let Some(e) = failed {
             return Err(Error::Media(format!("the GPU compositor failed: {e}")));
         }
@@ -592,26 +751,50 @@ impl GpuCompositor {
         Ok(())
     }
 
-    /// The oldest frame submitted, waiting for the GPU to finish it.
+    /// The oldest frame submitted, waiting for the GPU to finish it: at most [`READ_BACK_WAIT`],
+    /// so a GPU that hangs ends the render with an error rather than holding it for good.
     pub(crate) fn take(&mut self) -> Result<VideoFrame, Error> {
         let Some(frame) = self.in_flight.pop_front() else {
             return Err(Error::Media("no frame is on the GPU".into()));
         };
-        let device = &self.gpu.device;
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: frame.submission,
-                timeout: None,
-            })
-            .map_err(|e| Error::Media(format!("the GPU did not finish a frame: {e}")))?;
+        let gpu = self.gpu;
+        gpu.trouble()?;
+        let device = &gpu.device;
+        let deadline = Instant::now() + self.wait;
+        let too_long = || {
+            Error::Media(format!(
+                "the GPU {} did not finish a frame in {} s",
+                gpu.name,
+                self.wait.as_secs_f64()
+            ))
+        };
+        let waited = device.poll(wgpu::PollType::Wait {
+            submission_index: frame.submission,
+            timeout: Some(self.wait),
+        });
+        gpu.trouble()?;
+        match waited {
+            Ok(_) => {}
+            Err(wgpu::PollError::Timeout) => return Err(too_long()),
+            Err(e) => {
+                return Err(Error::Media(format!(
+                    "the GPU {} did not finish a frame: {e}",
+                    gpu.name
+                )));
+            }
+        }
         // The map's callback runs in the poll that saw the frame finish.
         let mapped = loop {
             match frame.mapped.try_recv() {
                 Ok(result) => break result,
                 Err(mpsc::TryRecvError::Empty) => {
+                    if Instant::now() >= deadline {
+                        return Err(too_long());
+                    }
                     device
                         .poll(wgpu::PollType::Poll)
                         .map_err(|e| Error::Media(format!("the GPU stopped: {e}")))?;
+                    gpu.trouble()?;
                     std::thread::yield_now();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -662,37 +845,61 @@ impl GpuCompositor {
         self.take()
     }
 
+    /// The slot of each of `frames`, a frame's layers bottom to top, matched by what they show
+    /// rather than where they are drawn (#140): the slot that holds the frame already, so it is
+    /// not uploaded again; else one free with textures of its size and format, written over;
+    /// else any one free, its textures made anew; else a new one (`self.slots.len()` and up).
+    /// So a lower layer that goes away does not send the layers above it to other slots. The
+    /// compositor does not see tracks, and a transition shows two layers of one track, so the
+    /// frames are what it keys by.
+    fn place(&self, frames: &[&Arc<VideoFrame>]) -> Vec<usize> {
+        let mut free = vec![true; self.slots.len()];
+        let mut placed: Vec<Option<usize>> = vec![None; frames.len()];
+        let mut pick = |placed: &mut Vec<Option<usize>>,
+                        fits: &dyn Fn(&Slot, &VideoFrame) -> bool| {
+            for (i, frame) in frames.iter().enumerate() {
+                if placed[i].is_some() {
+                    continue;
+                }
+                let found = (0..self.slots.len()).find(|&s| free[s] && fits(&self.slots[s], frame));
+                if let Some(s) = found {
+                    free[s] = false;
+                    placed[i] = Some(s);
+                }
+            }
+        };
+        pick(&mut placed, &|slot, frame| {
+            std::ptr::eq(Arc::as_ptr(&slot.frame), frame)
+        });
+        pick(&mut placed, &|slot, frame| slot.fits(frame));
+        pick(&mut placed, &|_, _| true);
+        let mut next = self.slots.len();
+        placed
+            .into_iter()
+            .map(|p| {
+                p.unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect()
+    }
+
     /// Puts `frame` in slot `slot`'s textures, unless it is the frame already there, making the
     /// textures anew when its size or format changed.
     fn upload(&mut self, slot: usize, frame: &Arc<VideoFrame>) -> Result<(), Error> {
         let gpu = self.gpu;
         let (w, h) = (frame.width, frame.height);
-        gpu.picture_fits(w, h)
+        gpu.capacity
+            .picture_fits(w, h)
             .map_err(|why| Error::Media(format!("{why}: use --engine cpu")))?;
-        let planes: Vec<(wgpu::TextureFormat, u32, u32, u32)> = match frame.format {
-            PixelFormat::Nv12 => vec![
-                (wgpu::TextureFormat::R8Uint, w, h, 1),
-                (
-                    wgpu::TextureFormat::Rg8Uint,
-                    w.div_ceil(2),
-                    h.div_ceil(2),
-                    2,
-                ),
-            ],
-            PixelFormat::Rgba => vec![(wgpu::TextureFormat::Rgba8Uint, w, h, 4)],
-        };
+        let planes = planes(frame);
         if let Some(s) = self.slots.get(slot)
             && Arc::ptr_eq(&s.frame, frame)
         {
             return Ok(());
         }
-        let same_shape = self.slots.get(slot).is_some_and(|s| {
-            s.textures.len() == planes.len()
-                && s.textures
-                    .iter()
-                    .zip(&planes)
-                    .all(|(t, p)| t.format() == p.0 && t.width() == p.1 && t.height() == p.2)
-        });
+        let same_shape = self.slots.get(slot).is_some_and(|s| s.fits(frame));
         if !same_shape {
             let textures: Vec<wgpu::Texture> = planes
                 .iter()
@@ -741,6 +948,10 @@ impl GpuCompositor {
             } else {
                 self.slots.push(made);
             }
+        }
+        #[cfg(test)]
+        {
+            self.uploads += 1;
         }
         let s = &mut self.slots[slot];
         s.frame = Arc::clone(frame);
@@ -1012,14 +1223,7 @@ pub(crate) mod tests {
         // wgpu's noop backend runs nothing but checks every call as a real device does: the
         // layouts against the shaders, the buffers' uses, the copies and the mapping. It reads
         // back what its buffers held, zeros.
-        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
-        let gpu: &'static Gpu = Box::leak(Box::new(Gpu::on(
-            device,
-            queue,
-            "noop".into(),
-            wgpu::Backend::Noop,
-            wgpu::DeviceType::Cpu,
-        )));
+        let gpu = noop();
         let (w, h) = (34, 18);
         let mut compositor = GpuCompositor::on(gpu, w, h, Yuv::from_rgb(1, 2, 3)).unwrap();
         let video = Arc::new(nv12(21, 13, 0));
@@ -1089,6 +1293,94 @@ pub(crate) mod tests {
             .submit(&[(Arc::new(huge), look(Framing::Fill))])
             .unwrap_err();
         assert!(error.to_string().contains("--engine cpu"), "{error}");
+    }
+
+    /// A GPU on wgpu's noop backend, for the tests that need no frame's values.
+    fn noop() -> &'static Gpu {
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+        Box::leak(Box::new(Gpu::on(device, queue, "noop".into())))
+    }
+
+    #[test]
+    fn an_error_outside_the_scopes_ends_the_render_with_an_error_not_a_panic() {
+        let gpu = noop();
+        let mut compositor = GpuCompositor::on(gpu, 16, 8, Yuv::from_rgb(0, 0, 0)).unwrap();
+        let layers = [(Arc::new(nv12(16, 8, 0)), look(Framing::Fill))];
+        compositor.compose(&layers).unwrap();
+        // A write at an offset wgpu refuses, outside any error scope: wgpu's own handler would
+        // panic here. The next frame fails with it, once.
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&buffer, 3, &[0; 4]);
+        let error = compositor.submit(&layers).unwrap_err().to_string();
+        assert!(error.starts_with("the GPU noop failed: "), "{error}");
+        compositor.compose(&layers).unwrap();
+        // A frame on the GPU when the device is lost does not come back, and nothing after it.
+        compositor.submit(&layers).unwrap();
+        gpu.device.destroy();
+        let error = compositor.take().unwrap_err().to_string();
+        assert_eq!(
+            error, "the GPU noop was lost: the device was destroyed",
+            "{error}"
+        );
+        let error = compositor.submit(&layers).unwrap_err().to_string();
+        assert!(error.starts_with("the GPU noop was lost"), "{error}");
+    }
+
+    #[test]
+    fn a_frame_the_gpu_does_not_finish_in_time_is_an_error() {
+        let mut compositor = GpuCompositor::on(noop(), 16, 8, Yuv::from_rgb(0, 0, 0)).unwrap();
+        compositor.wait = Duration::from_millis(50);
+        compositor
+            .submit(&[(Arc::new(nv12(16, 8, 0)), look(Framing::Fill))])
+            .unwrap();
+        // A read-back that never comes, as from a GPU that hangs.
+        let (_held, never) = mpsc::channel();
+        compositor.in_flight[0].mapped = never;
+        let started = Instant::now();
+        let error = compositor.take().unwrap_err().to_string();
+        assert_eq!(error, "the GPU noop did not finish a frame in 0.05 s");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_layer_keeps_its_textures_when_a_layer_below_it_goes() {
+        let mut compositor = GpuCompositor::on(noop(), 34, 18, Yuv::from_rgb(0, 0, 0)).unwrap();
+        let video = Arc::new(nv12(21, 13, 0));
+        let logo = Arc::new(rgba(9, 7));
+        let badge = Arc::new(rgba(5, 3));
+        let fit = look(Framing::Fit);
+        let all = [
+            (Arc::clone(&video), fit),
+            (Arc::clone(&logo), fit),
+            (Arc::clone(&badge), fit),
+        ];
+        compositor.compose(&all).unwrap();
+        assert_eq!((compositor.uploads, compositor.slots_held()), (3, 3));
+        // The video goes: the two images above it stay in their slots, not uploaded again (by
+        // draw position, both would move down a slot and be uploaded anew).
+        compositor
+            .compose(&[(Arc::clone(&logo), fit), (Arc::clone(&badge), fit)])
+            .unwrap();
+        assert_eq!((compositor.uploads, compositor.slots_held()), (3, 3));
+        // A new video frame takes the free slot of its size: written, with no new slot.
+        compositor
+            .compose(&[
+                (Arc::new(nv12(21, 13, 1)), fit),
+                (Arc::clone(&logo), fit),
+                (Arc::clone(&badge), fit),
+            ])
+            .unwrap();
+        assert_eq!((compositor.uploads, compositor.slots_held()), (4, 3));
+        // The same image on two layers: one slot holds it, the other is written.
+        compositor
+            .compose(&[(Arc::clone(&logo), fit), (Arc::clone(&logo), fit)])
+            .unwrap();
+        assert_eq!((compositor.uploads, compositor.slots_held()), (5, 3));
     }
 
     #[test]
