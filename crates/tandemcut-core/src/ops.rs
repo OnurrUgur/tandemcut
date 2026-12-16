@@ -785,6 +785,25 @@ fn named_path(before: &Value, after: &Value, pointer: &str) -> String {
     parts.join(".")
 }
 
+/// The IDs of the text clips the operations add or change. An `add_text` without an ID is left
+/// out: its ID is among the created ones.
+pub fn text_clip_ids(ops: &[Op]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for op in ops {
+        match op {
+            Op::AddText { clip, .. } => {
+                if let Some(id) = clip.get("id").and_then(Value::as_str) {
+                    ids.push(id.to_owned());
+                }
+            }
+            Op::SetText(args) => ids.push(args.id.clone()),
+            Op::Batch { ops } => ids.extend(text_clip_ids(ops)),
+            _ => {}
+        }
+    }
+    ids
+}
+
 /// The values an operation depends on, read from the project before it is applied, as
 /// `path → value` (`null` when absent). Paths name things by ID: `clips.c12.out`,
 /// `tracks.t1.locked`, `settings.fps`; a path without a field (`clips.c12`) means the whole thing,

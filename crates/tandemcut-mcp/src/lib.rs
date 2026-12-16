@@ -759,6 +759,7 @@ impl State {
             .or(seen)
             .ok_or_else(|| Failure::new("READ_FIRST", READ_FIRST))?;
         let path = session.path().to_owned();
+        let mut text_clips = tandemcut_core::ops::text_clip_ids(&ops);
         let Applied {
             rev,
             created_ids,
@@ -766,7 +767,13 @@ impl State {
         } = session
             .apply(ops, base)
             .map_err(|e| apply_failure(e, Some((&path, false))))?;
-        let warnings = tandemcut_core::validate(session.project());
+        // Old problems, and fields the text clips just written set but do not use (#150).
+        text_clips.extend(created_ids.iter().cloned());
+        let mut warnings = tandemcut_core::validate(session.project());
+        warnings.extend(tandemcut_core::unused_fields(
+            session.project(),
+            Some(&text_clips),
+        ));
         self.advance_seen(base, rev);
         let mut text = if changed == 0 {
             format!("Nothing changed: it is already that way, so nothing was logged (rev {rev}).")
@@ -800,14 +807,8 @@ impl State {
             )));
         }
         let preset = match args.string("preset")?.as_deref() {
-            None | Some("vertical") => Preset::Vertical,
-            Some("horizontal") => Preset::Horizontal,
-            Some("square") => Preset::Square,
-            Some(other) => {
-                return Err(Failure::bad_input(format!(
-                    "unknown preset {other:?}; use vertical, horizontal or square"
-                )));
-            }
+            None => Preset::Vertical,
+            Some(name) => size_preset(name)?,
         };
         let fps = match args.0.get("fps") {
             None | Some(Value::Null) => 30.0,
@@ -930,26 +931,34 @@ impl State {
     fn validate(&mut self) -> Outcome {
         let path = self.path()?;
         let file = file_name(&path);
-        let issues: Vec<Issue> = match tandemcut_core::read_file(&path) {
-            Ok(project) => tandemcut_core::validate(&project),
+        let (issues, warnings): (Vec<Issue>, Vec<Issue>) = match tandemcut_core::read_file(&path) {
+            Ok(project) => (
+                tandemcut_core::validate(&project),
+                tandemcut_core::unused_fields(&project, None),
+            ),
             Err(LoadError::Io { source, .. }) => {
                 return Err(Failure::new(
                     "ERROR",
                     format!("cannot read {file}: {source}"),
                 ));
             }
-            Err(e) => vec![e.to_issue()],
+            Err(e) => (vec![e.to_issue()], Vec::new()),
         };
-        let text = if issues.is_empty() {
+        let mut text = if issues.is_empty() {
             format!("{file} is valid.")
         } else {
             let mut lines: Vec<String> = issues.iter().map(ToString::to_string).collect();
             lines.push(format!("{file} has {} problem(s).", issues.len()));
             lines.join("\n")
         };
+        // Fields that do nothing do not make the file invalid (#150).
+        for w in &warnings {
+            text.push_str(&format!("\nWarning: {w}"));
+        }
         Ok(Reply::new(text)
             .with("valid", json!(issues.is_empty()))
-            .with("issues", json!(issues)))
+            .with("issues", json!(issues))
+            .with("warnings", json!(warnings)))
     }
 
     /// Probes the files and adds them as assets, and as clips one after another when a track is
@@ -1517,6 +1526,22 @@ impl Args {
 fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>), Failure> {
     let base = Args(args.clone()).base()?;
     args.remove("base");
+    if name == "set_settings"
+        && let Some(preset) = args.remove("preset")
+    {
+        // A size by name, as `new_project` and `tandemcut settings --preset` take it (#149).
+        if args.contains_key("width") || args.contains_key("height") {
+            return Err(Failure::bad_input(
+                "give either preset or width and height, not both",
+            ));
+        }
+        let Value::String(preset) = preset else {
+            return Err(Failure::bad_input("preset must be a string"));
+        };
+        let (width, height) = size_preset(&preset)?.size();
+        args.insert("width".into(), json!(width));
+        args.insert("height".into(), json!(height));
+    }
     if args.contains_key("prune") {
         return Err(Failure::bad_input("prune is not an argument of this tool"));
     }
@@ -1526,6 +1551,16 @@ fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>
     let op =
         Op::from_parts(name, &value).map_err(|e| Failure::bad_input(format!("{name}: {e}")))?;
     Ok((op, base))
+}
+
+/// The output size preset with this name, or a bad input that lists the names.
+fn size_preset(name: &str) -> Result<Preset, Failure> {
+    Preset::from_name(name).ok_or_else(|| {
+        Failure::bad_input(format!(
+            "unknown preset {name:?}; use {}",
+            Preset::NAMES.join(", ")
+        ))
+    })
 }
 
 /// Checks the number fields of an object of arguments (see [`NUMBER_FIELDS`]) and of the known

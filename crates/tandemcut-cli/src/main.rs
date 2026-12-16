@@ -385,13 +385,21 @@ fn validate(file: Option<PathBuf>, json: bool) -> Result<ExitCode> {
         Some(path) => path,
         None => find_project(Path::new("."))?,
     };
-    let issues: Vec<Issue> = match tandemcut_core::read_file(&path) {
-        Ok(project) => tandemcut_core::validate(&project),
+    let (issues, warnings): (Vec<Issue>, Vec<Issue>) = match tandemcut_core::read_file(&path) {
+        Ok(project) => (
+            tandemcut_core::validate(&project),
+            tandemcut_core::unused_fields(&project, None),
+        ),
         Err(tandemcut_core::LoadError::Io { source, .. }) => {
             return Err(source).with_context(|| format!("cannot read {}", path.display()));
         }
-        Err(e) => vec![e.to_issue()],
+        Err(e) => (vec![e.to_issue()], Vec::new()),
     };
+    // Fields that do nothing do not make the file invalid, and stay out of the JSON list of
+    // problems (#150).
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&issues)?);
     } else if issues.is_empty() {

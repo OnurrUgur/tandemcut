@@ -183,7 +183,9 @@ and `--y` put its center, from 0 (left/top) to 1 (right/bottom). `--fade`
 fades it in, out or both over 0.3 seconds. `--family` names a font installed on the computer,
 `--font` a font asset. Over MCP, `add_text` and `set_text` take `text`, `style`, `position` and
 `animation` as the project file has them; `set_text` replaces a whole `style`, so send the fields
-you keep too. Look at a frame in the middle of the title before you render.
+you keep too. A title is placed by `position`: `style.y`, `box`, `uppercase`, `highlight` and
+`max_chars` are for captions, and the reply warns when a title sets them. Look at a frame in
+the middle of the title before you render.
 
 Captions have three looks, `clean`, `bold-highlight` and `boxed`: `tandemcut subs style --preset
 bold-highlight`, or over MCP `style_captions {"preset": "bold-highlight"}`, sizes one for the
@@ -192,9 +194,10 @@ captions with word times. After a change of size, set the look again.
 
 ## Changing the shape
 
-`tandemcut settings --preset vertical` (or `horizontal`, `square`; `set_settings` with `width` and
-`height` over MCP) changes the output size. Video and image clips stay on screen by their
-`framing`: video fills the frame and crops the edges, images fit inside it. A caption or title
+`tandemcut settings --preset vertical` (or `horizontal`, `square`; over MCP `set_settings
+{"preset": "square"}`, or `width` and `height`) changes the output size. Video and image
+clips stay on screen by their `framing`: video fills the frame and crops the edges, images fit
+inside it. A caption or title
 line wider than the new frame wraps into lines of even length, and one that fits stays as it is;
 a track's `max_chars` still breaks its captions at that many characters. Default sizes
 follow the output height, but a size you set in pixels (`text add --size`, `subs style --preset`,

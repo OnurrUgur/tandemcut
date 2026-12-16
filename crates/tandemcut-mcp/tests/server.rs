@@ -1920,6 +1920,80 @@ async fn render_status_reads_the_jobs_record() {
     client.cancel().await.unwrap();
 }
 
+/// A text clip's style fields that only subtitle tracks use are valid but do nothing: the edit
+/// goes through with a warning, and `validate` lists them as warnings (#150).
+#[tokio::test]
+async fn caption_only_style_fields_on_a_title_warn() {
+    let scratch = Scratch::new("unused-style");
+    let client = connect(&scratch.0).await;
+    ok(&client, "new_project", json!({"name": "film"})).await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_title", "kind": "text"}}),
+    )
+    .await;
+    let added = call(
+        &client,
+        "add_text",
+        json!({"track": "t_title", "clip": {"text": "Hello", "start": 0, "duration": 2,
+            "style": {"size": 96, "y": 0.15}}}),
+    )
+    .await;
+    assert_ne!(added.is_error, Some(true), "{}", text(&added));
+    assert_eq!(
+        text(&added),
+        "Done (rev 2). Created c_1.\nWarning: $.tracks[0].clips[0].style.y: text clip c_1: \
+         style.y is for subtitle tracks and does nothing here; place the title with position"
+    );
+    let warnings = &data(&added)["warnings"];
+    assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{warnings}");
+    assert_eq!(warnings[0]["code"], "UNUSED_FIELD");
+
+    // set_text names each field it sets that does nothing.
+    let set = ok(
+        &client,
+        "set_text",
+        json!({"id": "c_1", "style": {"size": 96, "uppercase": true, "max_chars": 12}}),
+    )
+    .await;
+    let fields: Vec<&str> = set["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "$.tracks[0].clips[0].style.uppercase",
+            "$.tracks[0].clips[0].style.max_chars"
+        ]
+    );
+
+    // An edit that does not touch the title does not repeat them.
+    let other = ok(&client, "set_settings", json!({"background": "#101014"})).await;
+    assert_eq!(other["warnings"], json!([]), "{other}");
+
+    // validate: still valid, with the fields as warnings.
+    let checked = call(&client, "validate", json!({})).await;
+    let checked_text = text(&checked);
+    assert_eq!(data(&checked)["valid"], true, "{checked_text}");
+    assert_eq!(data(&checked)["warnings"].as_array().map(Vec::len), Some(2));
+    assert!(
+        checked_text.starts_with("film.tandem.json is valid.\nWarning: "),
+        "{checked_text}"
+    );
+    assert!(
+        checked_text.contains(
+            "style.max_chars is for subtitle tracks and does nothing here; \
+                               break the lines with \\n"
+        ),
+        "{checked_text}"
+    );
+    client.cancel().await.unwrap();
+}
+
 /// The style a subtitle track has in the project file.
 fn track_style(dir: &Path, track: &str) -> Value {
     let project: Value =
@@ -2050,4 +2124,67 @@ async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
         "{}",
         text(&result)
     );
+}
+
+/// The project's output size, read from its file.
+fn size(scratch: &Scratch) -> (u64, u64) {
+    let file = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+    let project: Value = serde_json::from_str(&file).unwrap();
+    let settings = &project["settings"];
+    (
+        settings["width"].as_u64().unwrap(),
+        settings["height"].as_u64().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn set_settings_takes_a_size_by_preset_name() {
+    let scratch = Scratch::new("settings-preset");
+    let client = connect(&scratch.0).await;
+    ok(
+        &client,
+        "new_project",
+        json!({"name": "film", "preset": "vertical"}),
+    )
+    .await;
+    assert_eq!(size(&scratch), (1080, 1920));
+    for (preset, expected) in [
+        ("square", (1080, 1080)),
+        ("horizontal", (1920, 1080)),
+        ("vertical", (1080, 1920)),
+    ] {
+        let set = call(&client, "set_settings", json!({"preset": preset})).await;
+        assert_ne!(set.is_error, Some(true), "{preset}: {}", text(&set));
+        assert_eq!(size(&scratch), expected, "{preset}");
+    }
+
+    // In a batch too, next to another setting.
+    ok(
+        &client,
+        "apply_batch",
+        json!({"ops": [{"op": "set_settings", "args": {"preset": "square", "fps": 25}}]}),
+    )
+    .await;
+    assert_eq!(size(&scratch), (1080, 1080));
+
+    let file = || std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+    let before = file();
+    for (args, says) in [
+        (
+            json!({"preset": "square", "width": 720}),
+            "give either preset or width and height, not both",
+        ),
+        (
+            json!({"preset": "portrait"}),
+            "unknown preset \"portrait\"; use vertical, horizontal, square",
+        ),
+        (json!({"preset": 3}), "preset must be a string"),
+    ] {
+        let result = call(&client, "set_settings", args.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{args}");
+        assert_eq!(data(&result)["error"]["code"], "BAD_INPUT", "{args}");
+        assert!(text(&result).contains(says), "{args}: {}", text(&result));
+    }
+    assert_eq!(file(), before, "nothing changed");
+    client.cancel().await.unwrap();
 }

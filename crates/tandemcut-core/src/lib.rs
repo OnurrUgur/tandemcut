@@ -26,7 +26,7 @@ pub use log::{Actor, Record};
 pub use model::*;
 pub use ops::{Op, OpError};
 pub use session::{Applied, ApplyError, Conflict, HandEdit, Mismatch, Session, unlogged_edit};
-pub use validate::{Issue, validate};
+pub use validate::{Issue, unused_fields, validate};
 
 /// The JSON Schema of the project format, generated from the types in [`model`].
 pub fn schema() -> serde_json::Value {

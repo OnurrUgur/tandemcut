@@ -20,6 +20,57 @@ pub const FRAMINGS: &[&str] = &["fill", "fit"];
 /// Text animations v1 can render.
 pub const ANIMATIONS: &[&str] = &["none", "fade"];
 
+/// Style fields only subtitle tracks use, as the file names them, and what a text clip uses
+/// instead. On a text clip they are valid but do nothing (#150).
+pub const CAPTION_ONLY_STYLE: &[(&str, &str)] = &[
+    ("y", "place the title with position"),
+    ("box", "a text clip has no box"),
+    ("uppercase", "write the text in capitals"),
+    ("highlight", "it colors the spoken word of a caption"),
+    (
+        "max_chars",
+        "break the lines with \\n; a line wider than the frame wraps",
+    ),
+];
+
+/// Fields that are valid but do nothing: caption-only style fields on text clips (#150). Unlike
+/// [`validate`]'s problems, these never block an edit. With `clips`, only those clips' fields.
+pub fn unused_fields(project: &Project, clips: Option<&[String]>) -> Vec<Issue> {
+    let mut found = Vec::new();
+    for (t, track) in project.tracks.iter().enumerate() {
+        if track.kind != TrackKind::Text {
+            continue;
+        }
+        for (c, clip) in track.clips.iter().flatten().enumerate() {
+            if clips.is_some_and(|ids| !ids.contains(&clip.id)) {
+                continue;
+            }
+            let Some(style) = &clip.style else { continue };
+            let set = [
+                style.y.is_some(),
+                style.caption_box.is_some(),
+                style.uppercase.is_some(),
+                style.highlight.is_some(),
+                style.max_chars.is_some(),
+            ];
+            for ((field, instead), set) in CAPTION_ONLY_STYLE.iter().zip(set) {
+                if set {
+                    found.push(Issue::new(
+                        format!("$.tracks[{t}].clips[{c}].style.{field}"),
+                        "UNUSED_FIELD",
+                        format!(
+                            "text clip {}: style.{field} is for subtitle tracks and does nothing \
+                             here; {instead}",
+                            clip.id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// One problem found in a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Issue {
