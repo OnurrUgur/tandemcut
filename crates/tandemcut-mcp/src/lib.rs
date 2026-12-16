@@ -720,10 +720,7 @@ impl State {
                 )));
             }
         };
-        let kept = track.style.as_ref();
-        let font = kept.and_then(|s| s.font.clone());
-        let family = kept.and_then(|s| s.family.clone());
-        let style = tandemcut_core::caption::preset(&name, &project.settings, font, family)
+        let style = tandemcut_core::caption::preset(&name, &project.settings, track.style.as_ref())
             .expect("checked against PRESETS above");
         let id = track.id.clone();
         let mut fields = Map::new();

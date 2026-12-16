@@ -342,7 +342,7 @@ impl Jobs {
     /// the render for is reported `failed`, with [`KILLED`].
     pub fn read(&self, id: &str) -> std::io::Result<Job> {
         check_id(id)?;
-        let text = fs::read_to_string(self.record(id)).map_err(|e| {
+        let text = read_record(&self.record(id)).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 std::io::Error::new(
                     ErrorKind::NotFound,
@@ -485,6 +485,27 @@ impl Jobs {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// The largest job record read: a record is a few hundred bytes.
+const RECORD_MAX: u64 = 1 << 20;
+
+/// A job record's text. The jobs folder sits next to the project and can come with a cloned
+/// one, so a record that is a link to a device or a pipe, or a huge file, is refused before it
+/// is read rather than hanging or filling memory (`/dev/zero`, a FIFO).
+fn read_record(path: &Path) -> std::io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > RECORD_MAX {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{} is not a job record", path.display()),
+        ));
+    }
+    let mut text = String::new();
+    File::open(path)?
+        .take(RECORD_MAX)
+        .read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Refuses what is not a job ID, so no ID makes a path outside the jobs folder.
@@ -707,6 +728,35 @@ mod tests {
         let b = Jobs::new_id();
         assert!(a < b, "{a} {b}");
         assert!(a.starts_with('j') && a.len() == 17 && !a.contains('.'));
+    }
+
+    /// A record that is a link to a device, a pipe, a folder or a huge file is refused at once:
+    /// reading `/dev/zero` would never end and a pipe would wait forever (#166 review).
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_is_not_a_small_file_is_refused_without_reading_it() {
+        let t = temp("not-files");
+        let jobs = Jobs::of(&t.0.join("film.tandem.json"));
+        jobs.write(&job("jgood", State::Done)).unwrap();
+        let dir = jobs.dir().to_path_buf();
+        std::os::unix::fs::symlink("/dev/zero", dir.join("jzero.json")).unwrap();
+        fs::create_dir(dir.join("jdir.json")).unwrap();
+        let big = File::create(dir.join("jbig.json")).unwrap();
+        big.set_len(RECORD_MAX + 1).unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(dir.join("jfifo.json"))
+            .status()
+            .is_ok_and(|s| s.success());
+        for id in ["jzero", "jdir", "jbig"]
+            .into_iter()
+            .chain(fifo.then_some("jfifo"))
+        {
+            let error = jobs.read(id).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{id}");
+        }
+        let ids: Vec<String> = jobs.list().into_iter().map(|j| j.id).collect();
+        assert_eq!(ids, ["jgood"]);
+        assert_eq!(jobs.read("jnone").unwrap_err().kind(), ErrorKind::NotFound);
     }
 
     /// A running job is alive while a process holds the render for it, whatever `pid` its

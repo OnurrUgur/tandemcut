@@ -1324,7 +1324,7 @@ fn a_transition_moves_the_clip_to_overlap_the_one_before_it() {
 }
 
 /// `subs style` keeps a font installed on the computer, by family, as it keeps a font asset
-/// (#157).
+/// (#157), and fields of the style this version does not know (#163).
 #[test]
 fn a_caption_preset_keeps_the_font_family() {
     let dir = Scratch::project("subs-family");
@@ -1336,7 +1336,7 @@ fn a_caption_preset_keeps_the_font_family() {
     ok(&dir.0, &["subs", "import", "in.srt"]);
     std::fs::write(
         dir.0.join("family.json"),
-        r#"{"op": "set_track", "args": {"id": "t_subs", "style": {"family": "Helvetica"}}}"#,
+        r#"{"op": "set_track", "args": {"id": "t_subs", "style": {"family": "Helvetica", "extra_field": 7}}}"#,
     )
     .unwrap();
     ok(&dir.0, &["apply", "family.json"]);
@@ -1347,7 +1347,7 @@ fn a_caption_preset_keeps_the_font_family() {
     assert_eq!(
         project["tracks"][1]["style"],
         json!({"family": "Helvetica", "size": 36, "color": "#FFFFFF", "outline": 2,
-               "y": 0.8, "max_chars": 32})
+               "y": 0.8, "max_chars": 32, "extra_field": 7})
     );
 }
 
