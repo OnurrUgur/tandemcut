@@ -33,8 +33,9 @@ pub fn to_ass(
     let _ = writeln!(out, "ScriptType: v4.00+");
     let _ = writeln!(out, "PlayResX: {w}");
     let _ = writeln!(out, "PlayResY: {h}");
-    // Lines break where the text has them, nowhere else.
-    let _ = writeln!(out, "WrapStyle: 2");
+    // Lines break where the text has them, and where a line would leave the frame: a title made
+    // for a wide project stays on screen after a change to a narrow one (#29).
+    let _ = writeln!(out, "WrapStyle: 0");
     let _ = writeln!(out, "ScaledBorderAndShadow: yes");
     let _ = writeln!(out);
     let _ = writeln!(out, "[V4+ Styles]");

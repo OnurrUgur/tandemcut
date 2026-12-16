@@ -166,10 +166,11 @@ below, or the background color, show through the picture as it fades. A fade las
 `clip set <id> --transition fade:0.5` cross-fades it from the clip before it on its track and moves
 it, if it must, to overlap that clip by 0.5 seconds; the line it prints says where it went and any
 gap that opened after it. `--transition none` removes the cross-fade and puts the clip where the one
-before it ends. A transition lasts no longer than the clip itself and less than the clip before it,
-and a clip overlaps only the clip right before it. Over MCP, `set_clip` sets `transition_in` but
-doesn't move the clip: send `move_clip` (to where the clip before it ends, minus the duration) and
-then `set_clip`, in that order, in one `apply_batch`.
+before it ends. A transition lasts no longer than either clip, and a clip overlaps only the clip
+right before it. As the CLI overlaps the two clips by the whole transition, it also needs the
+transition to be shorter than the clip before it, which would otherwise start together with this
+one. Over MCP, `set_clip` sets `transition_in` but doesn't move the clip: send it with `move_clip`
+(to where the clip before it ends, minus the duration) in one `apply_batch`, in either order.
 
 ## Titles
 
@@ -181,9 +182,9 @@ tandemcut text add "3 tips for\nfaster edits" --at 0.5 --duration 2.5 --size 72 
 tandemcut text set c_7 --color "#FFD400" --outline 3     # what you leave out stays as it is
 ```
 
-`\n` starts a new line; lines break nowhere else, and a line wider than the frame is cut at its
-edges. By default the text is centered, white, 1/20 of the output height (96 px on a vertical video)
-and has no outline; `--x` and `--y` put its center, from 0 (left/top) to 1 (right/bottom). `--fade`
+`\n` starts a new line, and a line wider than the frame wraps at a space. By default the text is
+centered, white, 1/20 of the output height (96 px on a vertical video) and has no outline; `--x`
+and `--y` put its center, from 0 (left/top) to 1 (right/bottom). `--fade`
 fades it in, out or both over 0.3 seconds. `--family` names a font installed on the computer,
 `--font` a font asset. Over MCP, `add_text` and `set_text` take `text`, `style`, `position` and
 `animation` as the project file has them; `set_text` replaces a whole `style`, so send the fields
@@ -191,8 +192,19 @@ you keep too. Look at a frame in the middle of the title before you render.
 
 Captions have three looks, `clean`, `bold-highlight` and `boxed`: `tandemcut subs style --preset
 bold-highlight`, or over MCP `style_captions {"preset": "bold-highlight"}`, sizes one for the
-output and keeps the track's font. `bold-highlight` colors the spoken word, so it needs captions with word times. After a
-change of size, set the look again.
+output and keeps the track's font. `bold-highlight` colors the spoken word, so it needs
+captions with word times. After a change of size, set the look again.
+
+## Changing the shape
+
+`tandemcut settings --preset vertical` (or `horizontal`, `square`; `set_settings` with `width` and
+`height` over MCP) changes the output size. Video and image clips stay on screen by their
+`framing`: video fills the frame and crops the edges, images fit inside it. A caption or title
+line wider than the new frame wraps into lines of even length, and one that fits stays as it is;
+a track's `max_chars` still breaks its captions at that many characters. Default sizes
+follow the output height, but a size you set in pixels (`text add --size`, `subs style --preset`,
+`style_captions`) stays as it is, so a style made for vertical looks bigger in horizontal: set it
+again after the change, and look at a frame with captions and titles before you render.
 
 ## Rules
 
