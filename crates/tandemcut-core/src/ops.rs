@@ -785,8 +785,9 @@ fn named_path(before: &Value, after: &Value, pointer: &str) -> String {
     parts.join(".")
 }
 
-/// The IDs of the text clips the operations add or change. An `add_text` without an ID is left
-/// out: its ID is among the created ones.
+/// The IDs of the text clips the operations add or change, and of the clips they split: both
+/// halves of a split title keep its style, and the new half is among the created IDs. An
+/// `add_text` without an ID is left out: its ID is among the created ones.
 pub fn text_clip_ids(ops: &[Op]) -> Vec<String> {
     let mut ids = Vec::new();
     for op in ops {
@@ -797,6 +798,7 @@ pub fn text_clip_ids(ops: &[Op]) -> Vec<String> {
                 }
             }
             Op::SetText(args) => ids.push(args.id.clone()),
+            Op::SplitClip { id, .. } => ids.push(id.clone()),
             Op::Batch { ops } => ids.extend(text_clip_ids(ops)),
             _ => {}
         }

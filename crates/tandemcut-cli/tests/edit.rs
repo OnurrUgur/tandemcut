@@ -1333,7 +1333,7 @@ fn caption_only_style_fields_on_a_title_warn() {
         "warning: $.tracks[1].clips[0].style.y: text clip c_title: style.y is for subtitle \
          tracks and does nothing here; place the title with position\n"
     );
-    // text set writes the style again, so it says so again; --json lists it.
+    // Any edit of the title says so again, even one that leaves its style alone; --json lists it.
     let out = tandemcut(
         &dir.0,
         &["text", "set", "c_title", "--size", "80", "--json"],
@@ -1344,12 +1344,30 @@ fn caption_only_style_fields_on_a_title_warn() {
     // Another edit does not.
     let out = tandemcut_env(&dir.0, &["settings", "--background", "#101014"], agent);
     assert_eq!(stderr(&out), "");
+    // A split names both halves: each keeps the style.
+    let out = tandemcut(&dir.0, &["clip", "split", "c_title", "--at", "1", "--json"]);
+    let warnings = &json_out(&out)["warnings"];
+    let paths: Vec<&str> = warnings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "$.tracks[1].clips[0].style.y",
+            "$.tracks[1].clips[1].style.y"
+        ],
+        "{warnings}"
+    );
 
     let out = tandemcut(&dir.0, &["validate"]);
     assert!(out.status.success());
     assert_eq!(stdout(&out), "film.tandem.json is valid.\n");
     assert!(
-        stderr(&out).starts_with("warning: $.tracks[1].clips[0].style.y: "),
+        stderr(&out).starts_with("warning: $.tracks[1].clips[0].style.y: ")
+            && stderr(&out).contains("warning: $.tracks[1].clips[1].style.y: "),
         "{}",
         stderr(&out)
     );

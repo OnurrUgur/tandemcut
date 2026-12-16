@@ -20,16 +20,25 @@ pub const FRAMINGS: &[&str] = &["fill", "fit"];
 /// Text animations v1 can render.
 pub const ANIMATIONS: &[&str] = &["none", "fade"];
 
-/// Style fields only subtitle tracks use, as the file names them, and what a text clip uses
-/// instead. On a text clip they are valid but do nothing (#150).
-pub const CAPTION_ONLY_STYLE: &[(&str, &str)] = &[
-    ("y", "place the title with position"),
-    ("box", "a text clip has no box"),
-    ("uppercase", "write the text in capitals"),
-    ("highlight", "it colors the spoken word of a caption"),
+/// Whether a style sets one field.
+pub type SetsField = fn(&Style) -> bool;
+
+/// Style fields only subtitle tracks use, as the file names them, what a text clip uses
+/// instead, and whether a style sets the field. On a text clip they are valid but do nothing
+/// (#150). One row a field, so a name, its advice and its check cannot drift apart.
+pub const CAPTION_ONLY_STYLE: &[(&str, &str, SetsField)] = &[
+    ("y", "place the title with position", |s| s.y.is_some()),
+    ("box", "a text clip has no box", |s| s.caption_box.is_some()),
+    ("uppercase", "write the text in capitals", |s| {
+        s.uppercase.is_some()
+    }),
+    ("highlight", "it colors the spoken word of a caption", |s| {
+        s.highlight.is_some()
+    }),
     (
         "max_chars",
         "break the lines with \\n; a line wider than the frame wraps",
+        |s| s.max_chars.is_some(),
     ),
 ];
 
@@ -46,15 +55,8 @@ pub fn unused_fields(project: &Project, clips: Option<&[String]>) -> Vec<Issue> 
                 continue;
             }
             let Some(style) = &clip.style else { continue };
-            let set = [
-                style.y.is_some(),
-                style.caption_box.is_some(),
-                style.uppercase.is_some(),
-                style.highlight.is_some(),
-                style.max_chars.is_some(),
-            ];
-            for ((field, instead), set) in CAPTION_ONLY_STYLE.iter().zip(set) {
-                if set {
+            for (field, instead, set) in CAPTION_ONLY_STYLE {
+                if set(style) {
                     found.push(Issue::new(
                         format!("$.tracks[{t}].clips[{c}].style.{field}"),
                         "UNUSED_FIELD",
