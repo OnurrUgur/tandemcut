@@ -115,7 +115,8 @@ pub fn default_threads() -> usize {
 }
 
 /// How far back, in seconds, a frame out of the decoder may be from the one before it and still
-/// be taken for one put out of order and dropped (see `next_raw`).
+/// be taken for one put out of order and dropped, in the frames after a decode error (see
+/// `next_raw`).
 const OUT_OF_ORDER: f64 = 0.5;
 
 /// One plane of a decoded frame, rows packed one after another.
@@ -174,6 +175,11 @@ pub struct VideoDecoder {
     sought: f64,
     /// Presentation time of the last packet sent to the decoder since then.
     sent_at: Option<f64>,
+    /// Software decode threads.
+    threads: u32,
+    /// How many more frames out of the software decoder may come out of order after a decode
+    /// error, and are dropped if they do (`next_raw`).
+    reorder_left: u32,
     /// The pts of the first key packet since then: the keyframe decoding starts from (`i64::MIN`
     /// when it has none). `None` until that packet is read.
     keyframe: Option<i64>,
@@ -229,8 +235,9 @@ impl VideoDecoder {
         // and checksum kinds): with `crccheck` it compares the hash, and with `explode` a frame
         // that fails comes out as an error, so it is noted as damage. Before FFmpeg 7.1 the frame
         // is also left out, so the frame before it shows; from 7.1 the error comes from
-        // receiving a frame and the failed one still comes out, as FFmpeg concealed it. A file without the hash (most cameras, iPhone too) still
-        // decodes as before, its damage unreported.
+        // receiving a frame and the failed one still comes out, as FFmpeg concealed it. A file
+        // without the hash (most cameras, iPhone too) still decodes as before, its damage
+        // unreported.
         let id = stream.parameters().id();
         let image = crate::probe::is_image(id.name(), input.format().name());
         let strictness = if image {
@@ -274,6 +281,8 @@ impl VideoDecoder {
             position: None,
             sought: 0.0,
             sent_at: None,
+            threads: u32::try_from(opts.threads.max(1)).unwrap_or(u32::MAX),
+            reorder_left: 0,
             keyframe: None,
             decoded: None,
             skip_before: None,
@@ -482,6 +491,7 @@ impl VideoDecoder {
         self.ahead = None;
         self.sought = target;
         self.sent_at = None;
+        self.reorder_left = 0;
         self.keyframe = None;
         self.decoded = None;
         self.sent_eof = false;
@@ -529,11 +539,15 @@ impl VideoDecoder {
                     let t = self.time(&frame);
                     // With frame threads, FFmpeg 7.1's HEVC decoder can put a frame out after a
                     // later one at the end of a run of frames that failed their hash (#131). Such
-                    // a frame is dropped, so times only go forward; a bigger step back is a jump
-                    // in the file's timestamps and passes.
-                    if self
-                        .decoded
-                        .is_some_and(|last| t < last && last - t < OUT_OF_ORDER)
+                    // a frame, in the twice-threads frames after a decode error, is dropped, so
+                    // times only go forward there; a bigger step back is a jump in the file's
+                    // timestamps and passes. A file that decodes without error is left as it is.
+                    let armed = self.reorder_left > 0;
+                    self.reorder_left = self.reorder_left.saturating_sub(1);
+                    if armed
+                        && self
+                            .decoded
+                            .is_some_and(|last| t < last && last - t < OUT_OF_ORDER)
                     {
                         continue;
                     }
@@ -600,6 +614,7 @@ impl VideoDecoder {
                 Err(ffmpeg::Error::InvalidData) if !self.on_hardware => {
                     let at = self.sent_at.map_or(self.sought, |t| t.max(self.sought));
                     self.note_damage(at);
+                    self.reorder_left = self.threads.saturating_mul(2);
                 }
                 Err(e) => return Err(e.into()),
             }

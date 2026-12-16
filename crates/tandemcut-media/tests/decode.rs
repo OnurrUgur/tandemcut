@@ -1318,6 +1318,45 @@ fn hevc_damage_is_found_by_the_picture_hash() {
     }
 }
 
+/// A file that decodes without error gives every frame FFmpeg gives, in the order it gives them,
+/// also where its timestamps step back: dropping frames out of order is only for the frames after
+/// a failed HEVC hash (#131).
+#[test]
+fn a_frame_stamped_before_the_one_ahead_still_comes_out() {
+    let Some(dir) = fixtures() else { return };
+    let path = dir.join("video-raw-bframes.mp4");
+    let framemd5 = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&path)
+        .args([
+            "-map",
+            "0:v",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "framemd5",
+            "-",
+        ])
+        .output()
+        .unwrap()
+        .stdout;
+    let theirs = String::from_utf8_lossy(&framemd5)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .count();
+    assert!(theirs > 0);
+    for threads in [1, 4] {
+        let opts = VideoOptions { threads, ..nv12() };
+        let mut decoder = VideoDecoder::open(&path, opts).unwrap();
+        let mut ours = 0;
+        while decoder.next_frame().unwrap().is_some() {
+            ours += 1;
+        }
+        assert_eq!(ours, theirs, "{threads} threads");
+        assert_eq!(decoder.damaged(), None);
+    }
+}
+
 /// Where the first sample over half the beep's level is, in seconds after the block's start.
 fn onset(samples: &[f32]) -> Option<f64> {
     samples
