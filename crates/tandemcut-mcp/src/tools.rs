@@ -643,7 +643,7 @@ fn ops() -> Vec<Tool> {
             "Change a clip's volume (0 to 2), opacity (0 to 1), fades (seconds), framing (fill \
              or fit), transform or transition; null removes a field. A transition_in needs the \
              clip to overlap the one before it by its duration, and set_clip doesn't move it: \
-             send move_clip, then set_clip, in one apply_batch. Example: {\"id\": \"c_5\", \
+             send it with move_clip in one apply_batch. Example: {\"id\": \"c_5\", \
              \"volume\": 0.4, \"fade_out\": 0.5}",
             Schema::new().id("clip").fields::<Clip>(CLIP_FIELDS).base(),
         ),
@@ -727,8 +727,9 @@ fn ops() -> Vec<Tool> {
         ),
         tool(
             "set_settings",
-            "Change the output size, frame rate, sample rate or background color. Clips stay \
-             on screen when the size changes. Example: {\"width\": 1920, \"height\": 1080}",
+            "Change the output size, frame rate, sample rate or background color. When the size \
+             changes, video and image clips stay on screen and a caption or title line wider than \
+             the frame wraps. A size in pixels stays as set, so check a frame. Example: {\"width\": 1920, \"height\": 1080}",
             Schema::new().fields::<Settings>(SETTINGS_FIELDS).base(),
         ),
         tool(

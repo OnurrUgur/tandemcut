@@ -1702,6 +1702,7 @@ fn progress(frame: u64, total: u64, started: Instant) -> Progress {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tandemcut_core::Preset;
     use tandemcut_media::Plane;
 
     /// The whole project at its own size on the CPU reference: its exact values are what these
@@ -2972,6 +2973,11 @@ mod tests {
     /// A video of one `colour` (as FFmpeg names colours), `seconds` long at 30 fps and 64 × 36,
     /// made with the `ffmpeg` command in a folder of this test run. `None` without the command.
     fn solid(name: &str, colour: &str, seconds: u32) -> Option<PathBuf> {
+        lavfi_video(name, &format!("color=c={colour}:s=64x36:r=30:d={seconds}"))
+    }
+
+    /// A video made by the ffmpeg command from a lavfi `graph`; `None` without the command.
+    fn lavfi_video(name: &str, graph: &str) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join(format!("tandemcut-fades-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
@@ -2985,8 +2991,8 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
+                graph,
             ])
-            .arg(format!("color=c={colour}:s=64x36:r=30:d={seconds}"))
             .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
             .arg(&path)
             .output();
@@ -3151,5 +3157,179 @@ mod tests {
         let mut both = first.clone();
         both.fade_out = 2.0;
         assert!((both.weight(1.0) - 0.25).abs() < 1e-9);
+    }
+
+    /// The golden frames of #29: a 16:9 source, red with a blue band on its left eighth and a
+    /// green one on its right eighth, in each size preset, filled and fitted, over a yellow
+    /// background. `fill` covers the frame and crops the middle; `fit` shows the whole picture,
+    /// with the background in the bars.
+    #[test]
+    fn a_wide_source_fills_or_fits_each_size_preset() {
+        let Some(wide) = lavfi_video(
+            "wide-bands.mp4",
+            "color=c=red:s=320x180:r=30:d=1,\
+             drawbox=x=0:y=0:w=40:h=180:color=blue:t=fill,\
+             drawbox=x=280:y=0:w=40:h=180:color=lime:t=fill",
+        ) else {
+            return;
+        };
+        // The ffmpeg command encodes the source with the BT.601 matrix, which the render keeps
+        // (D3); the background is BT.709.
+        let bt601 = |y, u, v| Yuv { y, u, v };
+        let (red, blue, green, yellow) = (
+            bt601(81, 90, 240),
+            bt601(41, 240, 110),
+            bt601(145, 54, 34),
+            rgb(255, 255, 0),
+        );
+        for preset in [Preset::Vertical, Preset::Horizontal, Preset::Square] {
+            let (width, height) = preset.size();
+            for framing in ["fill", "fit"] {
+                let mut p = layered(
+                    "#FFFF00",
+                    &[],
+                    &[("a_wide", "video", wide.as_path())],
+                    &[
+                        json!([{"id": "c_1", "asset": "a_wide", "start": 0, "in": 0, "out": 1,
+                              "framing": framing}]),
+                    ],
+                );
+                p.settings.width = width;
+                p.settings.height = height;
+                let frame = frame_of_project(&p, 0);
+                assert_eq!((frame.width, frame.height), (width, height));
+                let (w, h) = (width as f64, height as f64);
+                // Where the picture lands: fill scales it to cover, fit to fit inside.
+                let scale = if framing == "fill" {
+                    (w / 320.0).max(h / 180.0)
+                } else {
+                    (w / 320.0).min(h / 180.0)
+                };
+                let (shown_w, shown_h) = (320.0 * scale, 180.0 * scale);
+                let (left, top) = ((w - shown_w) / 2.0, (h - shown_h) / 2.0);
+                // The source's colour at a point of the frame: a band, red, or the background.
+                let expected = |x: f64, y: f64| {
+                    let (sx, sy) = ((x - left) / scale, (y - top) / scale);
+                    if !(0.0..320.0).contains(&sx) || !(0.0..180.0).contains(&sy) {
+                        yellow
+                    } else if sx < 40.0 {
+                        blue
+                    } else if sx >= 280.0 {
+                        green
+                    } else {
+                        red
+                    }
+                };
+                // The middle, the four edges' middles and the corners, each 20 px in, and the
+                // middle of each band when it shows.
+                let mut points = vec![
+                    (w / 2.0, h / 2.0),
+                    (20.0, h / 2.0),
+                    (w - 20.0, h / 2.0),
+                    (w / 2.0, 20.0),
+                    (w / 2.0, h - 20.0),
+                    (20.0, 20.0),
+                    (w - 20.0, h - 20.0),
+                ];
+                for band in [20.0, 300.0] {
+                    let x = left + band * scale;
+                    if (0.0..w).contains(&x) {
+                        points.push((x, h / 2.0));
+                    }
+                }
+                for (x, y) in points {
+                    let (want, got) = (expected(x, y), colour(&frame, x as usize, y as usize));
+                    assert!(
+                        near(got, want, 3),
+                        "{preset:?} {framing} at ({x}, {y}): {got:?}, not {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Changing the size preset keeps captions and titles on screen: a caption or title line too
+    /// wide for the frame wraps (#29).
+    #[test]
+    fn captions_and_titles_stay_on_screen_after_a_change_of_size_preset() {
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf");
+        for preset in [Preset::Vertical, Preset::Horizontal, Preset::Square] {
+            let (width, height) = preset.size();
+            // Made for a horizontal project, as `transcribe` and `text add` make them there: two
+            // 42-character caption lines and a long title, all at their default sizes, which
+            // grow with the height after a change to vertical.
+            let p: Project = serde_json::from_value(json!({
+                "tandemcut": "0.1",
+                "rev": 0,
+                "head": "0000000000000000",
+                "settings": {"width": width, "height": height, "fps": 30.0,
+                             "background": "#000000"},
+                "assets": [{"id": "a_font", "kind": "font", "path": font.to_str().unwrap()}],
+                "tracks": [
+                    {"id": "t_s", "kind": "subtitle", "style": {"font": "a_font"},
+                     "captions": [{"id": "s_1", "start": 0.0, "end": 1.0,
+                                   "text": "Hello everyone and welcome back to my home\n\
+                                            Today we are making something wonderful ok"}]},
+                    {"id": "t_text", "kind": "text", "clips": [{
+                        "id": "c_1", "start": 0.0, "duration": 1.0,
+                        "text": "Welcome back to the channel, everyone",
+                        "style": {"font": "a_font"}, "position": {"x": 0.5, "y": 0.15}}]}
+                ]
+            }))
+            .unwrap();
+            let frame = &compose(&Plan::new(&p, Path::new("/"), &options()).unwrap())[0];
+            let luma = &frame.planes[0];
+            let (w, h) = (width as usize, height as usize);
+            let inked = |x: usize, rows: std::ops::Range<usize>| {
+                rows.clone().any(|y| luma.data[y * luma.stride + x] > 100)
+            };
+            for (what, rows) in [("title", 0..h / 2), ("caption", h / 2..h)] {
+                let columns: Vec<usize> = (0..w).filter(|&x| inked(x, rows.clone())).collect();
+                let (left, right) = (columns.first().copied(), columns.last().copied());
+                assert!(
+                    left.is_some_and(|l| l > w / 40) && right.is_some_and(|r| r < w - w / 40),
+                    "{preset:?}: the {what} runs from x {left:?} to {right:?} of {w}"
+                );
+            }
+        }
+    }
+    /// A caption that fits the frame keeps its one line when its track sets no `max_chars`: only
+    /// a line wider than the frame breaks (#29).
+    #[test]
+    fn a_caption_that_fits_keeps_its_one_line() {
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf");
+        let (width, height) = Preset::Vertical.size();
+        // The rows a caption inks, top to bottom, in a vertical project.
+        let height_of = |text: &str| {
+            let p: Project = serde_json::from_value(json!({
+                "tandemcut": "0.1",
+                "rev": 0,
+                "head": "0000000000000000",
+                "settings": {"width": width, "height": height, "fps": 30.0,
+                             "background": "#000000"},
+                "assets": [{"id": "a_font", "kind": "font", "path": font.to_str().unwrap()}],
+                "tracks": [{"id": "t_s", "kind": "subtitle",
+                            "style": {"font": "a_font", "size": 44},
+                            "captions": [{"id": "s_1", "start": 0.0, "end": 1.0,
+                                          "text": text}]}]
+            }))
+            .unwrap();
+            let frame = &compose(&Plan::new(&p, Path::new("/"), &options()).unwrap())[0];
+            let luma = &frame.planes[0];
+            let rows: Vec<usize> = (0..height as usize)
+                .filter(|&y| (0..width as usize).any(|x| luma.data[y * luma.stride + x] > 100))
+                .collect();
+            rows.last().unwrap() - rows.first().unwrap()
+        };
+        let short = height_of("Hello everyone");
+        // 36 characters at size 44, about 900 px wide: more than the 32 characters `transcribe`
+        // puts on a vertical line, but it fits, so it stays one line, as it did before #29.
+        let long = height_of("Hello everyone and welcome back home");
+        assert!(
+            long * 10 < short * 13,
+            "the 36-character caption is {long} rows tall, one line is {short}"
+        );
     }
 }

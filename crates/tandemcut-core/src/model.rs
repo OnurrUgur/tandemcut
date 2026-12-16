@@ -181,7 +181,8 @@ pub struct Clip {
     pub transform: Option<Transform>,
     /// Video and image clips whose picture has another shape than the project: `fill` covers
     /// the frame and crops the edges (default for video), `fit` shows the whole picture with
-    /// bars in the background color (default for images). A `transform` still applies on top.
+    /// bars where the tracks below, or the background color, show through (default for images).
+    /// A `transform` still applies on top.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("enum" = ["fill", "fit", null]))]
     pub framing: Option<String>,
@@ -271,7 +272,8 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uppercase: Option<bool>,
     /// Subtitle tracks: break a caption into lines of at most this many characters, between
-    /// words. Default: one line per line of the caption's text.
+    /// words. Default: one line per line of the caption's text, and a line wider than the frame
+    /// breaks into lines of even length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub max_chars: Option<u32>,
