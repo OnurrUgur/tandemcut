@@ -216,15 +216,30 @@ impl VideoDecoder {
         // A still picture is decoded strictly: a cut or broken one then comes out as an error
         // (noted as damage), not as a picture with a block of flat colour where the rest was
         // (#106). Video stays lenient, so one broken packet does not stop a long recording.
-        let image = crate::probe::is_image(stream.parameters().id().name(), input.format().name());
-        let software = if image {
-            let codec = ffmpeg::decoder::find(stream.parameters().id())
-                .ok_or(ffmpeg::Error::DecoderNotFound)?;
-            let mut strict = ffmpeg::Dictionary::new();
-            strict.set("err_detect", "explode");
-            context.decoder().open_as_with(codec, strict)?.video()?
+        //
+        // HEVC is the exception (#131). FFmpeg's HEVC decoder conceals damage without saying so:
+        // no error, no corrupt flag, nothing logged. The one check it has is the decoded picture
+        // hash some encoders write after each frame (x265 `--hash`): with `crccheck` it compares
+        // the hash, and with `explode` a frame that fails comes out as an error, so it is noted as
+        // damage and left out, and the frame before it shows. A file without the hash (most
+        // cameras, iPhone too) still decodes as before, its damage unreported.
+        let id = stream.parameters().id();
+        let image = crate::probe::is_image(id.name(), input.format().name());
+        let strictness = if image {
+            Some("explode")
+        } else if id == ffmpeg::codec::Id::HEVC {
+            Some("crccheck+explode")
         } else {
-            context.decoder().video()?
+            None
+        };
+        let software = match strictness {
+            Some(err_detect) => {
+                let codec = ffmpeg::decoder::find(id).ok_or(ffmpeg::Error::DecoderNotFound)?;
+                let mut strict = ffmpeg::Dictionary::new();
+                strict.set("err_detect", err_detect);
+                context.decoder().open_as_with(codec, strict)?.video()?
+            }
+            None => context.decoder().video()?,
         };
         let hardware = match opts.hardware {
             Hardware::Off => None,

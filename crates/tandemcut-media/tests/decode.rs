@@ -1042,6 +1042,42 @@ fn damage_is_noted_with_its_time() {
     assert_eq!(cut.damaged(), Some(0.0));
 }
 
+/// HEVC damage is found where the file carries a decoded picture hash (#131): a frame that fails
+/// its hash is noted and left out. HEVC without the hash decodes as before, nothing noted.
+#[test]
+fn hevc_damage_is_found_by_the_picture_hash() {
+    let Some(dir) = fixtures() else { return };
+    let path = dir.join("video-damaged-hevc.mp4");
+    let mut damaged = VideoDecoder::open(&path, nv12()).unwrap();
+    let mut frames = 0;
+    while damaged.next_frame().unwrap().is_some() {
+        frames += 1;
+    }
+    assert!(
+        (50..100).contains(&frames),
+        "{frames} frames: the damaged ones are left out"
+    );
+    let at = damaged
+        .damaged()
+        .expect("the frames that fail their hash are noted");
+    assert!((2.0..3.0).contains(&at), "damaged from {at}");
+    let mut early = VideoDecoder::open(&path, nv12()).unwrap();
+    for _ in 0..25 {
+        assert!(early.next_frame().unwrap().is_some());
+    }
+    assert_eq!(early.damaged(), None, "the first second passes its hashes");
+
+    for name in ["video-hevc-10bit.mp4", "video-hevc-444-full-range.mp4"] {
+        let mut whole = VideoDecoder::open(&dir.join(name), nv12()).unwrap();
+        let mut frames = 0;
+        while whole.next_frame().unwrap().is_some() {
+            frames += 1;
+        }
+        assert!(frames > 0, "{name}");
+        assert_eq!(whole.damaged(), None, "{name}");
+    }
+}
+
 /// Where the first sample over half the beep's level is, in seconds after the block's start.
 fn onset(samples: &[f32]) -> Option<f64> {
     samples

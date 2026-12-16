@@ -25,6 +25,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D17 | Fast frames from sparse keyframes | Previews read a cached copy with a keyframe every 0.5 s; renders read the source | Accepted (Onur, 2026-12-15) |
 | D18 | Text layers | One ASS event per text clip, drawn by libass with the captions; centered, white, 1/20 of the height, 0.3 s fades | Accepted (2026-12-15) |
 | D19 | Fades and cross-fades in the picture | Opacity on a straight line on the frame clock; a transition is one cross-fade over what is below, on both engines | Accepted (2026-12-15) |
+| D21 | Damage in HEVC | Found by the decoded picture hash where a file has one; a frame that fails it is left out | Accepted (2026-12-16) |
 
 ---
 
@@ -256,6 +257,16 @@ Rules:
 **Why.** Counting samples instead of reading timestamps lost all the sound after a gap in a seek, and played it early when reading straight through. Dropping the overlap costs a few milliseconds of sound where two joined files overlap (about 38 ms a join in the review); following the timestamps keeps picture and sound together.
 
 **Alternatives.** A 0.1 s threshold, as FFmpeg's `aresample` uses, ignores jitter without dropping anything, but leaves one lost AAC frame (21 ms) unfilled.
+
+## D21. Damage in HEVC sources
+
+**Decision (#131).** The HEVC software decoder opens with `err_detect` set to `crccheck+explode`. Where a file carries a decoded picture hash after each frame (x265 `--hash`), a frame whose picture fails its hash comes out as an error: it is noted as damage, with its time, and left out, so the frame before it shows. A file without the hash decodes exactly as before.
+
+**Why.** FFmpeg's HEVC decoder conceals damage without any sign: no error, no corrupt or concealed flag, nothing logged, whatever `err_detect` says (checked on FFmpeg 6.1, with 256 bytes overwritten at points from 20% to 90% of a stream; 3 to 25 frames came out different from the whole file). The hash is the one check it makes. `crccheck` alone only logs a failed hash, which the API cannot see; `explode` turns it into an error. Leaving the frame out matches what a refused H.264 packet does.
+
+**Cost and limits.** Most cameras, and likely iPhone, write no hash, so damage in their HEVC files still goes unreported; the bitstream has no other checksum. VideoToolbox, which renders on a Mac use for HEVC where they can, is not opened with these options and not checked. Hashing a frame costs an MD5 over its picture, only in files that carry the hash.
+
+**Would change it.** A decoder (FFmpeg or VideoToolbox) that reports concealment in HEVC.
 
 ## D12. Licenses we accept
 
