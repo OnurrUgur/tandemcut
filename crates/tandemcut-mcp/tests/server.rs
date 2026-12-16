@@ -659,10 +659,49 @@ async fn undo_and_redo_need_a_read_first() {
         let blind = call(&client, tool, json!({})).await;
         assert_eq!(data(&blind)["error"]["code"], "READ_FIRST", "{tool}");
         assert!(text(&blind).contains("open_project"), "{}", text(&blind));
+        assert!(text(&blind).contains("history"), "{}", text(&blind));
     }
     let named = call(&client, "undo", json!({"by": "human"})).await;
     assert_eq!(data(&named)["error"]["code"], "READ_FIRST");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    client.cancel().await.unwrap();
+}
+
+/// After a restart the connection is new: `history` shows the old session's ID in its text and
+/// is read enough for `undo {"session": …}`, though not for an edit (#142).
+#[tokio::test]
+async fn after_a_restart_history_is_enough_to_undo_an_old_session() {
+    let scratch = Scratch::new("undo-after-restart");
+    let first = connect(&scratch.0).await;
+    talk_without_media(&first).await;
+    ok(&first, "add_track", json!({"track": {"kind": "video"}})).await;
+    let old = ok(&first, "history", json!({})).await["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    first.cancel().await.unwrap();
+    let path = scratch.path("film.tandem.json");
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(!before["tracks"].as_array().unwrap().is_empty(), "{before}");
+
+    let client = connect(&scratch.0).await;
+    let listed = call(&client, "history", json!({})).await;
+    let listing = text(&listed);
+    let header = format!("\nSession {old}:\n  #");
+    assert!(listing.contains(&header), "{listing}");
+    // History is not a read of the project: an edit still asks for one.
+    let blind = call(&client, "add_track", json!({"track": {"kind": "audio"}})).await;
+    assert_eq!(
+        data(&blind)["error"]["code"],
+        "READ_FIRST",
+        "{}",
+        text(&blind)
+    );
+
+    let undone = ok(&client, "undo", json!({"session": old})).await;
+    assert!(undone["rev"].as_u64().is_some(), "{undone}");
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(after["tracks"], json!([]), "{after}");
     client.cancel().await.unwrap();
 }
 

@@ -2977,10 +2977,14 @@ mod tests {
     }
 
     /// A video made by the ffmpeg command from a lavfi `graph`; `None` without the command.
+    /// Each call writes its own file: tests run in parallel, and two that both asked for
+    /// `red.mp4` in one folder had one rewrite the file while the other was reading it.
     fn lavfi_video(name: &str, graph: &str) -> Option<PathBuf> {
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("tandemcut-fades-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
+        let path = dir.join(format!("{n}-{name}"));
         let made = std::process::Command::new("ffmpeg")
             .args([
                 "-nostdin",

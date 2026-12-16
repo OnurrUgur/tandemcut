@@ -899,6 +899,7 @@ fn last_in_session_skips_newer_changes_by_others_and_goes_further_back_each_time
     };
     assert_eq!(
         said,
-        "this session has changed nothing that is left to undo"
+        "this session has changed nothing that is left to undo; to take back an earlier \
+         session's changes, name its ID from history: undo {\"session\": …}"
     );
 }

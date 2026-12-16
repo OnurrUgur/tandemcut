@@ -509,8 +509,9 @@ pub fn all() -> Vec<Tool> {
         )),
         read_only(tool(
             "history",
-            "The logged changes, newest last: who changed what, and what was undone. Also gives \
-             this connection's session ID. Example: {\"by\": \"human\", \"last\": 10}",
+            "The logged changes, newest last, under the ID of the session that made them: who \
+             changed what, and what was undone. Also gives this connection's session ID. Enough \
+             of a read for undo and redo. Example: {\"by\": \"human\", \"last\": 10}",
             Schema::new()
                 .prop(
                     "by",
@@ -525,7 +526,7 @@ pub fn all() -> Vec<Tool> {
         )),
         tool(
             "undo",
-            "Take back a change by writing its inverse as a new change. Read the project first. \
+            "Take back a change by writing its inverse as a new change. Read the project or history first. \
              Default: your own newest change over this connection, as a whole (one tool call), \
              even if the person changed something after it. If a later change touched the same \
              things, nothing changes and you get CONFLICT. Give at most one of by, rev and \
@@ -550,7 +551,7 @@ pub fn all() -> Vec<Tool> {
         tool(
             "redo",
             "Take back the newest undo, as long as nothing but undo and redo happened since. \
-             Read the project first. Example: {}",
+             Read the project or history first. Example: {}",
             Schema::new(),
         ),
     ]);
