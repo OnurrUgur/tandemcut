@@ -389,9 +389,11 @@ struct AddedMedia {
     /// Seconds: the file's own length, or [`adding::IMAGE_SECONDS`] for an image; `None` when
     /// the probe found none (a font, or a stream of unknown length).
     length: Option<f64>,
-    /// Where the clip begins and ends on its track.
-    span: Option<(f64, f64)>,
+    /// Whether the plan puts it on a track as a clip.
+    has_clip: bool,
+    /// The clip's ID, and where it begins and ends, read from the project after the change.
     clip: Option<String>,
+    span: Option<(f64, f64)>,
 }
 
 impl AddedMedia {
@@ -407,14 +409,22 @@ impl AddedMedia {
                     self.asset
                 );
                 if image {
-                    format!("{span} (an image, 5 s)")
+                    format!("{span} (an image, {} s)", adding::IMAGE_SECONDS)
                 } else {
                     format!("{span} ({} long)", format_time(end - start))
                 }
             }
-            _ if image => format!("{} is an image: 5 s as a clip", self.asset),
+            _ if image => format!(
+                "{} is an image: {} s as a clip",
+                self.asset,
+                adding::IMAGE_SECONDS
+            ),
             (_, _, Some(length)) => format!("{} {} long", self.asset, format_time(length)),
-            (_, _, None) => format!("{} has no length ({})", self.asset, kind_name(self.kind)),
+            (_, _, None) => format!(
+                "{} has no length ({})",
+                self.asset,
+                adding::article(self.kind)
+            ),
         }
     }
 
@@ -433,7 +443,8 @@ impl AddedMedia {
     }
 }
 
-/// What an add's operations add, file by file: the probe gives the lengths, the plan the places.
+/// What an add's operations add, file by file: the probe gives the lengths, the plan which
+/// files become clips. Where the clips went is read from the project once the change is made.
 fn added_media(ops: &[Op], probed: &[adding::Probed]) -> Vec<AddedMedia> {
     let mut added: Vec<AddedMedia> = Vec::new();
     for op in ops {
@@ -454,37 +465,20 @@ fn added_media(ops: &[Op], probed: &[adding::Probed]) -> Vec<AddedMedia> {
                     } else {
                         file.duration.filter(|d| *d > 0.0)
                     },
-                    span: None,
+                    has_clip: false,
                     clip: None,
+                    span: None,
                 });
             }
-            Op::AddClip { clip, .. } => {
-                let Some(last) = added.last_mut() else {
-                    continue;
-                };
-                let number = |key: &str| clip.get(key).and_then(Value::as_f64);
-                let start = number("start").unwrap_or(0.0);
-                let length = match (number("duration"), number("in"), number("out")) {
-                    (Some(d), _, _) => d,
-                    (None, i, Some(o)) => o - i.unwrap_or(0.0),
-                    _ => 0.0,
-                };
-                last.span = Some((start, start + length));
+            Op::AddClip { .. } => {
+                if let Some(last) = added.last_mut() {
+                    last.has_clip = true;
+                }
             }
             _ => {}
         }
     }
     added
-}
-
-/// How an asset kind reads in a sentence.
-fn kind_name(kind: AssetKind) -> &'static str {
-    match kind {
-        AssetKind::Video => "a video",
-        AssetKind::Audio => "an audio file",
-        AssetKind::Image => "an image",
-        AssetKind::Font => "a font",
-    }
 }
 
 /// A failed tool call: `error` is `{"code", "message", ...}`; `text` explains it to the model.
@@ -688,7 +682,13 @@ impl State {
             )));
         }
         let wanted = args.string("track")?;
+        // As `apply` does: a project that cannot be opened says so; then, before the tracks are
+        // looked at, a connection that has not read the project reads first.
+        let seen = self.seen_rev;
         let session = self.session(client)?;
+        if base.or(seen).is_none() {
+            return Err(Failure::new("READ_FIRST", READ_FIRST));
+        }
         let path = session.path().to_owned();
         let project = session
             .reload()
@@ -720,8 +720,10 @@ impl State {
                 )));
             }
         };
-        let font = track.style.as_ref().and_then(|s| s.font.clone());
-        let style = tandemcut_core::caption::preset(&name, &project.settings, font)
+        let kept = track.style.as_ref();
+        let font = kept.and_then(|s| s.font.clone());
+        let family = kept.and_then(|s| s.family.clone());
+        let style = tandemcut_core::caption::preset(&name, &project.settings, font, family)
             .expect("checked against PRESETS above");
         let id = track.id.clone();
         let mut fields = Map::new();
@@ -734,7 +736,10 @@ impl State {
             fields,
         });
         let mut reply = self.apply(vec![op], base, client)?;
-        reply.text = format!("Styled {id} with the {name} preset. {}", reply.text);
+        // A track already in the preset's style: the reply says only that nothing changed.
+        if reply.data.get("changed") == Some(&json!(true)) {
+            reply.text = format!("Styled {id} with the {name} preset. {}", reply.text);
+        }
         Ok(reply)
     }
 
@@ -1037,8 +1042,18 @@ impl State {
             })
             .unwrap_or_default();
         let mut clip_ids = created.iter().filter(|id| !assets.contains(id));
-        for entry in added.iter_mut().filter(|e| e.span.is_some()) {
+        let project = self.session(client)?.project();
+        for entry in added.iter_mut().filter(|e| e.has_clip) {
             entry.clip = clip_ids.next().cloned();
+            // The project is the one source of where a clip is (#161).
+            entry.span = entry.clip.as_deref().and_then(|id| {
+                let clip = project
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips())
+                    .find(|c| c.id == id)?;
+                Some((clip.start, clip.end()?))
+            });
         }
         // The lengths go right after the line that names what was created, before any warning,
         // so an agent can plan a cut without reading the project again (#151).
@@ -1527,7 +1542,7 @@ fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>
     let base = Args(args.clone()).base()?;
     args.remove("base");
     if name == "set_settings"
-        && let Some(preset) = args.remove("preset")
+        && let Some(preset) = args.remove("preset").filter(|v| !v.is_null())
     {
         // A size by name, as `new_project` and `tandemcut settings --preset` take it (#149).
         if args.contains_key("width") || args.contains_key("height") {

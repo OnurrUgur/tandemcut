@@ -53,12 +53,13 @@ enum Command {
     },
     /// Check a project file. Exits with 0 when it is valid, 1 when it is not.
     #[command(
-        after_help = "Examples:\n  tandemcut validate\n  tandemcut validate my-video.tandem.json --json"
+        after_help = "Fields that do nothing, such as a title's style.y, are printed as warnings on stderr; they do not make the file invalid.\n\nExamples:\n  tandemcut validate\n  tandemcut validate my-video.tandem.json --json"
     )]
     Validate {
         /// The project file. Default: the only *.tandem.json in the current folder.
         file: Option<PathBuf>,
         /// Print the problems as a JSON array of {path, code, message} (an empty array when valid).
+        /// Warnings stay on stderr.
         #[arg(long)]
         json: bool,
     },
