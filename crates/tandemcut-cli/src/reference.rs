@@ -1,17 +1,21 @@
 //! `tandemcut help-markdown`: the whole command line as one Markdown page, `docs/cli.md`, read
 //! from clap so it cannot drift from `--help` (#127). A test compares the page with the command.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use clap::{Arg, ArgAction, Command};
 
 use crate::{edit, models, render};
 
-/// What each exit code means, as `docs/project-format.md` lists them.
+/// What each exit code means, as `docs/project-format.md` lists them. Commands that share a code
+/// each name it by their own constant; the table joins them into one row.
 const EXIT_CODES: &[(u8, &str)] = &[
     (0, "The command did what it was asked."),
-    (edit::EXIT_INVALID_INPUT, "Invalid input."),
+    (
+        edit::EXIT_INVALID_INPUT,
+        "Invalid input, or the command failed; for `validate`, the project has problems.",
+    ),
     (
         edit::EXIT_VALIDATION,
         "The change would make the project invalid; for `models list --check` and `transcribe`, a downloaded model file changed.",
@@ -21,9 +25,10 @@ const EXIT_CODES: &[(u8, &str)] = &[
         "A conflict with another change; for `render`, another render of the project is running.",
     ),
     (edit::EXIT_LOCKED, "A track the change touches is locked."),
+    (models::EXIT_DOWNLOAD_FAILED, "A model download failed."),
     (
-        models::EXIT_DOWNLOAD_FAILED,
-        "A model download failed; for `render`, the render failed.",
+        render::EXIT_RENDER_FAILED,
+        "For `render`, the render failed.",
     ),
     (render::EXIT_CANCELLED, "The render was cancelled."),
 ];
@@ -53,8 +58,12 @@ pub fn markdown(mut cli: Command) -> String {
         section(&mut page, sub, "tandemcut", 2, &BTreeSet::new());
     }
     page.push_str("## Exit codes\n\n| Code | Meaning |\n| --- | --- |\n");
+    let mut codes: BTreeMap<u8, Vec<&str>> = BTreeMap::new();
     for (code, meaning) in EXIT_CODES {
-        let _ = writeln!(page, "| {code} | {meaning} |");
+        codes.entry(*code).or_default().push(meaning);
+    }
+    for (code, meanings) in codes {
+        let _ = writeln!(page, "| {code} | {} |", meanings.join(" "));
     }
     page
 }
@@ -189,7 +198,8 @@ fn item(page: &mut String, arg: &Arg) {
     let _ = writeln!(page, "- `{}`: {text}", label(arg));
 }
 
-/// How an argument is written in a command: `<FILE>`, `[FILE]...`, `-o, --output <FILE>`, `--json`.
+/// How an argument is written in a command: `<FILE>`, `[FILE]...`, `-o, --output <FILE>`,
+/// `--muted [<MUTED>]`, `--json`.
 fn label(arg: &Arg) -> String {
     let value = || {
         let names: Vec<String> = match arg.get_value_names() {
@@ -221,8 +231,14 @@ fn label(arg: &Arg) -> String {
         (None, None) => arg.get_id().to_string(),
     };
     if arg.get_action().takes_values() {
+        // A value that may be left out, as `--muted [<MUTED>]` in `--help`.
+        let optional = arg.get_num_args().is_some_and(|r| r.min_values() == 0);
         label.push(' ');
-        label.push_str(&value());
+        if optional {
+            let _ = write!(label, "[{}]", value());
+        } else {
+            label.push_str(&value());
+        }
     }
     label
 }

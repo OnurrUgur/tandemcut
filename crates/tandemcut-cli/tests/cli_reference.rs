@@ -21,10 +21,17 @@ fn docs_cli_md_is_the_current_help() {
     let page = help_markdown();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/cli.md");
     let committed = std::fs::read_to_string(path).unwrap_or_default();
+    let first = page
+        .lines()
+        .zip(committed.lines())
+        .position(|(now, then)| now != then)
+        .unwrap_or_else(|| page.lines().count().min(committed.lines().count()));
     assert!(
         committed == page,
-        "docs/cli.md is not what the command line says now: run `tandemcut help-markdown > docs/cli.md` \
-         (cargo run -q -p tandemcut-cli -- help-markdown > docs/cli.md) and commit it"
+        "docs/cli.md is not what the command line says now, from line {}: run \
+         `tandemcut help-markdown > docs/cli.md` \
+         (cargo run -q -p tandemcut-cli -- help-markdown > docs/cli.md) and commit it",
+        first + 1
     );
 }
 
@@ -40,6 +47,8 @@ fn the_page_lists_visible_commands_and_leaves_hidden_ones_out() {
     ] {
         assert!(page.contains(&format!("\n{heading}\n")), "{heading}");
     }
+    // A value that may be left out is written as `--help` writes it.
+    assert!(page.contains("\n- `--muted [<MUTED>]`: "));
     for hidden in [
         "preview-copy",
         "`tandemcut help-markdown`\n",

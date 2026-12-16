@@ -674,8 +674,8 @@ Arguments:
 Options:
 
 - `--name <NAME>`: The new name.
-- `--muted <MUTED>`: Silence the track (--muted, or --muted false to hear it again). One of `true`, `false`.
-- `--locked <LOCKED>`: Refuse every other change to the track (--locked, or --locked false to allow them). One of `true`, `false`.
+- `--muted [<MUTED>]`: Silence the track (--muted, or --muted false to hear it again). One of `true`, `false`.
+- `--locked [<LOCKED>]`: Refuse every other change to the track (--locked, or --locked false to allow them). One of `true`, `false`.
 
 Also takes the options of `tandemcut track`: `--project <FILE>`, `--base <REV>`, `--json`, `--dry-run`.
 
@@ -1022,9 +1022,9 @@ The file holds one operation, a list, or {"ops": [...]}; - reads standard input.
 | Code | Meaning |
 | --- | --- |
 | 0 | The command did what it was asked. |
-| 1 | Invalid input. |
+| 1 | Invalid input, or the command failed; for `validate`, the project has problems. |
 | 2 | The change would make the project invalid; for `models list --check` and `transcribe`, a downloaded model file changed. |
 | 3 | A conflict with another change; for `render`, another render of the project is running. |
 | 4 | A track the change touches is locked. |
-| 5 | A model download failed; for `render`, the render failed. |
+| 5 | A model download failed. For `render`, the render failed. |
 | 6 | The render was cancelled. |
