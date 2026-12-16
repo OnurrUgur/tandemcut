@@ -517,6 +517,14 @@ impl Shown {
         (self.source_in + t - self.start).max(self.source_in)
     }
 
+    /// The source time read for timeline time `t`: [`Shown::source`] for video; for an image,
+    /// 0, so it shows its file's first frame whatever the time. A file with more frames given
+    /// as an image (an animated GIF) is still, the same in the render and in a frame on its own,
+    /// and whichever track decoded it first (#137).
+    fn read_at(&self, t: f64) -> f64 {
+        if self.image { 0.0 } else { self.source(t) }
+    }
+
     /// The source time from which no frame shows on the timeline at `fps`: the time of the first
     /// frame of the grid after the clip.
     fn source_end(&self, fps: f64) -> f64 {
@@ -1098,7 +1106,7 @@ impl Slot {
         n: u64,
         damage: &Damage,
     ) -> Result<(), Error> {
-        let (from, end) = (layer.source(plan.time(n)), layer.source_end(plan.fps));
+        let (from, end) = (layer.read_at(plan.time(n)), layer.source_end(plan.fps));
         let mut old = slots[at].take();
         let decoded = if layer.image {
             let held = old.iter().chain(slots.iter().flatten());
@@ -1209,16 +1217,25 @@ fn decode_with(
         // An image track with no layer in this run lets its decoded image go now, not when the
         // render ends: a photo is tens of megabytes. A video track keeps its decoder, which is
         // smaller, so a track that comes back from under a cover reads on without a reopen. An
-        // image this run shows on another slot is kept until that slot has it (#137).
+        // image that a slot stops showing in this run (no layer, or another clip) and that this
+        // run shows on any slot is kept until that slot has it, whichever slot starts first
+        // (#137).
         let mut going = Vec::new();
         for (at, slot) in slots.iter_mut().enumerate() {
-            let image_gone =
-                slot.as_ref().is_some_and(|s| s.image) && !run.layers.iter().any(|l| l.slot == at);
-            if image_gone && let Some(old) = slot.take() {
-                let again = run.layers.iter().any(|l| l.image && l.path == old.path);
-                if again && let Some(frame) = old.frame() {
-                    going.push((old.path.clone(), frame));
-                }
+            let Some(held) = slot.as_ref().filter(|s| s.image) else {
+                continue;
+            };
+            let here = run.layers.iter().find(|l| l.slot == at);
+            if here.is_some_and(|l| held.clip.same_clip(l) && held.upto == run.from) {
+                continue;
+            }
+            let again = run.layers.iter().any(|l| l.image && l.path == held.path);
+            if again && let Some(frame) = held.frame() {
+                going.push((held.path.clone(), frame));
+            }
+            if here.is_none()
+                && let Some(old) = slot.take()
+            {
                 old.note(damage);
             }
         }
@@ -1301,7 +1318,7 @@ pub(crate) fn compose_at(
                 )?);
             }
             let reading = slot.as_mut().expect("opened above");
-            let at = shown.source(plan.time(n));
+            let at = shown.read_at(plan.time(n));
             reading.latest = reading.latest.max(at);
             let frame = reading
                 .decoder
@@ -2402,6 +2419,86 @@ mod tests {
         let (shared, apart) = (rendered(&plan), rendered(&alone));
         for (n, (a, b)) in shared.iter().zip(&apart).enumerate() {
             assert!(a.planes == b.planes, "frame {n}");
+        }
+    }
+
+    #[test]
+    fn an_image_a_lower_track_switches_away_from_is_the_one_a_higher_track_takes() {
+        let (Some(x), Some(y)) = (
+            png("switch-x.png", "color=c=orange@0.7:s=64x36,format=rgba"),
+            png("switch-y.png", "color=c=teal:s=48x48,format=rgba"),
+        ) else {
+            return;
+        };
+        // Track 0 shows X, then Y from 1 s; track 1 starts X at 1 s. Then the other way round:
+        // the lower track takes X as the higher one switches away from it. Either way, the frame
+        // 1 s on is the copy decoded at 0 s.
+        for (from, to) in [(0, 1), (1, 0)] {
+            let mut tracks = vec![json!([]), json!([])];
+            tracks[from] = json!([
+                {"id": "c_1", "asset": "a_x", "start": 0, "duration": 1.0},
+                {"id": "c_2", "asset": "a_y", "start": 1.0, "duration": 1.0}
+            ]);
+            tracks[to] = json!([{"id": "c_3", "asset": "a_x", "start": 1.0, "duration": 1.0,
+                "transform": {"scale": 0.5}}]);
+            let p = layered(
+                "#000000",
+                &[],
+                &[("a_x", "image", x.as_path()), ("a_y", "image", y.as_path())],
+                &tracks,
+            );
+            let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
+            let mut shown: Vec<Vec<Arc<VideoFrame>>> = Vec::new();
+            let mut slots: Vec<Option<Slot>> = (0..plan.slots).map(|_| None).collect();
+            decode_with(&plan, &mut slots, &Damage::default(), &mut |picture| {
+                shown.push(picture.0.into_iter().map(|(frame, _)| frame).collect());
+                true
+            })
+            .unwrap();
+            assert_eq!(shown.len(), 60);
+            let first = Arc::clone(&shown[0][0]);
+            let x_at = if to == 1 { 1 } else { 0 };
+            for (n, frames) in shown[30..].iter().enumerate() {
+                assert_eq!(frames.len(), 2, "frame {n}");
+                assert!(
+                    Arc::ptr_eq(&frames[x_at], &first),
+                    "track {from} to {to}, frame {}",
+                    n + 30
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_with_more_frames_given_as_an_image_shows_its_first_frame() {
+        // Red for a second, then blue: a hand-edited project calling it an image. The render and
+        // a frame on its own both show red throughout, from frame 0 or from halfway in.
+        let Some(moving) = lavfi_video(
+            "red-then-blue.mp4",
+            "color=c=red:s=64x36:r=30:d=1[a];color=c=blue:s=64x36:r=30:d=1[b];\
+             [a][b]concat=n=2:v=1:a=0",
+        ) else {
+            return;
+        };
+        let p = layered(
+            "#000000",
+            &[],
+            &[("a_img", "image", moving.as_path())],
+            &[json!([{"id": "c_1", "asset": "a_img", "start": 0, "duration": 2.0}])],
+        );
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
+        let all = rendered(&plan);
+        assert_eq!(all.len(), 60);
+        let red = rgb(255, 0, 0);
+        assert!(near(colour(&all[0], 160, 90), red, 2));
+        for (n, frame) in all.iter().enumerate() {
+            assert!(frame.planes == all[0].planes, "frame {n} of the render");
+        }
+        for wanted in [&[45u64, 0][..], &[59][..]] {
+            let alone = compose_at(&plan, wanted, None, &Damage::default()).unwrap();
+            for (frame, &n) in alone.iter().zip(wanted) {
+                assert!(frame.planes == all[0].planes, "frame {n} on its own");
+            }
         }
     }
 
