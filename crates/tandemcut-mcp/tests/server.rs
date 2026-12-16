@@ -792,6 +792,16 @@ async fn numbers_that_are_not_finite_or_far_too_large_are_refused_in_plain_words
             json!({"id": "c_1", "volume": "NaN"}),
             "volume must be a number, got the text \"NaN\"",
         ),
+        (
+            "set_clip",
+            json!({"id": "c_1", "volume": {"db": 3}}),
+            "volume must be a number, got an object",
+        ),
+        (
+            "set_clip",
+            json!({"id": "c_1", "volume": [1]}),
+            "volume must be a number, got a list",
+        ),
     ];
     for (tool, args, expected) in cases {
         let refused = call(&client, tool, args).await;

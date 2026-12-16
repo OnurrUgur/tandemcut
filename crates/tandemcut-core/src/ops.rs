@@ -319,8 +319,9 @@ pub fn apply(root: &mut Value, op: &Op, checks: Checks) -> R<Op> {
                 return Err(OpError::new(
                     "WRONG_TRACK",
                     format!(
-                        "only subtitle tracks have a {field}; {} is a {kind} track",
-                        args.id
+                        "only subtitle tracks have a {field}; {} is {} track",
+                        args.id,
+                        crate::validate::with_article(&kind)
                     ),
                 ));
             }
@@ -1442,5 +1443,11 @@ fn not_found(what: &str, id: &str) -> OpError {
 }
 
 fn exists(what: &str, id: &str) -> OpError {
-    OpError::new("ID_EXISTS", format!("a {what} with id {id} already exists"))
+    OpError::new(
+        "ID_EXISTS",
+        format!(
+            "{} with id {id} already exists",
+            crate::validate::with_article(what)
+        ),
+    )
 }

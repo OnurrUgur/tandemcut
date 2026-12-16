@@ -391,6 +391,49 @@ fn refusals_name_the_reason() {
     }
 }
 
+/// A kind that starts with a vowel takes "an": "an audio track", "an asset" (#170).
+#[test]
+fn refusals_put_the_right_article_before_a_kind() {
+    let b = base();
+    let cases = [
+        (
+            json!({"op": "set_track", "args": {"id": "t_music", "style": {"uppercase": true}}}),
+            "t_music is an audio track",
+        ),
+        (
+            json!({"op": "add_asset", "args": {"asset": {"id": "a_talk", "kind": "video", "path": "x.mov"}}}),
+            "an asset with id a_talk already exists",
+        ),
+        (
+            json!({"op": "add_track", "args": {"track": {"id": "t_main", "kind": "video"}}}),
+            "a track with id t_main already exists",
+        ),
+        (
+            json!({"op": "add_text", "args": {"track": "t_music", "clip": {"id": "c_x", "start": 40, "duration": 1, "text": "x"}}}),
+            "t_music is an audio track",
+        ),
+    ];
+    for (value, expected) in cases {
+        let err = ops::apply(&mut b.clone(), &op(value.clone()), Checks::default()).unwrap_err();
+        assert!(err.message.contains(expected), "{value}: {}", err.message);
+        assert!(!err.message.contains("a a"), "{}", err.message);
+    }
+
+    // A style font that names an image asset.
+    let mut wrong = b.clone();
+    wrong["tracks"][2]["clips"][0]["style"]["font"] = json!("a_spare");
+    let messages: Vec<String> = validate(&project(&wrong))
+        .into_iter()
+        .map(|i| i.message)
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m == "style font \"a_spare\" is an image asset, not a font"),
+        "{messages:?}"
+    );
+}
+
 #[test]
 fn ops_serialize_as_in_the_log() {
     let o = op(json!({"op": "trim_clip", "args": {"id": "c12", "out": 9.4}}));

@@ -770,8 +770,8 @@ impl<'a> Validator<'a> {
                     format!("{path}.font"),
                     "WRONG_KIND",
                     format!(
-                        "style font {font:?} is a {} asset, not a font",
-                        asset_kind_name(a.kind)
+                        "style font {font:?} is {} asset, not a font",
+                        with_article(asset_kind_name(a.kind))
                     ),
                 ),
                 Some(_) => {}

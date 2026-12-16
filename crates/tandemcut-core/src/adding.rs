@@ -108,7 +108,7 @@ pub fn plan(
                 "{} is {} and {track} is {} track; put it on {} track",
                 file.display(),
                 article(probed.kind),
-                track_article(kind),
+                crate::validate::with_article(crate::validate::kind_name(kind)),
                 if probed.kind == AssetKind::Audio {
                     "an audio"
                 } else {
@@ -181,16 +181,6 @@ pub fn article(kind: AssetKind) -> &'static str {
         AssetKind::Image => "an image",
         AssetKind::Video => "a video",
         AssetKind::Font => "a font",
-    }
-}
-
-/// A track kind with its article, for "is an audio track" (#163).
-fn track_article(kind: TrackKind) -> &'static str {
-    match kind {
-        TrackKind::Video => "a video",
-        TrackKind::Audio => "an audio",
-        TrackKind::Text => "a text",
-        TrackKind::Subtitle => "a subtitle",
     }
 }
 

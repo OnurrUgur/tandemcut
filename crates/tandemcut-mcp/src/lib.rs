@@ -1625,8 +1625,12 @@ fn check_number(value: &Value, at: &str) -> Result<(), Failure> {
             "{at} must be a number, got {b}"
         ))),
         Value::Array(_) | Value::Object(_) => Err(Failure::bad_input(format!(
-            "{at} must be a number, got a {}",
-            if value.is_array() { "list" } else { "object" }
+            "{at} must be a number, got {}",
+            if value.is_array() {
+                "a list"
+            } else {
+                "an object"
+            }
         ))),
     }
 }
