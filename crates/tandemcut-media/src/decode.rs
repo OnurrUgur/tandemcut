@@ -969,7 +969,8 @@ enum Pending {
 /// Decodes the first audio stream of a file, resampled to stereo f32 at a chosen rate.
 ///
 /// The blocks run on without a break from the first one's start, as the mixer reads them: where
-/// the file's timestamps jump forward, the decoder hands out silence for the time between.
+/// the file's timestamps jump forward, the decoder hands out silence for the time between, and
+/// where the audio starts after the file does (after its video), silence leads up to it.
 pub struct AudioDecoder {
     input: ffmpeg::format::context::Input,
     stream: usize,
@@ -1039,8 +1040,8 @@ impl AudioDecoder {
         })
     }
 
-    /// Moves to `t` seconds: the next block starts exactly there (or at the start of the audio, if
-    /// `t` is before it).
+    /// Moves to `t` seconds: the next block starts exactly there. Before the start of the audio,
+    /// it is silence up to it (#153).
     pub fn seek(&mut self, t: f64) -> Result<(), Error> {
         let t = t.max(0.0);
         self.seek_to = Some(t);
@@ -1214,9 +1215,16 @@ impl AudioDecoder {
             )?);
         }
         if self.next_start.is_none() {
+            // The first block starts exactly where it was asked. Asked before the sound starts
+            // (a file whose audio begins after its video), silence fills the time up to it, so
+            // the sound plays at its own time (#153); asked after it, the samples before go.
             let seek_to = self.seek_to.take().unwrap_or(start);
-            self.skip = ((seek_to - start) * f64::from(self.rate)).round().max(0.0) as usize;
-            self.next_start = Some(seek_to.max(start));
+            let late = ((start - seek_to) * f64::from(self.rate)).round();
+            if late > 0.0 {
+                self.pending.push_back(Pending::Silence(late as usize));
+            }
+            self.skip = (-late).max(0.0) as usize;
+            self.next_start = Some(seek_to);
         }
         let layout = self.layout();
         let resampler = self.resampler.as_mut().expect("set above");

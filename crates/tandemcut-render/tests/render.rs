@@ -8,6 +8,8 @@
 //! H.264 is encoded on VideoToolbox, so they run on macOS only.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -577,6 +579,58 @@ fn fresh_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// A source whose audio starts 0.5 s after its video (#153): in the render, its beep comes with
+/// its flash, within one AAC frame, and not 0.5 s early.
+#[test]
+fn audio_that_starts_after_the_video_stays_with_its_flash() {
+    let Some(fixtures) = common::fixtures() else {
+        return;
+    };
+    let dir = fresh_dir("render-late-audio");
+    let output = dir.join("out.mp4");
+    let p = project(
+        &fixtures.join("flash-beep-late.mp4"),
+        320,
+        180,
+        json!([clip(0, 0.0, 0.0, 2.0)]),
+    );
+    render(&p, Path::new("/"), &RenderOptions::new(&output), |_| {}).unwrap();
+
+    let options = VideoOptions {
+        format: PixelFormat::Nv12,
+        hardware: Hardware::Off,
+        ..VideoOptions::default()
+    };
+    let mut video = VideoDecoder::open(&output, options).unwrap();
+    let mut flash = None;
+    while let Some(frame) = video.next_frame().unwrap() {
+        let luma = &frame.planes[0];
+        let middle =
+            luma.data[luma.stride * (frame.height as usize / 2) + frame.width as usize / 2];
+        if middle > 200 {
+            flash = Some(frame.pts);
+            break;
+        }
+    }
+    let flash = flash.expect("the flash is in the render");
+    assert!((flash - 0.5).abs() < 0.5 / FPS, "the flash at {flash} s");
+
+    let mut audio = AudioDecoder::open(&output, RATE as u32).unwrap();
+    let mut left = Vec::new();
+    while let Some(block) = audio.next_block().unwrap() {
+        left.extend(block.samples.iter().step_by(2).copied());
+    }
+    let beep = left
+        .iter()
+        .position(|x| x.abs() > 0.25)
+        .expect("the beep is in the render") as f64
+        / RATE;
+    assert!(
+        (beep - flash).abs() < 1024.0 / RATE,
+        "the beep at {beep} s, the flash at {flash} s"
+    );
 }
 
 /// Files a render left in `dir` while writing.

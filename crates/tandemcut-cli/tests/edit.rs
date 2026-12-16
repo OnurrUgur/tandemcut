@@ -1312,3 +1312,47 @@ fn a_caption_preset_keeps_the_font_family() {
                "y": 0.8, "max_chars": 32})
     );
 }
+
+/// A text clip's caption-only style fields: the edit goes through, with a warning that names
+/// the field, and `validate` lists them as warnings, not problems (#150).
+#[test]
+fn caption_only_style_fields_on_a_title_warn() {
+    let dir = Scratch::project("unused-style");
+    ok(&dir.0, &["track", "add", "--kind", "text"]);
+    std::fs::write(
+        dir.0.join("title.json"),
+        r#"{"op": "add_text", "args": {"track": "t_2", "clip": {"id": "c_title", "text": "Hi",
+            "start": 0, "duration": 2, "style": {"size": 96, "y": 0.15}}}}"#,
+    )
+    .unwrap();
+    let agent = Some("agent:claude-code");
+    let out = tandemcut_env(&dir.0, &["apply", "title.json"], agent);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out),
+        "warning: $.tracks[1].clips[0].style.y: text clip c_title: style.y is for subtitle \
+         tracks and does nothing here; place the title with position\n"
+    );
+    // text set writes the style again, so it says so again; --json lists it.
+    let out = tandemcut(
+        &dir.0,
+        &["text", "set", "c_title", "--size", "80", "--json"],
+    );
+    let warnings = &json_out(&out)["warnings"];
+    assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{warnings}");
+    assert_eq!(warnings[0]["code"], "UNUSED_FIELD");
+    // Another edit does not.
+    let out = tandemcut_env(&dir.0, &["settings", "--background", "#101014"], agent);
+    assert_eq!(stderr(&out), "");
+
+    let out = tandemcut(&dir.0, &["validate"]);
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "film.tandem.json is valid.\n");
+    assert!(
+        stderr(&out).starts_with("warning: $.tracks[1].clips[0].style.y: "),
+        "{}",
+        stderr(&out)
+    );
+    let out = tandemcut(&dir.0, &["validate", "--json"]);
+    assert_eq!(json_out(&out), json!([]));
+}
