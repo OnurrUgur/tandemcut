@@ -14,6 +14,7 @@ mod edit;
 mod frame;
 mod history;
 mod models;
+mod reference;
 mod render;
 mod summary;
 mod transcribe;
@@ -204,6 +205,9 @@ enum Command {
         /// The video files.
         files: Vec<PathBuf>,
     },
+    /// Print the whole command line as Markdown: the page docs/cli.md holds (#127).
+    #[command(hide = true)]
+    HelpMarkdown,
     /// Apply a list of operations from a JSON file as one change (one undo step).
     #[command(
         after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
@@ -281,6 +285,10 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
         Command::PreviewCopy { files } => Ok(preview_copy(&files)),
+        Command::HelpMarkdown => {
+            print!("{}", reference::markdown(Cli::command()));
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
