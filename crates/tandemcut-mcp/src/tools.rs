@@ -749,7 +749,8 @@ fn ops() -> Vec<Tool> {
             "set_settings",
             "Change the output size, frame rate, sample rate or background color. When the size \
              changes, video and image clips stay on screen and a caption or title line wider than \
-             the frame wraps. A size in pixels stays as set, so check a frame. Example: {\"width\": 1920, \"height\": 1080}",
+             the frame wraps. A size in pixels stays as set, so check a frame. Example: \
+             {\"width\": 1920, \"height\": 1080}",
             Schema::new().fields::<Settings>(SETTINGS_FIELDS).base(),
         ),
         tool(

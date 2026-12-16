@@ -219,7 +219,7 @@ A subtitle track's `style` sets how all its captions look (#31). Every field is 
 | `y` | center of the caption, from 0 (top) to 1 (bottom) | 0.8 |
 | `box` | a box behind the caption: `color`, and `padding` in pixels (default 0) | none |
 | `uppercase` | show captions in capital letters | `false` |
-| `max_chars` | break lines between words at this many characters (at least 1); a line break in the text is kept | lines as in the text, and a line wider than the frame wraps into lines of even length, so captions fit again after a change of shape; `transcribe` writes lines of 32 characters when the output is not wider than it is tall, 42 when it is |
+| `max_chars` | break lines between words at this many characters (at least 1); a line break in the text is kept, and nothing else wraps | lines as in the text, and a line wider than the frame wraps into lines of even length, so captions fit again after a change of shape; `transcribe` writes lines of 32 characters when the output is not wider than it is tall, 42 when it is |
 
 A subtitle track may also name its `language`, a BCP 47 tag such as `tr` or `en-US`. Capital letters follow it: with `tr` or `az`, `istanbul` becomes `İSTANBUL`; without it, capitals follow the default rules (`ISTANBUL`). Only subtitle tracks take a `style` or a `language`: `set_track` refuses them on other tracks and `validate` reports them.
 
