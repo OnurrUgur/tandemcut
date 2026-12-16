@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tandemcut_core::{Marker, Preset, Project, content_hash, parse, to_canonical_string, validate};
+use tandemcut_core::{
+    Marker, Preset, Project, content_hash, parse, to_canonical_string, unused_fields, validate,
+};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -250,4 +252,44 @@ fn an_absurd_fps_is_reported_short() {
         issues[0].message,
         "fps must be above 0 and at most 240, got 1e300"
     );
+}
+
+/// Each caption-only style field on a title is listed once, with its path and advice, in the
+/// table's order; on a subtitle track the same fields are not; `clips` limits the list (#150).
+#[test]
+fn caption_only_style_fields_are_unused_on_titles_only() {
+    let caption_only = serde_json::json!({
+        "font": "a_font", "y": 0.2, "box": {"color": "#000000"}, "uppercase": true,
+        "highlight": "#FFFF00", "max_chars": 20
+    });
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/valid/minimal.json")).unwrap();
+    value["tracks"][1]["clips"][0]["style"] = caption_only.clone();
+    value["tracks"][2]["style"] = caption_only;
+    let project: Project = serde_json::from_value(value).unwrap();
+    assert_eq!(validate(&project), [], "still valid");
+
+    let unused = unused_fields(&project, None);
+    let paths: Vec<&str> = unused.iter().map(|i| i.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["y", "box", "uppercase", "highlight", "max_chars"]
+            .map(|f| format!("$.tracks[1].clips[0].style.{f}"))
+    );
+    assert!(
+        unused.iter().all(|i| i.code == "UNUSED_FIELD"),
+        "{unused:?}"
+    );
+    assert_eq!(
+        unused[1].message,
+        "text clip c_3: style.box is for subtitle tracks and does nothing here; a text clip has no box"
+    );
+    assert_eq!(
+        unused[3].message,
+        "text clip c_3: style.highlight is for subtitle tracks and does nothing here; it colors \
+         the spoken word of a caption"
+    );
+
+    assert_eq!(unused_fields(&project, Some(&["c_3".to_owned()])).len(), 5);
+    assert_eq!(unused_fields(&project, Some(&["c_1".to_owned()])), []);
 }

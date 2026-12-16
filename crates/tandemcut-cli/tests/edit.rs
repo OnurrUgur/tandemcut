@@ -1285,6 +1285,34 @@ fn a_transition_moves_the_clip_to_overlap_the_one_before_it() {
     assert!(refused("c_2", "wipe:1").contains("use fade:SECONDS, for example fade:0.5, or none"));
 }
 
+/// `subs style` keeps a font installed on the computer, by family, as it keeps a font asset
+/// (#157).
+#[test]
+fn a_caption_preset_keeps_the_font_family() {
+    let dir = Scratch::project("subs-family");
+    std::fs::write(
+        dir.0.join("in.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nHi\n\n",
+    )
+    .unwrap();
+    ok(&dir.0, &["subs", "import", "in.srt"]);
+    std::fs::write(
+        dir.0.join("family.json"),
+        r#"{"op": "set_track", "args": {"id": "t_subs", "style": {"family": "Helvetica"}}}"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "family.json"]);
+    ok(&dir.0, &["subs", "style", "--preset", "clean"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["style"],
+        json!({"family": "Helvetica", "size": 36, "color": "#FFFFFF", "outline": 2,
+               "y": 0.8, "max_chars": 32})
+    );
+}
+
 /// A text clip's caption-only style fields: the edit goes through, with a warning that names
 /// the field, and `validate` lists them as warnings, not problems (#150).
 #[test]
@@ -1305,7 +1333,7 @@ fn caption_only_style_fields_on_a_title_warn() {
         "warning: $.tracks[1].clips[0].style.y: text clip c_title: style.y is for subtitle \
          tracks and does nothing here; place the title with position\n"
     );
-    // text set writes the style again, so it says so again; --json lists it.
+    // Any edit of the title says so again, even one that leaves its style alone; --json lists it.
     let out = tandemcut(
         &dir.0,
         &["text", "set", "c_title", "--size", "80", "--json"],
@@ -1316,12 +1344,30 @@ fn caption_only_style_fields_on_a_title_warn() {
     // Another edit does not.
     let out = tandemcut_env(&dir.0, &["settings", "--background", "#101014"], agent);
     assert_eq!(stderr(&out), "");
+    // A split names both halves: each keeps the style.
+    let out = tandemcut(&dir.0, &["clip", "split", "c_title", "--at", "1", "--json"]);
+    let warnings = &json_out(&out)["warnings"];
+    let paths: Vec<&str> = warnings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "$.tracks[1].clips[0].style.y",
+            "$.tracks[1].clips[1].style.y"
+        ],
+        "{warnings}"
+    );
 
     let out = tandemcut(&dir.0, &["validate"]);
     assert!(out.status.success());
     assert_eq!(stdout(&out), "film.tandem.json is valid.\n");
     assert!(
-        stderr(&out).starts_with("warning: $.tracks[1].clips[0].style.y: "),
+        stderr(&out).starts_with("warning: $.tracks[1].clips[0].style.y: ")
+            && stderr(&out).contains("warning: $.tracks[1].clips[1].style.y: "),
         "{}",
         stderr(&out)
     );

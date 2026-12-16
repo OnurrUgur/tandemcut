@@ -342,7 +342,7 @@ pub enum SubsCmd {
         #[arg(long)]
         track: Option<String>,
     },
-    /// Give a subtitle track the look of a preset. The track's font is kept.
+    /// Give a subtitle track the look of a preset. The track's font (asset or family) is kept.
     #[command(
         after_help = "Example:\n  tandemcut subs style --preset bold-highlight\n\nPresets:\n  clean           white with a thin outline\n  bold-highlight  large capitals, the spoken word in yellow\n  boxed           white on a dark box\n\nSizes follow the project's output height. set_track (through `tandemcut apply`) replaces the whole style, like every object field: to change one field, send the style with all its fields."
     )]
@@ -1540,9 +1540,11 @@ fn subtitle_track<'a>(
 /// Sets a subtitle track's style to a preset, as one `set_track`.
 fn plan_subs_style(preset: CaptionPreset, track: Option<&str>, project: &Project) -> Result<Plan> {
     let chosen = subtitle_track(project, track)?;
-    let font = chosen.style.as_ref().and_then(|s| s.font.clone());
+    let kept = chosen.style.as_ref();
+    let font = kept.and_then(|s| s.font.clone());
+    let family = kept.and_then(|s| s.family.clone());
     let name = preset.name();
-    let style = tandemcut_core::caption::preset(name, &project.settings, font)
+    let style = tandemcut_core::caption::preset(name, &project.settings, font, family)
         .expect("every CaptionPreset is a preset");
     let id = chosen.id.clone();
     let mut fields = Map::new();
@@ -2034,4 +2036,24 @@ fn describe_record(r: &Record) -> String {
         );
     }
     format!("{} at rev {}: {} {}", r.by, r.rev, r.op, shown(&r.args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--preset` takes the same names as `new_project` and `set_settings`, and each maps to the
+    /// preset of that name (#158).
+    #[test]
+    fn the_size_preset_names_match_the_core_names() {
+        let names: Vec<String> = PresetArg::value_variants()
+            .iter()
+            .map(|v| v.to_possible_value().unwrap().get_name().to_string())
+            .collect();
+        assert_eq!(names, Preset::NAMES);
+        for arg in PresetArg::value_variants() {
+            let name = arg.to_possible_value().unwrap().get_name().to_string();
+            assert_eq!(Preset::from_name(&name), Some(Preset::from(*arg)), "{name}");
+        }
+    }
 }
