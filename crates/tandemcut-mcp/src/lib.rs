@@ -628,14 +628,8 @@ impl State {
             )));
         }
         let preset = match args.string("preset")?.as_deref() {
-            None | Some("vertical") => Preset::Vertical,
-            Some("horizontal") => Preset::Horizontal,
-            Some("square") => Preset::Square,
-            Some(other) => {
-                return Err(Failure::bad_input(format!(
-                    "unknown preset {other:?}; use vertical, horizontal or square"
-                )));
-            }
+            None => Preset::Vertical,
+            Some(name) => size_preset(name)?,
         };
         let fps = match args.0.get("fps") {
             None | Some(Value::Null) => 30.0,
@@ -1317,6 +1311,22 @@ impl Args {
 fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>), Failure> {
     let base = Args(args.clone()).base()?;
     args.remove("base");
+    if name == "set_settings"
+        && let Some(preset) = args.remove("preset")
+    {
+        // A size by name, as `new_project` and `tandemcut settings --preset` take it (#149).
+        if args.contains_key("width") || args.contains_key("height") {
+            return Err(Failure::bad_input(
+                "give either preset or width and height, not both",
+            ));
+        }
+        let Value::String(preset) = preset else {
+            return Err(Failure::bad_input("preset must be a string"));
+        };
+        let (width, height) = size_preset(&preset)?.size();
+        args.insert("width".into(), json!(width));
+        args.insert("height".into(), json!(height));
+    }
     if args.contains_key("prune") {
         return Err(Failure::bad_input("prune is not an argument of this tool"));
     }
@@ -1326,6 +1336,16 @@ fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>
     let op =
         Op::from_parts(name, &value).map_err(|e| Failure::bad_input(format!("{name}: {e}")))?;
     Ok((op, base))
+}
+
+/// The output size preset with this name, or a bad input that lists the names.
+fn size_preset(name: &str) -> Result<Preset, Failure> {
+    Preset::from_name(name).ok_or_else(|| {
+        Failure::bad_input(format!(
+            "unknown preset {name:?}; use {}",
+            Preset::NAMES.join(", ")
+        ))
+    })
 }
 
 /// Checks the number fields of an object of arguments (see [`NUMBER_FIELDS`]) and of the known

@@ -1864,3 +1864,66 @@ async fn render_status_reads_the_jobs_record() {
     assert_eq!(data(&no_job)["error"]["code"], "BAD_INPUT");
     client.cancel().await.unwrap();
 }
+
+/// The project's output size, read from its file.
+fn size(scratch: &Scratch) -> (u64, u64) {
+    let file = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+    let project: Value = serde_json::from_str(&file).unwrap();
+    let settings = &project["settings"];
+    (
+        settings["width"].as_u64().unwrap(),
+        settings["height"].as_u64().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn set_settings_takes_a_size_by_preset_name() {
+    let scratch = Scratch::new("settings-preset");
+    let client = connect(&scratch.0).await;
+    ok(
+        &client,
+        "new_project",
+        json!({"name": "film", "preset": "vertical"}),
+    )
+    .await;
+    assert_eq!(size(&scratch), (1080, 1920));
+    for (preset, expected) in [
+        ("square", (1080, 1080)),
+        ("horizontal", (1920, 1080)),
+        ("vertical", (1080, 1920)),
+    ] {
+        let set = call(&client, "set_settings", json!({"preset": preset})).await;
+        assert_ne!(set.is_error, Some(true), "{preset}: {}", text(&set));
+        assert_eq!(size(&scratch), expected, "{preset}");
+    }
+
+    // In a batch too, next to another setting.
+    ok(
+        &client,
+        "apply_batch",
+        json!({"ops": [{"op": "set_settings", "args": {"preset": "square", "fps": 25}}]}),
+    )
+    .await;
+    assert_eq!(size(&scratch), (1080, 1080));
+
+    let file = || std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+    let before = file();
+    for (args, says) in [
+        (
+            json!({"preset": "square", "width": 720}),
+            "give either preset or width and height, not both",
+        ),
+        (
+            json!({"preset": "portrait"}),
+            "unknown preset \"portrait\"; use vertical, horizontal, square",
+        ),
+        (json!({"preset": 3}), "preset must be a string"),
+    ] {
+        let result = call(&client, "set_settings", args.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{args}");
+        assert_eq!(data(&result)["error"]["code"], "BAD_INPUT", "{args}");
+        assert!(text(&result).contains(says), "{args}: {}", text(&result));
+    }
+    assert_eq!(file(), before, "nothing changed");
+    client.cancel().await.unwrap();
+}

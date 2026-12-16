@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use tandemcut_core::ops::{
     CAPTION_FIELDS, CLIP_FIELDS, SETTINGS_FIELDS, TEXT_FIELDS, TRACK_FIELDS, TRIM_FIELDS,
 };
-use tandemcut_core::{Asset, Caption, Clip, Marker, Settings, Track};
+use tandemcut_core::{Asset, Caption, Clip, Marker, Preset, Settings, Track};
 use tandemcut_render::MOST_ON_A_SHEET;
 
 use crate::{MAX_PICTURE_WIDTH, MIN_PICTURE_WIDTH};
@@ -296,7 +296,7 @@ pub fn all() -> Vec<Tool> {
                 )
                 .prop(
                     "preset",
-                    json!({"type": "string", "enum": ["vertical", "horizontal", "square"], "description": "vertical 1080x1920 (default), horizontal 1920x1080, square 1080x1080."}),
+                    json!({"type": "string", "enum": Preset::NAMES, "description": "vertical 1080x1920 (default), horizontal 1920x1080, square 1080x1080."}),
                     false,
                 )
                 .prop(
@@ -727,10 +727,18 @@ fn ops() -> Vec<Tool> {
         ),
         tool(
             "set_settings",
-            "Change the output size, frame rate, sample rate or background color. When the size \
-             changes, video and image clips stay on screen and a caption or title line wider than \
-             the frame wraps. A size in pixels stays as set, so check a frame. Example: {\"width\": 1920, \"height\": 1080}",
-            Schema::new().fields::<Settings>(SETTINGS_FIELDS).base(),
+            "Change the output size, frame rate, sample rate or background color. Give the size \
+             as width and height, or by preset. When the size changes, video and image clips stay \
+             on screen and a caption or title line wider than the frame wraps. A size in pixels \
+             stays as set, so check a frame. Example: {\"preset\": \"square\"}",
+            Schema::new()
+                .fields::<Settings>(SETTINGS_FIELDS)
+                .prop(
+                    "preset",
+                    json!({"type": "string", "enum": Preset::NAMES, "description": "The size by name, instead of width and height: vertical 1080x1920, horizontal 1920x1080, square 1080x1080."}),
+                    false,
+                )
+                .base(),
         ),
         tool(
             "add_marker",

@@ -396,6 +396,19 @@ pub enum Preset {
 }
 
 impl Preset {
+    /// The presets' names, as `new_project`, `set_settings` and the CLI take them.
+    pub const NAMES: [&'static str; 3] = ["vertical", "horizontal", "square"];
+
+    /// The preset with this name, if there is one.
+    pub fn from_name(name: &str) -> Option<Preset> {
+        match name {
+            "vertical" => Some(Preset::Vertical),
+            "horizontal" => Some(Preset::Horizontal),
+            "square" => Some(Preset::Square),
+            _ => None,
+        }
+    }
+
     pub fn size(self) -> (u32, u32) {
         match self {
             Preset::Vertical => (1080, 1920),
