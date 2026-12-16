@@ -11,6 +11,7 @@ macOS first. FFmpeg 9.1 comes from Homebrew for development:
 brew install ffmpeg pkg-config cmake libass        # once; Homebrew's FFmpeg is GPL: fine to develop with, never shipped; cmake builds whisper.cpp; libass draws subtitles
 cargo build                                        # all crates; the toolchain is pinned in rust-toolchain.toml
 cargo test                                         # all tests
+cargo test --release -p tandemcut-core --test sequences -- --ignored  # 1,000 generated edit sequences, after changing the session or the operations: minutes with --release, far longer without
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check                                   # licenses and sources (install: cargo install --locked cargo-deny)
