@@ -30,6 +30,8 @@
 #   index-vt-hevc.mp4  index-vt.mp4 as HEVC Main
 #   index-vt-open-gop.mp4  index-vt.mp4 with open GOPs: a keyframe each 2 s that is not an IDR, so
 #                      the B-frames shown just before it refer to frames before it
+#   video-raw-bframes.mp4  H.264 with 3 B-frames, 320x240, 30 fps, 2 s, copied from a raw
+#                      stream: its guessed timestamps put the last frame before the one ahead
 #   index-vt-open-gop.ts  index-vt-open-gop.mp4 in MPEG-TS, which has no index: a seek lands
 #                      between keyframes, and the file starts at 1.47 s
 #   video-full-range.mp4  H.264 640x360, 30 fps, 2 s, full range (yuvj420p), as many phones write it
@@ -68,6 +70,8 @@
 #   video-damaged.mp4  H.264 320x240, 25 fps, 4 s, no audio, a keyframe each second, no B-frames,
 #                      with 256 bytes about 60% into the stream written over: frames from about
 #                      2.4 s are damaged, the rest decode whole
+#   video-damaged-hevc.mp4  the same in HEVC, with a decoded picture hash after each frame
+#                      (x265 --hash 1, MD5), the one way FFmpeg finds damage in HEVC (#131)
 #   demo-clip-1.mp4    H.264 360x640 (vertical, as a phone films), 30 fps, 18 s, with AAC stereo
 #                      48 kHz, a 330 Hz tone: one of Demo 2's three clips (#125)
 #   demo-clip-2.mp4    demo-clip-1.mp4 with SMPTE bars and a 440 Hz tone
@@ -137,6 +141,10 @@ ff -f lavfi -i "$VT" -c:v libx265 -x265-params log-level=error:keyint=30:min-key
 ff -f lavfi -i "$VT" -c:v libx264 -profile:v high -qp 8 -x264-params open-gop=1:keyint=60:bframes=3 \
     -pix_fmt yuv420p "$OUT/index-vt-open-gop.mp4"
 ff -i "$OUT/index-vt-open-gop.mp4" -c copy "$OUT/index-vt-open-gop.ts"
+ff -f lavfi -i "testsrc2=size=320x240:rate=30:duration=2" -c:v libx264 -bf 3 -f h264 \
+    "$OUT/video-raw-bframes.h264"
+ff -i "$OUT/video-raw-bframes.h264" -c copy "$OUT/video-raw-bframes.mp4"
+rm "$OUT/video-raw-bframes.h264"
 ff -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" \
     -c:v libx264 -pix_fmt yuvj420p -color_range pc "$OUT/video-full-range.mp4"
 ff -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" \
@@ -206,7 +214,16 @@ yes TANDEMCUT-DAMAGE | head -c 256 > "$OUT/damage.bin"
 dd if="$OUT/damage.bin" of="$OUT/video-damaged.h264" bs=1 seek=$((SIZE * 3 / 5)) conv=notrunc \
     2>/dev/null
 ff -framerate 25 -i "$OUT/video-damaged.h264" -c copy "$OUT/video-damaged.mp4"
-rm "$OUT/damage.bin" "$OUT/video-damaged.h264"
+# x265's output depends on its threads, from the core count unless set: with 3 or fewer, x265 4.3's
+# stream puts a slice header under the overwritten bytes, which FFmpeg drops without a hash check.
+ff -f lavfi -i "testsrc2=size=320x240:rate=25:duration=4" -c:v libx265 \
+    -x265-params log-level=error:keyint=25:min-keyint=25:bframes=0:hash=1:pools=4:frame-threads=2 \
+    -pix_fmt yuv420p -f hevc "$OUT/video-damaged.hevc"
+SIZE=$(wc -c < "$OUT/video-damaged.hevc")
+dd if="$OUT/damage.bin" of="$OUT/video-damaged.hevc" bs=1 seek=$((SIZE * 3 / 5)) conv=notrunc \
+    2>/dev/null
+ff -framerate 25 -i "$OUT/video-damaged.hevc" -c copy -tag:v hvc1 "$OUT/video-damaged-hevc.mp4"
+rm "$OUT/damage.bin" "$OUT/video-damaged.h264" "$OUT/video-damaged.hevc"
 
 # Demo 2's media (#125): three vertical phone-like clips and a music file, longer than the
 # 45-second edit so that the agent trims them.

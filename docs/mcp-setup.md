@@ -191,8 +191,9 @@ Tools: `history`, `undo`.
   far from a keyframe can take a second or two:
   [#113](https://github.com/OnurrUgur/tandemcut/issues/113).
 - **HEIC photos** show only one tile: [#107](https://github.com/OnurrUgur/tandemcut/issues/107).
-  **Damage in HEVC video** (iPhone video) goes unreported:
-  [#131](https://github.com/OnurrUgur/tandemcut/issues/131).
+  **Damage in HEVC video** (iPhone video) is found only in files that carry an MD5 picture
+  hash after each frame (x265's `hash=1`), which most cameras do not write; FFmpeg's HEVC
+  decoder gives no other sign ([#131](https://github.com/OnurrUgur/tandemcut/issues/131)).
 - **The whole Demo 2 scenario** has not been run end to end yet:
   [#125](https://github.com/OnurrUgur/tandemcut/issues/125).
 
