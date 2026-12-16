@@ -61,7 +61,7 @@ Not in v1: effects libraries, templates, color grading, keyframe curves, plugins
 
 - **tandemcut-core:** the project model, validation and edit operations (add clip, trim, move, add caption…). Every editor goes through the same operations, so the UI and the agent can't produce different kinds of files.
 - **tandemcut-render:** the streaming render pipeline, also used for preview.
-- **tandemcut-cli:** `tandemcut new`, `add`, `trim`, `transcribe`, `render`, `validate`… Every command works on the project file, so any agent that can run a shell can use it.
+- **tandemcut-cli:** `tandemcut new`, `add`, `trim`, `transcribe`, `render`, `validate`… Every command works on the project file, so any agent that can run a shell can use it. `tandemcut doctor` checks what your machine can do (FFmpeg and its codecs, the speech models, the cache).
 - **tandemcut-mcp:** the same operations as MCP tools, for Claude Code and other MCP clients.
 - **app:** the desktop timeline editor, native Rust with [GPUI](https://www.gpui.rs). Preview uses the same renderer as export.
 

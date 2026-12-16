@@ -1509,6 +1509,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "serde_json",
+ "tandemcut-ass",
  "tandemcut-core",
  "tandemcut-mcp",
  "tandemcut-media",
