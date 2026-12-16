@@ -15,6 +15,7 @@ mod edit;
 mod frame;
 mod history;
 mod models;
+mod reference;
 mod render;
 mod summary;
 mod transcribe;
@@ -54,12 +55,13 @@ enum Command {
     },
     /// Check a project file. Exits with 0 when it is valid, 1 when it is not.
     #[command(
-        after_help = "Examples:\n  tandemcut validate\n  tandemcut validate my-video.tandem.json --json"
+        after_help = "Fields that do nothing, such as a title's style.y, are printed as warnings on stderr; they do not make the file invalid.\n\nExamples:\n  tandemcut validate\n  tandemcut validate my-video.tandem.json --json"
     )]
     Validate {
         /// The project file. Default: the only *.tandem.json in the current folder.
         file: Option<PathBuf>,
         /// Print the problems as a JSON array of {path, code, message} (an empty array when valid).
+        /// Warnings stay on stderr.
         #[arg(long)]
         json: bool,
     },
@@ -211,6 +213,9 @@ enum Command {
         /// The video files.
         files: Vec<PathBuf>,
     },
+    /// Print the whole command line as Markdown: the page docs/cli.md holds (#127).
+    #[command(hide = true)]
+    HelpMarkdown,
     /// Apply a list of operations from a JSON file as one change (one undo step).
     #[command(
         after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
@@ -289,6 +294,10 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
         Command::PreviewCopy { files } => Ok(preview_copy(&files)),
+        Command::HelpMarkdown => {
+            print!("{}", reference::markdown(Cli::command()));
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

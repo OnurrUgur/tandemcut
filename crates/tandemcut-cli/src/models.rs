@@ -96,7 +96,7 @@ pub fn run(cmd: ModelsCmd) -> Result<ExitCode> {
             }
             let bad = rows.iter().any(|(_, _, c)| *c == Some(false));
             Ok(if bad {
-                ExitCode::from(2)
+                ExitCode::from(crate::edit::EXIT_VALIDATION)
             } else {
                 ExitCode::SUCCESS
             })

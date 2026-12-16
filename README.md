@@ -70,6 +70,7 @@ Read more:
 - [docs/v1-plan.md](docs/v1-plan.md): the 12-week plan, milestones and risks
 - [docs/decisions.md](docs/decisions.md): every technical decision and why
 - [docs/project-format.md](docs/project-format.md): the project file format draft
+- [docs/cli.md](docs/cli.md): every `tandemcut` command, its options and exit codes
 - [docs/mcp-setup.md](docs/mcp-setup.md): connect Claude Code over MCP, the folder layout and five example prompts
 
 ## Roadmap (summary)

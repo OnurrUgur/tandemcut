@@ -1112,8 +1112,9 @@ async fn a_picture_of_a_logged_project_with_a_hand_edit_says_so_and_logs_nothing
     );
 }
 
-/// `media/clip.mp4` (one second of video with sound) and `media/still.png` in `dir`, made with
-/// the `ffmpeg` command; `false` when it is not installed.
+/// `media/clip.mp4` (one second of video with sound), `media/still.png` and `media/tone.wav`
+/// (two seconds of sound) in `dir`, made with the `ffmpeg` command; `false` when it is not
+/// installed.
 fn media(dir: &Path) -> bool {
     let ffmpeg = |args: &[&str]| {
         std::process::Command::new("ffmpeg")
@@ -1151,6 +1152,7 @@ fn media(dir: &Path) -> bool {
             "1",
             "media/still.png",
         ][..],
+        &["-f", "lavfi", "-i", "sine=duration=2", "media/tone.wav"][..],
     ] {
         let out = ffmpeg(args).unwrap();
         assert!(
@@ -1268,6 +1270,81 @@ async fn adds_media_as_assets_and_clips_in_one_change() {
         ])
     );
     ok(&client, "undo", json!({})).await;
+
+    // Onto a track that has a clip, the new one follows it; on an audio track, audio says how
+    // long it is; a font has no length.
+    ok(
+        &client,
+        "add_media",
+        json!({"files": ["media/clip.mp4"], "track": "t_1"}),
+    )
+    .await;
+    let after = ok(
+        &client,
+        "add_media",
+        json!({"files": ["media/clip.mp4"], "track": "t_1"}),
+    )
+    .await;
+    let entry = &after["added"][0];
+    assert_eq!(
+        (entry["start"].as_f64(), entry["end"].as_f64()),
+        (Some(length), Some(2.0 * length))
+    );
+    ok(&client, "add_track", json!({"track": {"kind": "audio"}})).await;
+    let sound = call(
+        &client,
+        "add_media",
+        json!({"files": ["media/tone.wav"], "track": "t_2"}),
+    )
+    .await;
+    let entry = &data(&sound)["added"][0];
+    let tone = entry["length"].as_f64().unwrap();
+    assert!((tone - 2.0).abs() < 0.01, "{tone}");
+    assert_eq!(entry["kind"], "audio");
+    assert_eq!(
+        text(&sound).lines().nth(1),
+        Some(
+            format!(
+                "{} 0:00.000–{} {} ({} long)",
+                entry["clip"].as_str().unwrap(),
+                at(tone),
+                entry["asset"].as_str().unwrap(),
+                at(tone)
+            )
+            .as_str()
+        ),
+        "{}",
+        text(&sound)
+    );
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tandemcut-ass/tests/fonts/DejaVuSans.ttf"),
+        scratch.path("media/DejaVuSans.ttf"),
+    )
+    .unwrap();
+    let font = call(
+        &client,
+        "add_media",
+        json!({"files": ["media/DejaVuSans.ttf"]}),
+    )
+    .await;
+    assert_ne!(font.is_error, Some(true), "{}", text(&font));
+    let entry = &data(&font)["added"][0];
+    assert_eq!(entry["length"], Value::Null, "{entry}");
+    assert_eq!(
+        text(&font).lines().nth(1),
+        Some(
+            format!(
+                "{} has no length (a font)",
+                entry["asset"].as_str().unwrap()
+            )
+            .as_str()
+        ),
+        "{}",
+        text(&font)
+    );
+    for _ in 0..5 {
+        ok(&client, "undo", json!({})).await;
+    }
 
     for (args, code, words) in [
         (
@@ -2044,7 +2121,8 @@ async fn style_captions_gives_a_track_a_preset_sized_for_the_project() {
         );
         // The same style `tandemcut subs style` writes: sized for 1080 px high, font kept.
         let expected =
-            tandemcut_core::caption::preset(preset, &settings, Some("a_font".to_owned())).unwrap();
+            tandemcut_core::caption::preset(preset, &settings, Some("a_font".to_owned()), None)
+                .unwrap();
         let written: tandemcut_core::Style =
             serde_json::from_value(track_style(&scratch.0, "t_subs")).unwrap();
         assert_eq!(written, expected, "{preset}");
@@ -2126,6 +2204,90 @@ async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
     );
 }
 
+/// Like every edit, `style_captions` answers `READ_FIRST` on a connection that has not read the
+/// project, whatever its tracks are; it keeps an installed font family as well as a font asset,
+/// and a call that changes nothing says only that (#157).
+#[tokio::test]
+async fn style_captions_reads_first_and_keeps_the_family() {
+    // Without a project to open, it says so, as every edit does, rather than asking for a read
+    // that cannot happen.
+    let empty = Scratch::new("style-captions-no-project");
+    let client = connect(&empty.0).await;
+    for (tool, args) in [
+        ("style_captions", json!({"preset": "clean"})),
+        ("set_track", json!({"id": "t_1", "name": "x"})),
+    ] {
+        let none = call(&client, tool, args).await;
+        assert_eq!(
+            data(&none)["error"]["code"],
+            "NO_PROJECT",
+            "{tool}: {}",
+            text(&none)
+        );
+    }
+    drop(client);
+
+    let scratch = Scratch::new("style-captions-family");
+    let path = scratch.path("film.tandem.json");
+    let project = tandemcut_core::Project::new(tandemcut_core::Preset::Horizontal, 30.0);
+    tandemcut_core::write_new_file(&path, &project).unwrap();
+    let client = connect(&scratch.0).await;
+    // No subtitle track yet, then two, then a track that does not exist: the read comes first.
+    let blind = call(&client, "style_captions", json!({"preset": "clean"})).await;
+    assert_eq!(
+        data(&blind)["error"]["code"],
+        "READ_FIRST",
+        "{}",
+        text(&blind)
+    );
+    for id in ["t_en", "t_de"] {
+        person(
+            &scratch,
+            "add_track",
+            json!({"track": {"id": id, "kind": "subtitle",
+                "style": {"family": "Helvetica", "size": 30}}}),
+        );
+    }
+    let before = std::fs::read_to_string(&path).unwrap();
+    for args in [
+        json!({"preset": "clean"}),
+        json!({"preset": "clean", "track": "t_9"}),
+    ] {
+        let blind = call(&client, "style_captions", args.clone()).await;
+        assert_eq!(data(&blind)["error"]["code"], "READ_FIRST", "{args}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    ok(&client, "summary", json!({})).await;
+    let styled = call(
+        &client,
+        "style_captions",
+        json!({"preset": "boxed", "track": "t_en"}),
+    )
+    .await;
+    assert!(
+        text(&styled).starts_with("Styled t_en with the boxed preset. Done (rev"),
+        "{}",
+        text(&styled)
+    );
+    let style = track_style(&scratch.0, "t_en");
+    assert_eq!(style["family"], "Helvetica", "{style}");
+    assert_eq!(style["size"], 36, "{style}");
+    let again = call(
+        &client,
+        "style_captions",
+        json!({"preset": "boxed", "track": "t_en"}),
+    )
+    .await;
+    assert_ne!(again.is_error, Some(true), "{}", text(&again));
+    assert!(
+        text(&again).starts_with("Nothing changed"),
+        "{}",
+        text(&again)
+    );
+    client.cancel().await.unwrap();
+}
+
 /// The project's output size, read from its file.
 fn size(scratch: &Scratch) -> (u64, u64) {
     let file = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
@@ -2165,6 +2327,17 @@ async fn set_settings_takes_a_size_by_preset_name() {
         json!({"ops": [{"op": "set_settings", "args": {"preset": "square", "fps": 25}}]}),
     )
     .await;
+    assert_eq!(size(&scratch), (1080, 1080));
+    let fps = || {
+        let file = std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
+        let project: Value = serde_json::from_str(&file).unwrap();
+        project["settings"]["fps"].as_f64()
+    };
+    assert_eq!(fps(), Some(25.0));
+
+    // A null preset is no preset: the other settings still change, and the size stays.
+    ok(&client, "set_settings", json!({"preset": null, "fps": 30})).await;
+    assert_eq!(fps(), Some(30.0));
     assert_eq!(size(&scratch), (1080, 1080));
 
     let file = || std::fs::read_to_string(scratch.path("film.tandem.json")).unwrap();
