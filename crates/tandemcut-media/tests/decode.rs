@@ -823,8 +823,8 @@ fn an_audio_seek_around_a_timestamp_gap_that_lands_late_steps_back() {
     seeks_around_a_gap(true);
 }
 
-/// Jitter in the timestamps leaves the sound where it is: a frame stamped 15 ms late gets 15 ms
-/// of silence before it, and the next frame, on time again, gives the time back (#94).
+/// Jitter in the timestamps leaves the sound where it is: a frame stamped 15 ms late, followed
+/// by one on time again, plays on as if it were on time (#94, #154).
 #[test]
 fn timestamp_jitter_does_not_make_the_sound_drift() {
     let Some(dir) = fixtures() else { return };
@@ -846,6 +846,223 @@ fn timestamp_jitter_does_not_make_the_sound_drift() {
         assert!(
             lag.abs() <= 1 && error < 0.01,
             "at {t} s the sound is {lag} samples off (error {error})"
+        );
+    }
+}
+
+/// The left side of interleaved stereo samples.
+fn left(samples: &[f32]) -> Vec<f32> {
+    samples.chunks(2).map(|lr| lr[0]).collect()
+}
+
+/// The steps from one sample to the next, largest first.
+fn steps(left: &[f32]) -> Vec<f32> {
+    let mut steps: Vec<f32> = left.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+    steps.sort_by(|a, b| b.total_cmp(a));
+    steps
+}
+
+/// The step from one sample to the next that 99.9% of the chirp's steps stay under, and a
+/// quarter more: anything above it would be heard as a click.
+fn click(steady: &[f32]) -> f32 {
+    let steps = steps(&left(steady));
+    steps[steps.len() / 1000] * 1.25
+}
+
+/// Runs of silence of 1 ms or more in the sound, after its first two AAC frames. Near silence
+/// counts too: an encoder's padding is a few ten-thousandths, not exact zeros. The first two
+/// frames are left out because the chirp's own encoding dips below 1e-3 there for about 1 ms
+/// (samples 604 to 656 of `chirp.ts`, with FFmpeg 6.1; 9.1 is quiet only before sample 1024),
+/// after sound, so skipping only a run at the very start is not enough on 6.1.
+fn silent_runs(left: &[f32]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut from = None;
+    for (i, &s) in left.iter().enumerate() {
+        match (s.abs() < 1e-3, from) {
+            (true, None) => from = Some(i),
+            (false, Some(f)) => {
+                if i - f >= 48 && f >= 2048 {
+                    runs.push((f, i));
+                }
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    runs
+}
+
+/// Jitter does not cut the sound either: a late frame that the next one takes back plays on
+/// without silence before it or a drop after it, so nothing clicks (#154).
+#[test]
+fn timestamp_jitter_leaves_no_silence_and_no_clicks() {
+    let Some(dir) = fixtures() else { return };
+    let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
+    let (_, jittered) =
+        decode_all(&mut AudioDecoder::open(&dir.join("chirp-jitter.ts"), 48_000).unwrap());
+    let jittered = left(&jittered);
+    assert_eq!(
+        silent_runs(&jittered),
+        [],
+        "silent runs (from, to) in sample frames"
+    );
+    let (largest, limit) = (steps(&jittered)[0], click(&steady));
+    assert!(largest <= limit, "a step of {largest}, more than {limit}");
+}
+
+/// An offset that persists moves the sound: 15 ms late from the 100th packet on is 15 ms of
+/// silence, faded out before and in after, and the sound after it 15 ms later (#94, #154).
+#[test]
+fn a_late_offset_that_persists_gets_silence_without_clicks() {
+    let Some(dir) = fixtures() else { return };
+    let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
+    let (_, late) =
+        decode_all(&mut AudioDecoder::open(&dir.join("chirp-late.ts"), 48_000).unwrap());
+    assert_eq!(late.len(), steady.len() + 720 * 2, "15 ms longer");
+    let at = 100 * 1024;
+    let runs = silent_runs(&left(&late));
+    assert_eq!(runs.len(), 1, "silent runs {runs:?}");
+    let (from, to) = runs[0];
+    assert!(
+        from <= at && to >= at + 720 - 1 && to - from <= 720 + 8,
+        "silence from {from} to {to}, not 720 sample frames at {at}"
+    );
+    // Faded to nothing at both edges of the silence: the chirp's 0.3 over 144 sample frames.
+    let edges = [late[(from - 1) * 2], late[to * 2]];
+    assert!(
+        edges.iter().all(|s| s.abs() < 0.005),
+        "the sound next to the silence: {edges:?}"
+    );
+    let (largest, limit) = (steps(&left(&late))[0], click(&steady));
+    assert!(largest <= limit, "a step of {largest}, more than {limit}");
+    for at in [at + 2048, 300 * 1024] {
+        let (lag, error) = alignment(&late[(at + 720) * 2..], &steady, at);
+        assert!(
+            lag == 0 && error < 0.01,
+            "after the offset the sound is {lag} samples off (error {error})"
+        );
+    }
+}
+
+/// Overlaps in a row each drop their sound with a cross-fade, so none clicks, and the count
+/// carries its rounding over, so 94 of them at 44.1 kHz come out to the sample (#154). Seeks
+/// across them land as reading through does.
+#[test]
+fn overlaps_in_a_row_drop_to_the_sample_without_clicks() {
+    let Some(dir) = fixtures() else { return };
+    let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
+    let mut decoder = AudioDecoder::open(&dir.join("chirp-back.ts"), 48_000).unwrap();
+    let (_, back) = decode_all(&mut decoder);
+    assert_eq!(
+        back.len(),
+        steady.len() - 94 * 720 * 2,
+        "94 × 15 ms shorter"
+    );
+    let (largest, limit) = (steps(&left(&back))[0], click(&steady));
+    assert!(largest <= limit, "a step of {largest}, more than {limit}");
+    assert_eq!(silent_runs(&left(&back)), [], "silent runs");
+    // After the overlaps the sound is where the timestamps put it.
+    let at = 250 * 1024;
+    let (lag, error) = alignment(&back[(at - 94 * 720) * 2..], &steady, at);
+    assert!(
+        lag == 0 && error < 0.01,
+        "after the overlaps the sound is {lag} samples off (error {error})"
+    );
+    for t in [1.0, 2.5, 3.2, 5.0] {
+        decoder.seek(t).unwrap();
+        let (start, samples) = decode_all(&mut decoder);
+        assert_eq!(start, t);
+        let at = (t * 48_000.0).round() as usize;
+        assert_eq!(
+            samples.len(),
+            back.len() - at * 2,
+            "the sound after a seek to {t} s runs to the end"
+        );
+        let (lag, error) = alignment(&samples, &back, at);
+        assert!(
+            lag == 0 && error < 0.01,
+            "a seek to {t} s is {lag} samples off (error {error})"
+        );
+    }
+    // 15 ms is 661.5 sample frames at 44.1 kHz: rounded one by one, 94 of them came out 47 off.
+    let (_, jittered) =
+        decode_all(&mut AudioDecoder::open(&dir.join("chirp-jitter.ts"), 44_100).unwrap());
+    let (_, back) =
+        decode_all(&mut AudioDecoder::open(&dir.join("chirp-back.ts"), 44_100).unwrap());
+    let short = (jittered.len() - back.len()) as f64 / 2.0;
+    assert!(
+        (short - 94.0 * 661.5).abs() <= 1.0,
+        "{short} sample frames dropped, not 6218"
+    );
+}
+
+/// A last frame stamped before the one ahead of it ends has nothing after it to show the offset
+/// persists: it plays whole, as the end of a file from some AAC encoders needs (#154).
+#[test]
+fn a_last_frame_stamped_early_keeps_its_sound() {
+    let Some(dir) = fixtures() else { return };
+    let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
+    let (_, end) = decode_all(&mut AudioDecoder::open(&dir.join("chirp-end.ts"), 48_000).unwrap());
+    assert_eq!(
+        end.len(),
+        steady.len(),
+        "the last frame's samples are all there"
+    );
+    let tail = steady.len() - 1024 * 2;
+    let off = end[tail..]
+        .iter()
+        .zip(&steady[tail..])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(off < 0.01, "the last frame differs by up to {off}");
+    // A seek onto the last frame or just before it ends where reading from the start does.
+    let mut decoder = AudioDecoder::open(&dir.join("chirp-end.ts"), 48_000).unwrap();
+    for t in [7.97, 7.99, 7.995] {
+        decoder.seek(t).unwrap();
+        let (start, samples) = decode_all(&mut decoder);
+        assert_eq!(start, t);
+        let at = (t * 48_000.0).round() as usize;
+        assert_eq!(
+            samples.len(),
+            end.len() - at * 2,
+            "the sound after a seek to {t} s runs to the end"
+        );
+        let off = samples
+            .iter()
+            .zip(&end[at * 2..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(off < 0.01, "a seek to {t} s differs by up to {off}");
+    }
+}
+
+/// Where FFmpeg's concat demuxer joins two MP4 files, the encoder delay makes the second
+/// overlap the first; dropping it must not click, though the second starts at full level
+/// (#154). The first file's padding still plays as a short near silence before the join: a
+/// cost D20 names.
+#[test]
+fn a_concat_join_does_not_click() {
+    let Some(dir) = fixtures() else { return };
+    let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
+    // Two rates: at 48 kHz the cut leaves no step at this join, even with no fades; resampled
+    // to 44.1 kHz it does.
+    for rate in [48_000, 44_100] {
+        let (_, joined) =
+            decode_all(&mut AudioDecoder::open(&dir.join("chirp-joined.mp4"), rate).unwrap());
+        let joined = left(&joined);
+        let at = |t: f64| (t * f64::from(rate)) as usize;
+        // From 100 ms before the join to 150 ms after it.
+        let join = &joined[at(3.9)..at(4.15)];
+        let (largest, limit) = (steps(join)[0], click(&steady));
+        assert!(
+            largest <= limit,
+            "a step of {largest} at the join at {rate} Hz, more than {limit}"
+        );
+        let runs = silent_runs(&joined);
+        assert!(
+            runs.iter()
+                .all(|&(from, to)| from >= at(3.9) && to <= at(4.15) && to - from <= at(0.012)),
+            "silence at {rate} Hz other than the padding before the join: {runs:?}"
         );
     }
 }
@@ -1040,6 +1257,104 @@ fn damage_is_noted_with_its_time() {
     let mut cut = VideoDecoder::open(&dir.join("image-cut.jpg"), nv12()).unwrap();
     assert!(cut.seek(0.0).unwrap().is_none(), "no half picture");
     assert_eq!(cut.damaged(), Some(0.0));
+}
+
+/// HEVC damage is found where the file carries a decoded picture hash (#131): a frame that fails
+/// its hash is noted, and left out before FFmpeg 7.1. HEVC without the hash decodes as before,
+/// nothing noted.
+#[test]
+fn hevc_damage_is_found_by_the_picture_hash() {
+    let Some(dir) = fixtures() else { return };
+    let path = dir.join("video-damaged-hevc.mp4");
+    // One thread, as `render` decodes: from FFmpeg 7.1 every frame then comes out.
+    let one = VideoOptions {
+        threads: 1,
+        ..nv12()
+    };
+    let mut damaged = VideoDecoder::open(&path, one).unwrap();
+    let mut frames = 0;
+    while damaged.next_frame().unwrap().is_some() {
+        frames += 1;
+    }
+    if tandemcut_media::features::hevc_leaves_failed_hash_out() {
+        assert!(
+            (50..100).contains(&frames),
+            "{frames} frames: the damaged ones are left out"
+        );
+    } else {
+        assert_eq!(frames, 100, "the damaged ones come out, concealed");
+    }
+    let at = damaged
+        .damaged()
+        .expect("the frames that fail their hash are noted");
+    assert!((2.0..3.0).contains(&at), "damaged from {at}");
+    let mut early = VideoDecoder::open(&path, nv12()).unwrap();
+    for _ in 0..25 {
+        assert!(early.next_frame().unwrap().is_some());
+    }
+    assert_eq!(early.damaged(), None, "the first second passes its hashes");
+    // With frame threads, FFmpeg 7.1 puts frames out of order after the failed ones; times still
+    // only go forward.
+    let four = VideoOptions {
+        threads: 4,
+        ..nv12()
+    };
+    let mut threaded = VideoDecoder::open(&path, four).unwrap();
+    let mut last = f64::NEG_INFINITY;
+    while let Some(frame) = threaded.next_frame().unwrap() {
+        assert!(frame.pts > last, "{} after {last}", frame.pts);
+        last = frame.pts;
+    }
+    assert!(threaded.damaged().is_some());
+
+    for name in ["video-hevc-10bit.mp4", "video-hevc-444-full-range.mp4"] {
+        let mut whole = VideoDecoder::open(&dir.join(name), nv12()).unwrap();
+        let mut frames = 0;
+        while whole.next_frame().unwrap().is_some() {
+            frames += 1;
+        }
+        assert!(frames > 0, "{name}");
+        assert_eq!(whole.damaged(), None, "{name}");
+    }
+}
+
+/// A file that decodes without error gives every frame FFmpeg gives, in the order it gives them,
+/// also where its timestamps step back: dropping frames out of order is only for the frames after
+/// a failed HEVC hash (#131).
+#[test]
+fn a_frame_stamped_before_the_one_ahead_still_comes_out() {
+    let Some(dir) = fixtures() else { return };
+    let path = dir.join("video-raw-bframes.mp4");
+    let framemd5 = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(&path)
+        .args([
+            "-map",
+            "0:v",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "framemd5",
+            "-",
+        ])
+        .output()
+        .unwrap()
+        .stdout;
+    let theirs = String::from_utf8_lossy(&framemd5)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .count();
+    assert!(theirs > 0);
+    for threads in [1, 4] {
+        let opts = VideoOptions { threads, ..nv12() };
+        let mut decoder = VideoDecoder::open(&path, opts).unwrap();
+        let mut ours = 0;
+        while decoder.next_frame().unwrap().is_some() {
+            ours += 1;
+        }
+        assert_eq!(ours, theirs, "{threads} threads");
+        assert_eq!(decoder.damaged(), None);
+    }
 }
 
 /// Where the first sample over half the beep's level is, in seconds after the block's start.

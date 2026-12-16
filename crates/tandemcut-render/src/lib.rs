@@ -13,8 +13,8 @@ mod system;
 
 pub use gpu::gpu_adapter;
 pub use render::{
-    Engine, Progress, RenderOptions, Rendered, STOPPED, check_output, default_engine, render,
-    render_until,
+    Engine, Progress, RenderOptions, Rendered, STOPPED, check_output, default_engine, engine_here,
+    render, render_until,
 };
 pub use still::{
     MOST_ON_A_SHEET, Sheet, Still, contact_sheet, size_for_width, still, video_files, write_jpeg,

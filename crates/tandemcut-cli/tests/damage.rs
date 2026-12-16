@@ -119,6 +119,39 @@ fn a_cut_image_is_refused_with_a_reason() {
     }
 }
 
+/// FFmpeg's HEVC decoder says nothing of damage; a file with a decoded picture hash after each
+/// frame (x265 `--hash`) is the one case where it can be found (#131).
+#[test]
+fn a_damaged_hevc_video_with_picture_hashes_shows_with_a_warning() {
+    let Some(media) = fixtures() else { return };
+    let s = Scratch::new("hevc", media);
+    s.ok(&["add", "media/video-damaged-hevc.mp4", "--to-track", "t_1"]);
+
+    let out = s.run(&["frame", "--at", "2.8", "-o", "late.jpg", "--json"], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let warnings = printed["warnings"].as_array().expect("a warnings list");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().unwrap();
+    let from = warning
+        .strip_prefix("the source media/video-damaged-hevc.mp4 is damaged from 0:")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|seconds| seconds.parse::<f64>().ok())
+        .unwrap_or_else(|| panic!("{warning}"));
+    assert!((2.0..3.0).contains(&from), "{warning}");
+    assert!(s.0.join("late.jpg").exists());
+
+    // The frames before the damage pass their hashes: nothing is said.
+    let out = s.run(&["frame", "--at", "0.5", "-o", "early.jpg", "--json"], None);
+    assert!(out.status.success());
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(printed.get("warnings"), None, "{printed}");
+}
+
 #[test]
 fn a_damaged_video_shows_with_a_warning() {
     let Some(media) = fixtures() else { return };

@@ -218,12 +218,12 @@ Edits made while it renders change nothing in it. One render per project at a ti
 Show where a render job is: state, percent, speed, time left, peak memory and output.
 
 ```text
-tandemcut render status [OPTIONS] [ID]
+tandemcut render status [OPTIONS] [JOB]
 ```
 
 Arguments:
 
-- `[ID]`: The job ID that `render --detach` printed. Default: the newest job.
+- `[JOB]`: The job ID that `render --detach` printed. Default: the newest job.
 
 Options:
 
@@ -243,12 +243,12 @@ Without an ID it shows the newest job. Exits with 0 whatever the job's state; 1 
 Stop a render job. Nothing is written to its output; a file already there stays as it was.
 
 ```text
-tandemcut render cancel [OPTIONS] <ID>
+tandemcut render cancel [OPTIONS] <JOB>
 ```
 
 Arguments:
 
-- `<ID>`: The job ID that `render --detach` printed.
+- `<JOB>`: The job ID that `render --detach` printed.
 
 Options:
 
@@ -346,7 +346,8 @@ Examples:
   bash:  tandemcut completions bash > ~/.local/share/bash-completion/completions/tandemcut
   fish:  tandemcut completions fish > ~/.config/fish/completions/tandemcut.fish
 
-Completes commands and options. Clip and track IDs are not completed yet.
+Completes commands and options, and the clip, track, asset, marker and render job IDs of
+the project: --project when it is on the line, else the only *.tandem.json in the folder.
 ```
 
 ## `tandemcut clip`
@@ -397,12 +398,12 @@ Examples:
 Change where a clip starts, or which part of its source it uses.
 
 ```text
-tandemcut clip trim [OPTIONS] <ID>
+tandemcut clip trim [OPTIONS] <CLIP>
 ```
 
 Arguments:
 
-- `<ID>`: The clip ID.
+- `<CLIP>`: The clip ID.
 
 Options:
 
@@ -423,12 +424,12 @@ Example:
 Cut a clip in two at a project time.
 
 ```text
-tandemcut clip split [OPTIONS] --at <AT> <ID>
+tandemcut clip split [OPTIONS] --at <AT> <CLIP>
 ```
 
 Arguments:
 
-- `<ID>`: The clip ID.
+- `<CLIP>`: The clip ID.
 
 Options:
 
@@ -447,12 +448,12 @@ Example:
 Move a clip to another time, another track, or both.
 
 ```text
-tandemcut clip move [OPTIONS] <ID>
+tandemcut clip move [OPTIONS] <CLIP>
 ```
 
 Arguments:
 
-- `<ID>`: The clip ID.
+- `<CLIP>`: The clip ID.
 
 Options:
 
@@ -471,12 +472,12 @@ Example:
 Remove a clip.
 
 ```text
-tandemcut clip rm [OPTIONS] <ID>
+tandemcut clip rm [OPTIONS] <CLIP>
 ```
 
 Arguments:
 
-- `<ID>`: The clip ID.
+- `<CLIP>`: The clip ID.
 
 Also takes the options of `tandemcut clip`: `--project <FILE>`, `--base <REV>`, `--json`, `--dry-run`.
 
@@ -490,12 +491,12 @@ Example:
 Change a clip's volume, opacity, fades, text or any other field.
 
 ```text
-tandemcut clip set [OPTIONS] <ID>
+tandemcut clip set [OPTIONS] <CLIP>
 ```
 
 Arguments:
 
-- `<ID>`: The clip ID.
+- `<CLIP>`: The clip ID.
 
 Options:
 
@@ -553,7 +554,7 @@ Options:
 - `--size <SIZE>`: Font size in pixels at the output size.
 - `--color <COLOR>`: Text color, #RRGGBB or #RRGGBBAA.
 - `--outline <OUTLINE>`: Width of a black outline in pixels; 0 for none.
-- `--font <FONT>`: A font asset's ID.
+- `--font <ASSET>`: A font asset's ID.
 - `--family <FAMILY>`: A font installed on the computer, by family name, such as Helvetica.
 - `--x <X>`: Center of the text across the frame, from 0 (left) to 1 (right). Default 0.5.
 - `--y <Y>`: Center of the text down the frame, from 0 (top) to 1 (bottom). Default 0.5.
@@ -575,12 +576,12 @@ Write \n in the text for a new line. Defaults: centered, white, 1/20 of the outp
 Change a title's text, timing, look or place. Fields you leave out stay as they are.
 
 ```text
-tandemcut text set [OPTIONS] <ID>
+tandemcut text set [OPTIONS] <CLIP>
 ```
 
 Arguments:
 
-- `<ID>`: The text clip's ID.
+- `<CLIP>`: The text clip's ID.
 
 Options:
 
@@ -590,7 +591,7 @@ Options:
 - `--size <SIZE>`: Font size in pixels at the output size.
 - `--color <COLOR>`: Text color, #RRGGBB or #RRGGBBAA.
 - `--outline <OUTLINE>`: Width of a black outline in pixels; 0 for none.
-- `--font <FONT>`: A font asset's ID.
+- `--font <ASSET>`: A font asset's ID.
 - `--family <FAMILY>`: A font installed on the computer, by family name, such as Helvetica.
 - `--x <X>`: Center of the text across the frame, from 0 (left) to 1 (right). Default 0.5.
 - `--y <Y>`: Center of the text down the frame, from 0 (top) to 1 (bottom). Default 0.5.
@@ -646,12 +647,12 @@ Example:
 Remove an empty track.
 
 ```text
-tandemcut track rm [OPTIONS] <ID>
+tandemcut track rm [OPTIONS] <TRACK>
 ```
 
 Arguments:
 
-- `<ID>`: The track ID.
+- `<TRACK>`: The track ID.
 
 Also takes the options of `tandemcut track`: `--project <FILE>`, `--base <REV>`, `--json`, `--dry-run`.
 
@@ -665,12 +666,12 @@ Example:
 Rename, mute or lock a track. A locked track refuses every other change.
 
 ```text
-tandemcut track set [OPTIONS] <ID>
+tandemcut track set [OPTIONS] <TRACK>
 ```
 
 Arguments:
 
-- `<ID>`: The track ID.
+- `<TRACK>`: The track ID.
 
 Options:
 
@@ -727,12 +728,12 @@ Example:
 Remove a marker.
 
 ```text
-tandemcut marker rm [OPTIONS] <ID>
+tandemcut marker rm [OPTIONS] <MARKER>
 ```
 
 Arguments:
 
-- `<ID>`: The marker ID.
+- `<MARKER>`: The marker ID.
 
 Also takes the options of `tandemcut marker`: `--project <FILE>`, `--base <REV>`, `--json`, `--dry-run`.
 
@@ -770,7 +771,7 @@ Arguments:
 
 Options:
 
-- `--into <INTO>`: The subtitle track to fill.
+- `--into <SUBTITLE_TRACK>`: The subtitle track to fill.
 - `--offset <OFFSET>`: Shift every cue later by this much, or earlier when negative (`--offset -1.5`, `--offset -0:02`).
 - `--allow-empty`: Accept a file with no cues, which removes every caption from the track.
 
@@ -797,7 +798,7 @@ Arguments:
 
 Options:
 
-- `--track <TRACK>`: The subtitle track. Default: the only one.
+- `--track <SUBTITLE_TRACK>`: The subtitle track. Default: the only one.
 
 Also takes the options of `tandemcut subs`: `--project <FILE>`, `--base <REV>`, `--json`, `--dry-run`.
 
@@ -820,7 +821,7 @@ tandemcut subs style [OPTIONS] --preset <PRESET>
 Options:
 
 - `--preset <PRESET>`: The preset. One of `clean`, `bold-highlight`, `boxed`. Required.
-- `--track <TRACK>`: The subtitle track. Default: the only one.
+- `--track <SUBTITLE_TRACK>`: The subtitle track. Default: the only one.
 
 Also takes the options of `tandemcut subs`: `--project <FILE>`, `--base <REV>`, `--json`, `--dry-run`.
 
@@ -859,7 +860,7 @@ Examples:
   tandemcut settings --preset horizontal
   tandemcut settings --fps 25 --background "#101010"
 
-Changing the size keeps video and image clips on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it, and a caption or title line wider than the frame wraps. A size in pixels (--size, subs style) stays as set, so check a frame after the change.
+Changing the size keeps video and image clips on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it, and a caption or title line wider than the frame wraps. A size in pixels (--size, subs style) stays as set, so check a frame after the change. An outline may be at most its text size, and without a size the default size follows the output height, so a smaller output can be refused when an outline is now wider than the text.
 ```
 
 ## `tandemcut probe`
@@ -966,7 +967,7 @@ Options:
 - `--all`: Every clip with sound on --track.
 - `--language <LANGUAGE>`: The spoken language as a code (en, tr, ...), or auto to detect it. Default: `auto`.
 - `--model <MODEL>`: The speech model, from `tandemcut models list`. Default: `small`.
-- `--into <INTO>`: The subtitle track to write to. Default: the only subtitle track, or a new one.
+- `--into <SUBTITLE_TRACK>`: The subtitle track to write to. Default: the only subtitle track, or a new one.
 - `--project <FILE>`: The project file. Default: the only \*.tandem.json in the current folder.
 - `--base <REV>`: The revision (`rev`) you read before deciding this change. If someone changed the file since, the change still applies when what it touches is unchanged; otherwise the command exits with 3 and shows the other change. Default: the file's current revision.
 - `--json`: Print the result as JSON: {"ok", "rev", "changed", "created_ids", "warnings"} or {"ok": false, "error"}. `changed` is false when the edit set what was already there: nothing was logged.

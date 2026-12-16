@@ -1,7 +1,6 @@
 //! The `tandemcut` command line. Every command reads and writes the project file through
 //! `tandemcut-core`, so any agent that can run a shell can edit a project.
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -10,6 +9,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use tandemcut_core::{Issue, Preset, Project};
 
 mod add;
+mod complete;
 mod doctor;
 mod edit;
 mod frame;
@@ -121,6 +121,14 @@ enum Command {
         /// The shell to complete in.
         shell: clap_complete::Shell,
     },
+    /// The IDs the word at the cursor can be, for the completion scripts.
+    #[command(hide = true)]
+    CompleteIds {
+        /// The words of the line up to the cursor, the program's name first and the word at the
+        /// cursor (possibly empty) last.
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        words: Vec<String>,
+    },
     /// Add, trim, split, move, remove or change clips.
     Clip {
         #[command(subcommand)]
@@ -158,7 +166,7 @@ enum Command {
     },
     /// Change the output size, frame rate or background color.
     #[command(
-        after_help = "Examples:\n  tandemcut settings --preset horizontal\n  tandemcut settings --fps 25 --background \"#101010\"\n\nChanging the size keeps video and image clips on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it, and a caption or title line wider than the frame wraps. A size in pixels (--size, subs style) stays as set, so check a frame after the change."
+        after_help = "Examples:\n  tandemcut settings --preset horizontal\n  tandemcut settings --fps 25 --background \"#101010\"\n\nChanging the size keeps video and image clips on screen: video fills the frame and images fit inside it, unless a clip's framing or transform says otherwise. Text and captions are placed in proportions of the frame, so they move with it, and a caption or title line wider than the frame wraps. A size in pixels (--size, subs style) stays as set, so check a frame after the change. An outline may be at most its text size, and without a size the default size follows the output height, so a smaller output can be refused when an outline is now wider than the text."
     )]
     Settings {
         #[command(flatten)]
@@ -235,7 +243,8 @@ Examples:
   bash:  tandemcut completions bash > ~/.local/share/bash-completion/completions/tandemcut
   fish:  tandemcut completions fish > ~/.config/fish/completions/tandemcut.fish
 
-Completes commands and options. Clip and track IDs are not completed yet.";
+Completes commands and options, and the clip, track, asset, marker and render job IDs of
+the project: --project when it is on the line, else the only *.tandem.json in the folder.";
 
 fn main() -> ExitCode {
     // Usage errors exit with 1 (invalid input): 2 means "validation failed" for edit commands.
@@ -268,7 +277,14 @@ fn run(command: Command) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "tandemcut", &mut io::stdout());
+            print!("{}", complete::script(shell, &Cli::command()));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::CompleteIds { words } => {
+            let mut cli = Cli::command();
+            cli.build();
+            let dir = std::env::current_dir().unwrap_or_default();
+            complete::print(&cli, &words, &dir);
             Ok(ExitCode::SUCCESS)
         }
         Command::Clip { cmd, opts } => Ok(edit_run(Edit::Clip(cmd), &opts)),

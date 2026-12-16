@@ -1,0 +1,2 @@
+$.tracks[1].clips[0].style.outline: outline must be at most the text size (96 px), got 97
+$.tracks[2].style.outline: outline must be at most the text size (40 px), got 100000
