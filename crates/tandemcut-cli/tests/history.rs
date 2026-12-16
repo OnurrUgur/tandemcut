@@ -594,6 +594,19 @@ fn tandemcut_session_makes_several_commands_one_session() {
         stderr(&out),
         "error: TANDEMCUT_SESSION: \"two words\" is not a session ID: use 1 to 64 characters without spaces\n"
     );
+
+    // `this` names the connection's own session in an MCP undo, so no session takes it (#142).
+    let out = with_env(
+        &dir.0,
+        &["marker", "add", "--at", "3"],
+        &[("TANDEMCUT_SESSION", "this")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("\"this\" is not a session ID"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

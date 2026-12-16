@@ -963,8 +963,22 @@ impl AudioBlock {
 
 /// A jump forward in the audio's timestamps longer than this is a gap in the sound, filled with
 /// silence: a recording that was paused, or files joined (#94). A jump back longer than this
-/// drops the overlap. Shorter ones are timing jitter and are left alone.
+/// drops the overlap. Shorter ones are timing jitter and are left alone, and so is a longer one
+/// that the next frame takes back: only an offset that persists moves the sound (#154).
 const AUDIO_GAP: f64 = 0.01;
+
+/// A last frame that overlaps the one before it by at most this keeps its sound, as the end of
+/// a file from some AAC encoders needs (#154); a longer overlap is dropped as anywhere else.
+const LAST_FRAME_OVERLAP: f64 = 0.025;
+
+/// A seek starts decoding at least this far before the time asked, and at least two frames
+/// before it, so the frame at that time is placed after the one before it, as when reading
+/// from the start: a frame the timestamps put out of line is resynced or not the same way (#154).
+const SEEK_LEAD: f64 = 0.1;
+
+/// Length of the fades around a resync, in milliseconds: before and after the silence for a
+/// gap, and across the join where an overlap was dropped, so neither clicks (#154).
+const RESYNC_FADE_MS: u32 = 3;
 
 /// Sample frames of silence in one block, at most: a gap can last hours.
 const SILENCE_BLOCK: usize = 8192;
@@ -972,6 +986,29 @@ const SILENCE_BLOCK: usize = 8192;
 /// What the resampler puts out: packed f32.
 const SAMPLE_FORMAT: ffmpeg::format::Sample =
     ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed);
+
+/// Output sound kept back to cross-fade with what follows a dropped overlap: the last sample
+/// frames before the drop, faded out as the sound after it fades in.
+struct CrossFade {
+    /// Interleaved stereo samples still to blend, the earliest first.
+    samples: Vec<f32>,
+    /// Sample frames the whole fade takes, as if all were kept back; the weights depend on it
+    /// alone, so a seek that kept fewer back blends them the same.
+    length: usize,
+    /// Sample frames already blended.
+    done: usize,
+}
+
+/// How a decoded frame is placed in the sound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// At its timestamp, which is within jitter of where the sound has got to.
+    AtStamp,
+    /// Right after the last frame: its timestamp was jitter the next frame took back.
+    Continuing,
+    /// At its timestamp, with silence before it or the overlap dropped: the offset persists.
+    Resync,
+}
 
 /// Sound decoded and ready to hand out, in order.
 enum Pending {
@@ -984,8 +1021,9 @@ enum Pending {
 /// Decodes the first audio stream of a file, resampled to stereo f32 at a chosen rate.
 ///
 /// The blocks run on without a break from the first one's start, as the mixer reads them: where
-/// the file's timestamps jump forward, the decoder hands out silence for the time between, and
-/// where the audio starts after the file does (after its video), silence leads up to it.
+/// the file's timestamps jump forward and stay there, the decoder hands out silence for the time
+/// between, where they jump back it drops the overlap, and where the audio starts after the file
+/// does (after its video), silence leads up to it. See D20 in `docs/decisions.md`.
 pub struct AudioDecoder {
     input: ffmpeg::format::context::Input,
     stream: usize,
@@ -1010,6 +1048,19 @@ pub struct AudioDecoder {
     /// How far before the target the file was sought, in seconds; `None` after a seek to the
     /// start of the file, before which there is nothing.
     back: Option<f64>,
+    /// A frame whose timestamp is off by more than jitter, kept until the next one shows
+    /// whether the offset persists, with its start.
+    held: Option<(ffmpeg::frame::Audio, f64)>,
+    /// The last few sample frames resampled, kept back to fade them out before a gap or
+    /// cross-fade them over a dropped overlap.
+    tail: Vec<f32>,
+    /// After the silence for a gap: how many sample frames of the fade-in have passed.
+    fade_in: Option<usize>,
+    /// After a dropped overlap: the fade across the join.
+    cross: Option<CrossFade>,
+    /// Sample frames the resyncs so far owe the timestamps (negative: handed out too many),
+    /// less than one, so many short ones in a row do not add up (#154).
+    owed: f64,
     /// Test hook: the next seek lands after its target.
     land_late: bool,
     sent_eof: bool,
@@ -1049,6 +1100,11 @@ impl AudioDecoder {
             pending: VecDeque::new(),
             seek_to: Some(0.0),
             back: None,
+            held: None,
+            tail: Vec::new(),
+            fade_in: None,
+            cross: None,
+            owed: 0.0,
             land_late: false,
             sent_eof: false,
             flushed: false,
@@ -1060,7 +1116,13 @@ impl AudioDecoder {
     pub fn seek(&mut self, t: f64) -> Result<(), Error> {
         let t = t.max(0.0);
         self.seek_to = Some(t);
-        self.seek_file(t, 0.0)
+        let rate = self.decoder.rate();
+        let frame = if rate > 0 {
+            f64::from(self.decoder.frame_size()) / f64::from(rate)
+        } else {
+            0.0
+        };
+        self.seek_file(t, SEEK_LEAD.max(2.0 * frame))
     }
 
     /// Test hook: the next seek that searches the file lands about 50 ms after its target, as a
@@ -1099,6 +1161,11 @@ impl AudioDecoder {
         self.skip = 0;
         self.frame_end = None;
         self.pending.clear();
+        self.held = None;
+        self.tail.clear();
+        self.fade_in = None;
+        self.cross = None;
+        self.owed = 0.0;
         self.sent_eof = false;
         self.flushed = false;
         Ok(())
@@ -1126,13 +1193,20 @@ impl AudioDecoder {
             }
             let mut frame = ffmpeg::frame::Audio::empty();
             match self.decoder.receive_frame(&mut frame) {
-                Ok(()) => self.resample(&mut frame)?,
+                Ok(()) => self.receive(frame)?,
                 Err(ffmpeg::Error::Eof) => {
-                    if self.flushed || self.resampler.is_none() {
+                    if let Some((frame, start)) = self.held.take() {
+                        // Nothing follows to show the offset persists. A gap still gets its
+                        // silence; a short overlap at the very end (the last frame of some AAC
+                        // encoders) keeps its sound, a longer one is dropped.
+                        let end = self.frame_end.unwrap_or(start);
+                        self.place(frame, start, last_place(start, end))?;
+                    } else if !self.flushed && self.resampler.is_some() {
+                        self.flushed = true;
+                        self.flush_resampler()?;
+                    } else if !self.release_tail() {
                         return Ok(None);
                     }
-                    self.flushed = true;
-                    self.flush_resampler()?;
                 }
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {
                     self.feed()?;
@@ -1184,35 +1258,61 @@ impl AudioDecoder {
         Some(AudioBlock { start, samples })
     }
 
-    /// Resamples a decoded frame into what is ready to hand out, dropping the samples before a
-    /// seek target. After a jump in the timestamps, silence for the gap comes first.
-    fn resample(&mut self, frame: &mut ffmpeg::frame::Audio) -> Result<(), Error> {
-        let start =
-            frame.timestamp().or(frame.pts()).unwrap_or(0) as f64 * self.time_base - self.origin;
-        if self.next_start.is_none() && self.landed_late(start)? {
+    /// Takes a decoded frame. One whose timestamp is off from where the sound has got to by more
+    /// than jitter waits for the next: if that one is where the sound would be without the
+    /// offset, the offset was jitter and the frame plays on without a break; otherwise the sound
+    /// moves to the timestamps (#94, #154).
+    fn receive(&mut self, frame: ffmpeg::frame::Audio) -> Result<(), Error> {
+        let start = self.start_of(&frame);
+        if self.next_start.is_none() && self.held.is_none() && self.landed_late(start)? {
             return Ok(());
         }
-        if let Some(end) = self.frame_end
-            && start > end + AUDIO_GAP
-        {
-            // What the resampler holds back belongs before the gap. The gap is counted by time,
-            // so a seek into it or past it lands on the right sample (#94).
-            self.flush_resampler()?;
-            let gap = ((start - end) * f64::from(self.rate)).round() as usize;
-            let skipped = self.skip.min(gap);
-            self.skip -= skipped;
-            if gap > skipped {
-                self.pending.push_back(Pending::Silence(gap - skipped));
-            }
-        } else if let Some(end) = self.frame_end
-            && start < end - AUDIO_GAP
-        {
-            // A frame that starts before the last one ended: its overlap is dropped, so the
-            // sound stays at its timestamps. A late frame after jitter got silence before it,
-            // and the next frame, on time again, gives that time back here.
-            self.skip += ((end - start) * f64::from(self.rate)).round() as usize;
+        if let Some((held, held_start)) = self.held.take() {
+            let end = self.frame_end.unwrap_or(held_start);
+            let place = if (start - (end + duration(&held))).abs() <= AUDIO_GAP {
+                Place::Continuing
+            } else {
+                Place::Resync
+            };
+            self.place(held, held_start, place)?;
         }
-        self.frame_end = Some(start + frame.samples() as f64 / f64::from(frame.rate().max(1)));
+        if let Some(end) = self.frame_end
+            && (start - end).abs() > AUDIO_GAP
+        {
+            self.held = Some((frame, start));
+            return Ok(());
+        }
+        self.place(frame, start, Place::AtStamp)
+    }
+
+    /// Where a frame's timestamp puts it, in seconds of the source.
+    fn start_of(&self, frame: &ffmpeg::frame::Audio) -> f64 {
+        frame.timestamp().or(frame.pts()).unwrap_or(0) as f64 * self.time_base - self.origin
+    }
+
+    /// Sample frames each resync fade takes.
+    fn fade_frames(&self) -> usize {
+        (self.rate * RESYNC_FADE_MS / 1000).max(1) as usize
+    }
+
+    /// Resamples a decoded frame into what is ready to hand out, dropping the samples before a
+    /// seek target. A resync puts silence for a gap first, or drops the overlap.
+    fn place(
+        &mut self,
+        mut frame: ffmpeg::frame::Audio,
+        start: f64,
+        place: Place,
+    ) -> Result<(), Error> {
+        let end = self.frame_end;
+        if place == Place::Resync
+            && let Some(end) = end
+        {
+            self.resync(start - end)?;
+        }
+        self.frame_end = Some(match (place, end) {
+            (Place::Continuing, Some(end)) => end + duration(&frame),
+            _ => start + duration(&frame),
+        });
         if frame.channel_layout().is_empty() {
             frame.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(frame.channels())));
         }
@@ -1248,9 +1348,83 @@ impl AudioDecoder {
             as usize
             + 256;
         let mut out = ffmpeg::frame::Audio::new(SAMPLE_FORMAT, room, layout);
-        resampler.run(frame, &mut out)?;
+        resampler.run(&frame, &mut out)?;
         self.push(&out);
         Ok(())
+    }
+
+    /// Moves the sound by `offset` seconds: silence for a gap, the overlap dropped for a jump
+    /// back. The sample count carries its rounding over to the next resync. A gap fades the
+    /// sound out before the silence and in after it; a drop cross-fades the sound before it
+    /// with what follows it, over the same time, so the count stays as the timestamps give it.
+    fn resync(&mut self, offset: f64) -> Result<(), Error> {
+        let exact = offset * f64::from(self.rate) + self.owed;
+        let frames = exact.round();
+        self.owed = exact - frames;
+        self.finish_cross();
+        self.fade_in = None;
+        let fade = self.fade_frames();
+        if frames > 0.0 {
+            // What the resampler holds back belongs before the gap. The gap is counted by time,
+            // so a seek into it or past it lands on the right sample (#94).
+            self.flush_resampler()?;
+            let gap = frames as usize;
+            let kept = self.tail.len() / 2;
+            for (i, lr) in self.tail.chunks_mut(2).enumerate() {
+                // The last sample frame is 1 before the gap.
+                let to_gap = kept - i;
+                if to_gap <= fade {
+                    let weight = to_gap as f32 / (fade + 1) as f32;
+                    lr[0] *= weight;
+                    lr[1] *= weight;
+                }
+            }
+            self.release_tail();
+            let skipped = self.skip.min(gap);
+            self.skip -= skipped;
+            if gap > skipped {
+                self.pending.push_back(Pending::Silence(gap - skipped));
+            }
+            // The fade-in counts from the end of the gap: what a seek skips after it counts
+            // too, so a seek fades the same samples as reading through.
+            self.fade_in = Some(0);
+        } else if frames < 0.0 {
+            // A frame that starts before the last one ended: its overlap is dropped, so the
+            // sound stays at its timestamps.
+            let overlap = (-frames) as usize;
+            let length = overlap.min(fade);
+            let kept = length.min(self.tail.len() / 2);
+            let samples = self.tail.split_off(self.tail.len() - kept * 2);
+            self.skip += overlap - kept;
+            if kept > 0 {
+                self.cross = Some(CrossFade {
+                    samples,
+                    length,
+                    done: 0,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands out what a cross-fade kept back and did not blend: the sound ended before the
+    /// fade did, or another resync came first.
+    fn finish_cross(&mut self) {
+        if let Some(cross) = self.cross.take() {
+            self.tail
+                .extend_from_slice(&cross.samples[cross.done * 2..]);
+        }
+    }
+
+    /// Queues the sound kept back for fades; whether there was any.
+    fn release_tail(&mut self) -> bool {
+        self.finish_cross();
+        if self.tail.is_empty() {
+            return false;
+        }
+        self.pending
+            .push_back(Pending::Samples(std::mem::take(&mut self.tail)));
+        true
     }
 
     /// Hands out what the resampler still holds and drops it, so the next frame starts a new one.
@@ -1265,24 +1439,72 @@ impl AudioDecoder {
         Ok(())
     }
 
-    /// Queues resampled sound to hand out, less the sample frames still to skip.
+    /// Queues resampled sound to hand out, less the sample frames still to skip, with any fade
+    /// after a resync. The last few sample frames stay back for a fade before the next one.
     fn push(&mut self, out: &ffmpeg::frame::Audio) {
         let count = out.samples();
         let drop = self.skip.min(count);
         self.skip -= drop;
-        let samples: Vec<f32> = if self.mono {
-            out.plane::<f32>(0)[drop..count]
-                .iter()
-                .flat_map(|&s| [s, s])
-                .collect()
+        // The new sound goes after what the last frame kept back, in one buffer: the frame is
+        // copied once.
+        let kept_back = self.tail.len();
+        let mut all = Vec::with_capacity(kept_back + (count - drop) * 2);
+        all.append(&mut self.tail);
+        if self.mono {
+            all.extend(
+                out.plane::<f32>(0)[drop..count]
+                    .iter()
+                    .flat_map(|&s| [s, s]),
+            );
         } else {
-            out.plane::<(f32, f32)>(0)[drop..count]
-                .iter()
-                .flat_map(|&(l, r)| [l, r])
-                .collect()
-        };
-        if !samples.is_empty() {
-            self.pending.push_back(Pending::Samples(samples));
+            all.extend(
+                out.plane::<(f32, f32)>(0)[drop..count]
+                    .iter()
+                    .flat_map(|&(l, r)| [l, r]),
+            );
+        }
+        let samples = &mut all[kept_back..];
+        let fade = self.fade_frames();
+        if let Some(passed) = self.fade_in.as_mut() {
+            *passed += drop;
+            for lr in samples.chunks_mut(2) {
+                if *passed >= fade {
+                    break;
+                }
+                let weight = (*passed + 1) as f32 / (fade + 1) as f32;
+                lr[0] *= weight;
+                lr[1] *= weight;
+                *passed += 1;
+            }
+            if *passed >= fade {
+                self.fade_in = None;
+            }
+        }
+        if let Some(cross) = self.cross.as_mut() {
+            let kept = cross.samples.len() / 2;
+            for lr in samples.chunks_mut(2) {
+                if cross.done == kept {
+                    break;
+                }
+                // The sample frame `to_join` before the end of the dropped overlap.
+                let to_join = kept - cross.done;
+                let weight = (cross.length - to_join + 1) as f32 / (cross.length + 1) as f32;
+                let before = &cross.samples[cross.done * 2..cross.done * 2 + 2];
+                lr[0] = before[0] * (1.0 - weight) + lr[0] * weight;
+                lr[1] = before[1] * (1.0 - weight) + lr[1] * weight;
+                cross.done += 1;
+            }
+            if cross.done == kept {
+                self.cross = None;
+            }
+        }
+        let keep = fade * 2;
+        if all.len() > keep {
+            self.tail = all[all.len() - keep..].to_vec();
+            all.truncate(all.len() - keep);
+            self.pending.push_back(Pending::Samples(all));
+        } else {
+            self.tail = all;
         }
     }
 
@@ -1294,6 +1516,22 @@ impl AudioDecoder {
             ffmpeg::ChannelLayout::STEREO
         }
     }
+}
+
+/// Where a held frame goes when it is the last one, at `start`, after sound up to `end`: a gap
+/// gets its silence, an overlap up to [`LAST_FRAME_OVERLAP`] keeps its sound, a longer one is
+/// dropped.
+fn last_place(start: f64, end: f64) -> Place {
+    if start > end || end - start > LAST_FRAME_OVERLAP {
+        Place::Resync
+    } else {
+        Place::Continuing
+    }
+}
+
+/// How long a decoded audio frame plays, in seconds.
+fn duration(frame: &ffmpeg::frame::Audio) -> f64 {
+    frame.samples() as f64 / f64::from(frame.rate().max(1))
 }
 
 #[cfg(test)]
@@ -1310,5 +1548,23 @@ mod tests {
         assert_eq!(rotate(p, 3, 2, 1, 270), (b"daebfc".to_vec(), 2, 3));
         // Two bytes per element stay together.
         assert_eq!(rotate(b"aAbB", 2, 1, 2, 90), (b"bBaA".to_vec(), 1, 2));
+    }
+
+    /// FFmpeg keeps timestamps in order when it writes a file, so the fixtures cannot hold a
+    /// last frame stamped far too early; the rule is checked here instead (#154).
+    #[test]
+    fn a_last_frame_keeps_a_short_overlap_only() {
+        assert_eq!(
+            last_place(8.0, 8.012),
+            Place::Continuing,
+            "12 ms, as AAC ends"
+        );
+        assert_eq!(
+            last_place(8.0, 8.024),
+            Place::Continuing,
+            "just under the limit"
+        );
+        assert_eq!(last_place(7.0, 8.0), Place::Resync, "1 s early");
+        assert_eq!(last_place(8.03, 8.0), Place::Resync, "a gap");
     }
 }

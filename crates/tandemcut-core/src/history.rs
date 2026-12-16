@@ -211,7 +211,10 @@ impl<'a> View<'a> {
                     return Err(match selector {
                         Selector::Last(Some(_)) => "nothing by that author to undo".to_owned(),
                         Selector::LastInSession(_) => {
-                            "this session has changed nothing that is left to undo".to_owned()
+                            "this session has changed nothing that is left to undo; to take back \
+                             an earlier session's changes, name its ID from history: undo \
+                             {\"session\": …}"
+                                .to_owned()
                         }
                         _ => "nothing to undo".to_owned(),
                     });

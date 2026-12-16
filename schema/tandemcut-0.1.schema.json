@@ -257,7 +257,7 @@
           "minLength": 1
         },
         "size": {
-          "description": "Font size in pixels at the project's output size.",
+          "description": "Font size in pixels at the project's output size; at most 4 times the output height.",
           "type": [
             "number",
             "null"
@@ -279,7 +279,7 @@
           ]
         },
         "outline": {
-          "description": "Outline width in pixels.",
+          "description": "Outline width in pixels; at most the font size.",
           "type": [
             "number",
             "null"
@@ -524,12 +524,14 @@
       "type": "object",
       "properties": {
         "scale": {
-          "description": "1 is full size.",
+          "description": "1 is full size; above 0 and at most 20.",
           "type": [
             "number",
             "null"
           ],
-          "format": "double"
+          "format": "double",
+          "maximum": 20,
+          "exclusiveMinimum": 0
         },
         "x": {
           "description": "Center of the clip, from 0 (left) to 1 (right).",

@@ -64,10 +64,13 @@ pub const MAX_PICTURE_WIDTH: u32 = 960;
 /// Narrowest picture they return: the narrowest the render makes.
 const MIN_PICTURE_WIDTH: u32 = 16;
 
-/// What `READ_FIRST` says, for edits, undo and redo alike: every way the agent can read the
-/// project counts.
+/// What `READ_FIRST` says to an edit: every way the agent can read the project counts.
 const READ_FIRST: &str = "read the project first with summary, get_project or open_project; then \
 edit with the rev it shows as base, or undo or redo";
+
+/// What `READ_FIRST` says to an undo or redo, which `history` is enough for (#142).
+const READ_FIRST_UNDO: &str = "read the project or its changes first with history, summary, \
+get_project or open_project; then undo or redo";
 
 /// Number fields of the operations and of the objects they carry. Only these are checked
 /// against [`MAX_ARG_NUMBER`]: a field the format does not know is kept as it is, whatever it
@@ -218,6 +221,7 @@ impl Server {
                     allow_media: options.allow_media,
                     session: None,
                     seen_rev: None,
+                    read_history: false,
                 }),
                 tasks: TaskManager::new(),
             }),
@@ -515,6 +519,9 @@ struct State {
     /// edit without one is still checked against what the agent knows, never against a newer
     /// file the session picked up on the way.
     seen_rev: Option<u64>,
+    /// Whether the agent has read `history` over this connection: enough for undo and redo,
+    /// which need to know whose change is newest and not what the project holds (#142).
+    read_history: bool,
 }
 
 impl State {
@@ -622,11 +629,14 @@ impl State {
     }
 
     /// Undo and redo act on what the agent knows, like edits, so they need a read first: an
-    /// agent that has not read cannot know whose change is newest (#63).
+    /// agent that has not read cannot know whose change is newest (#63). `history` shows exactly
+    /// that, so it counts here, though not for edits: after a restart the agent reads `history`
+    /// to find its old session and undoes it with no other read (#142).
     fn read_first(&self) -> Result<(), Failure> {
-        match self.seen_rev {
-            Some(_) => Ok(()),
-            None => Err(Failure::new("READ_FIRST", READ_FIRST)),
+        if self.seen_rev.is_some() || self.read_history {
+            Ok(())
+        } else {
+            Err(Failure::new("READ_FIRST", READ_FIRST_UNDO))
         }
     }
 
@@ -720,10 +730,7 @@ impl State {
                 )));
             }
         };
-        let kept = track.style.as_ref();
-        let font = kept.and_then(|s| s.font.clone());
-        let family = kept.and_then(|s| s.family.clone());
-        let style = tandemcut_core::caption::preset(&name, &project.settings, font, family)
+        let style = tandemcut_core::caption::preset(&name, &project.settings, track.style.as_ref())
             .expect("checked against PRESETS above");
         let id = track.id.clone();
         let mut fields = Map::new();
@@ -1361,10 +1368,25 @@ impl State {
         if shown.is_empty() {
             lines.push("No changes logged yet.".to_owned());
         }
-        lines.extend(shown.iter().map(change_line));
+        // Each run of changes from one session under its ID, so an agent that reads only the text
+        // can pass it to undo {"session": …} (#142).
+        let mut last_session: Option<&Option<String>> = None;
+        for change in &shown {
+            if last_session != Some(&change.session) {
+                lines.push(match &change.session {
+                    Some(id) => format!("Session {id}:"),
+                    None => "No session (undo by rev):".to_owned(),
+                });
+                last_session = Some(&change.session);
+            }
+            lines.push(format!("  {}", change_line(change)));
+        }
+        let shown_json = json!(shown);
+        let id = session.id().to_owned();
+        self.read_history = true;
         Ok(Reply::new(lines.join("\n"))
-            .with("session", json!(session.id()))
-            .with("changes", json!(shown)))
+            .with("session", json!(id))
+            .with("changes", shown_json))
     }
 
     fn undo(&mut self, args: &Args, client: Option<&str>) -> Outcome {

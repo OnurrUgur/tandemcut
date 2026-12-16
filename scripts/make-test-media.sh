@@ -48,6 +48,16 @@
 #   chirp-jitter.ts    chirp.ts's 8 s of sound alone, made the same way, with every 20th AAC packet
 #                      stamped 15 ms late, as timing jitter leaves a file: the sound itself does
 #                      not move
+#   chirp-late.ts      chirp-jitter.ts with every AAC packet from the 100th on stamped 15 ms late
+#                      instead: an offset that persists, so 15 ms of silence before the 100th
+#   chirp-back.ts      chirp-jitter.ts with packets 100 to 193 each stamped 15 ms before the last
+#                      one ends, and those after them on as the 193rd: 94 overlaps in a row
+#   chirp-end.ts       chirp-jitter.ts with only its last AAC packet (the 376th) stamped 12 ms
+#                      early, as some encoders leave the last frame of a file
+#   chirp-joined.mp4   two MP4 files of AAC stereo 48 kHz joined with FFmpeg's concat demuxer:
+#                      4 s of the chirp, then 4 s of a 440 Hz cosine, so the second starts at full
+#                      level and a cut at the join would show. The join overlaps by the encoder
+#                      delay, about 40 ms, and the first file's padding is near silence
 #   sine.mp3           MP3 stereo 48 kHz, 4 s of a 440 Hz cosine, so it starts at full level, from
 #                      LAME, whose encoder delay FFmpeg trims off the first frame
 #   index-long-gop.mp4  H.264 High 128x96 at a 10 fps clock, with B-frames and one keyframe only,
@@ -160,7 +170,23 @@ ff -f lavfi -i "aevalsrc=0.3*sin(2*PI*(200*t+150*t*t)):s=48000:d=8" -ac 2 -c:a a
 ff -i "$OUT/chirp-jitter.m4a" -map 0 -c copy \
     -bsf:a "setts=ts=TS+if(eq(mod(N\\,20)\\,10)\\,720\\,0)" -pes_payload_size 0 \
     -f mpegts "$OUT/chirp-jitter.ts"
+ff -i "$OUT/chirp-jitter.m4a" -map 0 -c copy \
+    -bsf:a "setts=ts=TS+if(gte(N\\,100)\\,720\\,0)" -pes_payload_size 0 \
+    -f mpegts "$OUT/chirp-late.ts"
+ff -i "$OUT/chirp-jitter.m4a" -map 0 -c copy \
+    -bsf:a "setts=ts=TS-720*min(max(N-99\\,0)\\,94)" -pes_payload_size 0 \
+    -f mpegts "$OUT/chirp-back.ts"
+ff -i "$OUT/chirp-jitter.m4a" -map 0 -c copy \
+    -bsf:a "setts=ts=TS-if(eq(N\\,375)\\,576\\,0)" -pes_payload_size 0 \
+    -f mpegts "$OUT/chirp-end.ts"
 rm "$OUT/chirp-jitter.m4a"
+ff -f lavfi -i "aevalsrc=0.3*sin(2*PI*(200*t+150*t*t)):s=48000:d=4" -ac 2 -c:a aac -b:a 192k \
+    "$OUT/chirp-join-1.mp4"
+ff -f lavfi -i "aevalsrc=0.3*cos(2*PI*440*t):s=48000:d=4" -ac 2 \
+    -c:a aac -b:a 192k "$OUT/chirp-join-2.mp4"
+printf "file '%s'\nfile '%s'\n" "$OUT/chirp-join-1.mp4" "$OUT/chirp-join-2.mp4" > "$OUT/chirp-join.txt"
+ff -f concat -safe 0 -i "$OUT/chirp-join.txt" -c copy "$OUT/chirp-joined.mp4"
+rm "$OUT/chirp-join-1.mp4" "$OUT/chirp-join-2.mp4" "$OUT/chirp-join.txt"
 ff -f lavfi -i "aevalsrc=0.25*cos(2*PI*440*t):s=48000:d=4" -ac 2 -c:a libmp3lame -b:a 128k \
     "$OUT/sine.mp3"
 ff -itsoffset 0.5 -f lavfi \
