@@ -1139,8 +1139,6 @@ fn text_add_makes_the_title_track_and_text_set_keeps_what_it_leaves_out() {
     );
 }
 
-/// `text set --x` keeps the title where `transform` draws it on the other axis: `position`,
-/// else the transform's x and y, else the middle, the order titles are drawn in.
 /// Absurd sizes are refused with exit 2 and the limit, not drawn as an empty frame (#145).
 #[test]
 fn out_of_range_text_sizes_exit_2_and_name_the_limit() {
@@ -1179,6 +1177,8 @@ fn out_of_range_text_sizes_exit_2_and_name_the_limit() {
     );
 }
 
+/// `text set --x` keeps the title where `transform` draws it on the other axis: `position`,
+/// else the transform's x and y, else the middle, the order titles are drawn in.
 #[test]
 fn text_set_keeps_the_axis_it_is_not_given() {
     let dir = Scratch::project("text-axis");
