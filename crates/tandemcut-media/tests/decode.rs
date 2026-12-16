@@ -869,9 +869,11 @@ fn click(steady: &[f32]) -> f32 {
     steps[steps.len() / 1000] * 1.25
 }
 
-/// Runs of silence of 1 ms or more in the sound, after its first two AAC frames (where the
-/// chirp's encoding comes in quiet). Near silence counts too: an encoder's padding is a few
-/// ten-thousandths, not exact zeros.
+/// Runs of silence of 1 ms or more in the sound, after its first two AAC frames. Near silence
+/// counts too: an encoder's padding is a few ten-thousandths, not exact zeros. The first two
+/// frames are left out because the chirp's own encoding dips below 1e-3 there for about 1 ms
+/// (samples 604 to 656 of `chirp.ts`, with FFmpeg 6.1), after sound, so skipping only a run
+/// at the very start is not enough.
 fn silent_runs(left: &[f32]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut from = None;
@@ -1042,6 +1044,8 @@ fn a_last_frame_stamped_early_keeps_its_sound() {
 fn a_concat_join_does_not_click() {
     let Some(dir) = fixtures() else { return };
     let (_, steady) = decode_all(&mut AudioDecoder::open(&dir.join("chirp.ts"), 48_000).unwrap());
+    // Two rates: at 48 kHz the cut leaves no step at this join, even with no fades; resampled
+    // to 44.1 kHz it does.
     for rate in [48_000, 44_100] {
         let (_, joined) =
             decode_all(&mut AudioDecoder::open(&dir.join("chirp-joined.mp4"), rate).unwrap());
