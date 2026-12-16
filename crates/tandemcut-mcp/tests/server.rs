@@ -151,6 +151,7 @@ async fn lists_every_edit_and_read_tool_with_a_schema() {
         "add_media",
         "transcribe",
         "transcribe_status",
+        "style_captions",
     ] {
         assert!(names.contains(&read), "{read} is missing");
     }
@@ -1863,4 +1864,136 @@ async fn render_status_reads_the_jobs_record() {
     let no_job = call(&client, "render_cancel", json!({})).await;
     assert_eq!(data(&no_job)["error"]["code"], "BAD_INPUT");
     client.cancel().await.unwrap();
+}
+
+/// The style a subtitle track has in the project file.
+fn track_style(dir: &Path, track: &str) -> Value {
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("film.tandem.json")).unwrap())
+            .unwrap();
+    project["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == track)
+        .unwrap()["style"]
+        .clone()
+}
+
+#[tokio::test]
+async fn style_captions_gives_a_track_a_preset_sized_for_the_project() {
+    let scratch = Scratch::new("style-captions");
+    let client = connect(&scratch.0).await;
+    ok(
+        &client,
+        "new_project",
+        json!({"name": "film", "preset": "horizontal"}),
+    )
+    .await;
+    ok(
+        &client,
+        "add_asset",
+        json!({"asset": {"id": "a_font", "kind": "font", "path": "fonts/Inter.ttf"}}),
+    )
+    .await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_subs", "kind": "subtitle",
+            "style": {"font": "a_font", "size": 30, "color": "#00FF00"}}}),
+    )
+    .await;
+    let settings = tandemcut_core::Project::new(tandemcut_core::Preset::Horizontal, 30.0).settings;
+    for preset in tandemcut_core::caption::PRESETS {
+        let styled = call(&client, "style_captions", json!({"preset": preset})).await;
+        assert_ne!(styled.is_error, Some(true), "{}", text(&styled));
+        assert!(
+            text(&styled).starts_with(&format!(
+                "Styled t_subs with the {preset} preset. Done (rev"
+            )),
+            "{}",
+            text(&styled)
+        );
+        // The same style `tandemcut subs style` writes: sized for 1080 px high, font kept.
+        let expected =
+            tandemcut_core::caption::preset(preset, &settings, Some("a_font".to_owned())).unwrap();
+        let written: tandemcut_core::Style =
+            serde_json::from_value(track_style(&scratch.0, "t_subs")).unwrap();
+        assert_eq!(written, expected, "{preset}");
+    }
+    assert_eq!(
+        track_style(&scratch.0, "t_subs")["size"],
+        36,
+        "boxed at 1080 px"
+    );
+    // One change, one undo step.
+    let undone = ok(&client, "undo", json!({})).await;
+    assert_eq!(
+        undone["changes"].as_array().map(Vec::len),
+        Some(1),
+        "{undone}"
+    );
+    assert_eq!(
+        track_style(&scratch.0, "t_subs")["size"],
+        47,
+        "bold-highlight again"
+    );
+
+    // Several subtitle tracks: the agent names one.
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_en", "kind": "subtitle"}}),
+    )
+    .await;
+    for (args, code, says) in [
+        (
+            json!({"preset": "bold-highlight"}),
+            "BAD_INPUT",
+            "several subtitle tracks (t_subs, t_en)",
+        ),
+        (
+            json!({"preset": "loud"}),
+            "BAD_INPUT",
+            "use one of clean, bold-highlight, boxed",
+        ),
+        (json!({}), "BAD_INPUT", "preset is required"),
+        (
+            json!({"preset": "clean", "track": "t_1"}),
+            "NOT_FOUND",
+            "no subtitle track",
+        ),
+    ] {
+        let result = call(&client, "style_captions", args.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{args}");
+        assert_eq!(
+            data(&result)["error"]["code"],
+            code,
+            "{args}: {}",
+            text(&result)
+        );
+        assert!(text(&result).contains(says), "{args}: {}", text(&result));
+    }
+    ok(
+        &client,
+        "style_captions",
+        json!({"preset": "clean", "track": "t_en"}),
+    )
+    .await;
+    assert_eq!(track_style(&scratch.0, "t_en")["max_chars"], 32);
+    assert_eq!(track_style(&scratch.0, "t_en").get("font"), None);
+}
+
+#[tokio::test]
+async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
+    let scratch = Scratch::new("style-captions-none");
+    let client = connect(&scratch.0).await;
+    ok(&client, "new_project", json!({"name": "film"})).await;
+    let result = call(&client, "style_captions", json!({"preset": "boxed"})).await;
+    assert_eq!(data(&result)["error"]["code"], "NOT_FOUND");
+    assert!(
+        text(&result).contains("add one with add_track"),
+        "{}",
+        text(&result)
+    );
 }

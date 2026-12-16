@@ -379,13 +379,14 @@ fn demo_2_plays_end_to_end_over_mcp() {
     );
     assert!((order[2].2 - 45.0).abs() < 0.01, "{order:?}");
 
-    // 4. Captions with word times, in the bold-highlight look. MCP has no preset by name (the
-    // CLI's `subs style`), so the agent writes the preset's fields itself: gap 1.
+    // 4. Captions with word times, in the bold-highlight look, by the preset's name.
     mcp.ok(
         "add_track",
-        json!({"track": {"id": "t_subs", "kind": "subtitle", "style": {
-            "size": 84, "color": "#FFFFFF", "highlight": "#FFD400", "outline": 7, "y": 0.72,
-            "uppercase": true, "max_chars": 16}}}),
+        json!({"track": {"id": "t_subs", "kind": "subtitle"}}),
+    );
+    mcp.ok(
+        "style_captions",
+        json!({"track": "t_subs", "preset": "bold-highlight"}),
     );
     let captions = vec![
         caption(0.5, "three places in one day"),
@@ -401,6 +402,7 @@ fn demo_2_plays_end_to_end_over_mcp() {
     assert_eq!(subs["captions"].as_array().unwrap().len(), 3, "{subs}");
     assert_eq!(subs["style"]["highlight"], "#FFD400", "{subs}");
     assert_eq!(subs["style"]["max_chars"], 16, "{subs}");
+    assert_eq!(subs["style"]["size"], 84, "{subs}");
 
     // 5. The title, on a text track above the clips.
     mcp.ok(
@@ -425,7 +427,10 @@ fn demo_2_plays_end_to_end_over_mcp() {
     let music_clip = &track(&project, "t_music")["clips"][0];
     assert_eq!(music_clip["volume"], 0.2, "{music_clip}");
     assert_eq!(music_clip["fade_out"], 3.0, "{music_clip}");
-    assert_eq!(clips(&project, "t_music")[0].2, 45.0, "{music_clip}");
+    assert!(
+        (clips(&project, "t_music")[0].2 - 45.0).abs() < 0.01,
+        "{music_clip}"
+    );
 
     let summary = text(&mcp.ok("summary", json!({})));
     assert!(summary.contains("0:45.000 long"), "{summary}");

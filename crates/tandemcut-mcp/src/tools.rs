@@ -371,6 +371,26 @@ pub fn all() -> Vec<Tool> {
                 .base(),
         ),
         tool(
+            "style_captions",
+            "Give a subtitle track one of the caption looks, sized for the project: clean (white \
+             with a thin outline), bold-highlight (large capitals, the spoken word in yellow; \
+             needs word times) or boxed (white on a dark box). Keeps the track's font; one change. \
+             After a change of size, call it again to rescale. Example: {\"preset\": \
+             \"bold-highlight\"}",
+            Schema::new()
+                .prop(
+                    "preset",
+                    json!({"type": "string", "enum": tandemcut_core::caption::PRESETS}),
+                    true,
+                )
+                .prop(
+                    "track",
+                    json!({"type": "string", "description": "The subtitle track. Default: the only one."}),
+                    false,
+                )
+                .base(),
+        ),
+        tool(
             "transcribe",
             "Make captions from the speech in a clip, or in every clip with sound on a track, with \
              whisper.cpp on this computer. Starts a job and returns its ID at once: follow it with \
@@ -729,7 +749,8 @@ fn ops() -> Vec<Tool> {
             "set_settings",
             "Change the output size, frame rate, sample rate or background color. When the size \
              changes, video and image clips stay on screen and a caption or title line wider than \
-             the frame wraps. A size in pixels stays as set, so check a frame. Example: {\"width\": 1920, \"height\": 1080}",
+             the frame wraps. A size in pixels stays as set, so check a frame. Example: \
+             {\"width\": 1920, \"height\": 1080}",
             Schema::new().fields::<Settings>(SETTINGS_FIELDS).base(),
         ),
         tool(
