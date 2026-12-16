@@ -2,7 +2,8 @@
 //! bug report (#128). It reads and hashes, and downloads and writes nothing.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use serde_json::{Value, json};
@@ -181,7 +182,10 @@ fn ffmpeg() -> Vec<Check> {
         .map(|(library, license)| (library.to_string(), json!(license)))
         .collect::<serde_json::Map<_, _>>()
         .into();
-    let data = json!({"libraries": libraries, "configuration": license.configuration});
+    // The configure line names the build's `--prefix`, which for an FFmpeg built or installed
+    // under the home folder holds the user name.
+    let configuration = hide_homes(license.configuration, &homes());
+    let data = json!({"libraries": libraries, "configuration": configuration});
     checks.push(if license.is_lgpl() {
         Check::new("ffmpeg license", Status::Ok, "LGPL, the kind a release ships").data(data)
     } else {
@@ -298,6 +302,18 @@ fn speech_models(dir: Option<&Path>) -> Vec<Check> {
             .fix("Set TANDEMCUT_CACHE_DIR to a folder for models and caches."),
         ];
     };
+    if let Err(e) = std::fs::read_dir(dir)
+        && e.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        return vec![
+            Check::new(
+                "models",
+                Status::Warn,
+                format!("cannot read {}: {e}", home_relative(dir)),
+            )
+            .fix("Check the folder's permissions: transcribe cannot read or download models into it."),
+        ];
+    }
     models::MODELS
         .iter()
         .map(|model| {
@@ -334,10 +350,30 @@ fn cache(setup: &Setup) -> Vec<Check> {
         return Vec::new();
     };
     let shown = home_relative(root);
-    if !root.is_dir() {
+    if root.exists() && !root.is_dir() {
+        return vec![
+            Check::new("cache", Status::Fail, format!("{shown} is a file, not a folder"))
+                .fix(format!(
+                    "Remove {shown}, or set TANDEMCUT_CACHE_DIR to a folder: probing, preview copies and model downloads all need it."
+                ))
+                .data(json!({"path": shown})),
+        ];
+    }
+    if !root.exists() {
+        // The disk it will be made on: the nearest folder that exists.
+        let disk = root.ancestors().find(|p| p.is_dir()).unwrap_or(root);
         return vec![
             Check::new("cache", Status::Ok, format!("{shown}: not made yet"))
                 .data(json!({"path": shown, "bytes": 0})),
+            disk_space(disk),
+        ];
+    }
+    if let Err(e) = std::fs::read_dir(root) {
+        return vec![
+            Check::new("cache", Status::Warn, format!("cannot read {shown}: {e}"))
+                .fix("Check the folder's permissions: probing, preview copies and models are kept in it.")
+                .data(json!({"path": shown})),
+            disk_space(root),
         ];
     }
     let total = folder_bytes(root);
@@ -372,7 +408,13 @@ fn cache(setup: &Setup) -> Vec<Check> {
         .data(data)
     });
 
-    checks.push(match free_bytes(root) {
+    checks.push(disk_space(root));
+    checks
+}
+
+/// The free space on the disk that holds `path`.
+fn disk_space(path: &Path) -> Check {
+    match free_bytes(path) {
         Some(free) if free >= LOW_DISK_BYTES => {
             Check::new("disk space", Status::Ok, format!("{} free", size(free)))
                 .data(json!({"free_bytes": free}))
@@ -386,8 +428,7 @@ fn cache(setup: &Setup) -> Vec<Check> {
         .data(json!({"free_bytes": free})),
         None => Check::new("disk space", Status::Warn, "could not read the free space")
             .fix("Check it in Finder or with `df -h`."),
-    });
-    checks
+    }
 }
 
 /// The bytes of every file under `dir`, links not followed; 0 when it is missing.
@@ -407,36 +448,116 @@ fn folder_bytes(dir: &Path) -> u64 {
 
 /// The free bytes on the disk that holds `path`, read with `df`, which macOS and Linux both have.
 fn free_bytes(path: &Path) -> Option<u64> {
-    let out = std::process::Command::new("df")
-        .arg("-Pk")
-        .arg(path)
-        .output()
-        .ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
+    let mut df = Command::new("df");
+    df.arg("-Pk").arg(path);
+    let text = run_briefly(df)?;
     let line = text.lines().nth(1)?;
     let kilobytes: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
     Some(kilobytes * 1024)
 }
 
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
+    let mut command = Command::new(program);
+    command.args(args);
+    let text = run_briefly(command)?;
     let text = text.trim();
-    (out.status.success() && !text.is_empty()).then(|| text.to_owned())
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// How long `df` and `sw_vers` may take: a hung network disk must not block `doctor`.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What `command` prints (a few lines: it is read once the command ends), when it ends well
+/// within [`COMMAND_TIMEOUT`]; killed past it.
+fn run_briefly(mut command: Command) -> Option<String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if started.elapsed() > COMMAND_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut text).ok()?;
+    Some(text)
+}
+
+/// The home folder, as `$HOME` gives it and as the user record does (which the cache path comes
+/// from when `$HOME` is unset or empty), each also with links resolved; longest first.
+fn homes() -> Vec<PathBuf> {
+    let from_env = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty());
+    let from_user = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let mut homes: Vec<PathBuf> = Vec::new();
+    for home in from_env.into_iter().chain(from_user) {
+        let real = home.canonicalize().ok();
+        for home in std::iter::once(home).chain(real) {
+            // `/` is no one's home: stripping it would hide nothing worth hiding.
+            if home.parent().is_some() && !homes.contains(&home) {
+                homes.push(home);
+            }
+        }
+    }
+    homes.sort_by_key(|home| std::cmp::Reverse(home.as_os_str().len()));
+    homes
 }
 
 /// `path` with the home folder written as `~`, so a pasted report carries no user name.
 fn home_relative(path: &Path) -> String {
-    match std::env::var_os("HOME").map(PathBuf::from) {
-        Some(home) if !home.as_os_str().is_empty() => match path.strip_prefix(&home) {
-            Ok(rest) => Path::new("~").join(rest).display().to_string(),
-            Err(_) => path.display().to_string(),
-        },
-        _ => path.display().to_string(),
+    home_relative_in(path, &homes())
+}
+
+fn home_relative_in(path: &Path, homes: &[PathBuf]) -> String {
+    let real = path.canonicalize().ok();
+    for candidate in std::iter::once(path).chain(real.as_deref()) {
+        for home in homes {
+            if let Ok(rest) = candidate.strip_prefix(home) {
+                return if rest.as_os_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    Path::new("~").join(rest).display().to_string()
+                };
+            }
+        }
     }
+    path.display().to_string()
+}
+
+/// `text` with every home folder in it written as `~`, where it stands as a whole path part
+/// (`/Users/ann/x`, not `/Users/anna`).
+fn hide_homes(text: &str, homes: &[PathBuf]) -> String {
+    let mut text = text.to_owned();
+    for home in homes {
+        let Some(home) = home.to_str() else { continue };
+        let mut hidden = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(home) {
+            let after = &rest[at + home.len()..];
+            let whole = after
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')));
+            hidden.push_str(&rest[..at]);
+            hidden.push_str(if whole { "~" } else { home });
+            rest = after;
+        }
+        hidden.push_str(rest);
+        text = hidden;
+    }
+    text
 }
 
 /// A size in the largest unit that keeps it at least 1: `512 B`, `3.2 MB`, `10.0 GB`.
@@ -509,9 +630,67 @@ mod tests {
             cache: Some(root),
             most_preview_bytes: 1,
         });
-        assert_eq!(checks.len(), 1);
+        assert_eq!(checks.len(), 2, "the cache and the disk it will be made on");
         assert_eq!(checks[0].status, Status::Ok);
         assert!(checks[0].detail.ends_with("not made yet"));
+        assert_eq!(checks[1].name, "disk space");
+    }
+
+    #[test]
+    fn a_cache_that_is_a_file_fails() {
+        let root = scratch("file").join("cache");
+        std::fs::write(&root, b"").unwrap();
+        let checks = cache(&Setup {
+            cache: Some(root.clone()),
+            most_preview_bytes: 1,
+        });
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Fail, "{}", checks[0].detail);
+        assert!(checks[0].detail.ends_with("is a file, not a folder"));
+        assert!(
+            checks[0]
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("TANDEMCUT_CACHE_DIR")
+        );
+        let _ = std::fs::remove_file(root);
+    }
+
+    #[test]
+    fn home_folders_are_written_as_a_tilde() {
+        let homes = [PathBuf::from("/Users/ann.b"), PathBuf::from("/Users/ann")];
+        assert_eq!(
+            home_relative_in(Path::new("/Users/ann/Library/Caches/tandemcut"), &homes),
+            "~/Library/Caches/tandemcut"
+        );
+        assert_eq!(home_relative_in(Path::new("/Users/ann"), &homes), "~");
+        assert_eq!(
+            home_relative_in(Path::new("/Users/anna/x"), &homes),
+            "/Users/anna/x"
+        );
+        assert_eq!(
+            hide_homes(
+                "--prefix=/Users/ann/vendor/ffmpeg/7.1 --extra-cflags=-I/Users/ann.b/inc --cc=/Users/anna/cc",
+                &homes
+            ),
+            "--prefix=~/vendor/ffmpeg/7.1 --extra-cflags=-I~/inc --cc=/Users/anna/cc"
+        );
+    }
+
+    /// A home reached through a link (or given by `$HOME` as one) still reads as `~`.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_home_is_written_as_a_tilde() {
+        let root = scratch("link");
+        std::fs::create_dir_all(root.join("real/cache")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("home")).unwrap();
+        let homes = [root.join("real").canonicalize().unwrap()];
+        assert_eq!(
+            home_relative_in(&root.join("home/cache"), &homes),
+            "~/cache"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

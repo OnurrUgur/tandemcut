@@ -1508,6 +1508,7 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
+ "directories",
  "serde_json",
  "tandemcut-ass",
  "tandemcut-core",
