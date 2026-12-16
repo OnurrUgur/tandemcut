@@ -199,8 +199,8 @@ Clips on the same track must not overlap, except during a transition (see below)
 A text clip is drawn as one line of an ASS script, as captions are (D4), over every video track; text and subtitle tracks are drawn in the order of the track list, so a later one covers an earlier one.
 
 - `text`: lines break where it has a line break (`\n` in JSON), and libass also wraps a line that would be wider than the frame, at a space. A title made for a wide project so stays on screen after a change to a narrow one (#29). It wraps at the width of the frame, not around its `position`, so a title placed off center (say `x` 0.8) can still reach the edge, and a single word wider than the frame is still cut: break lines yourself where you want them, and check a frame. `{` and `}` show as `(` and `)`, and `\` as `⧵`, so no text can change how the clip is drawn.
-- `style`: `font` (a font asset) or `family` (a font installed on the computer, by name; one it does not have falls back to its default font), default Arial; `size` in pixels at the output size, default 1/20 of the output height, at most 4 times the output height; `color`, default white; `outline`, the width of a black edge in pixels, default none, at most the size. `y`, `box`, `uppercase`, `highlight` and `max_chars` are for subtitle tracks and do nothing here: an edit that writes them answers with a warning (`UNUSED_FIELD`), and `validate` lists them as warnings, not problems (#150).
-- `position`: the center of the text, from 0 (left/top) to 1 (right/bottom). Without it, `transform.x` and `transform.y` place the text, and the default is the middle of the frame. `transform.scale` scales it and `transform.rotation` turns it clockwise.
+- `style`: `font` (a font asset) or `family` (a font installed on the computer, by name; one it does not have falls back to its default font), default Arial; `size` in pixels at the output size, default 1/20 of the output height, at most 4 times the output height; `color`, default white; `outline`, the width of a black edge in pixels, default none, at most the size (the default size when `size` is not set). `y`, `box`, `uppercase`, `highlight` and `max_chars` are for subtitle tracks and do nothing here: an edit that writes them answers with a warning (`UNUSED_FIELD`), and `validate` lists them as warnings, not problems (#150).
+- `position`: the center of the text, from 0 (left/top) to 1 (right/bottom). Without it, `transform.x` and `transform.y` place the text, and the default is the middle of the frame. `transform.scale` scales it, and the size times the scale may be at most 4 times the output height, as `size` alone (past that nothing is drawn); `transform.rotation` turns it clockwise.
 - `animation`: `fade` takes 0.3 seconds, at most half the clip. `opacity` applies to the text and its outline.
 
 ### Captions
@@ -215,7 +215,7 @@ A subtitle track's `style` sets how all its captions look (#31). Every field is 
 | `size` | text size in pixels at the output size, at most 4 times the output height | output height ÷ 30 (64 at 1920) |
 | `color` | text color, `#RRGGBB` or `#RRGGBBAA` | `#FFFFFF` |
 | `highlight` | color of the word being spoken; needs per-word times | none |
-| `outline` | outline width in pixels, at most the size | 0 |
+| `outline` | outline width in pixels, at most the size (the default size when `size` is not set) | 0 |
 | `y` | center of the caption, from 0 (top) to 1 (bottom) | 0.8 |
 | `box` | a box behind the caption: `color`, and `padding` in pixels (default 0) | none |
 | `uppercase` | show captions in capital letters | `false` |

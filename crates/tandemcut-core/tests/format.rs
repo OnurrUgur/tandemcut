@@ -361,4 +361,70 @@ fn style_and_scale_bounds_are_inclusive() {
         &|v| v["tracks"][0]["clips"][0]["transform"] = serde_json::json!({ "scale": 20.01 }),
         Some("$.tracks[0].clips[0].transform.scale"),
     );
+    // On a text clip, size × scale is held to the same 7680: scale multiplies the text size.
+    let scaled = "$.tracks[1].clips[0].transform.scale";
+    check(
+        &|v| {
+            v["tracks"][1]["clips"][0]["style"]["size"] = 768.into();
+            v["tracks"][1]["clips"][0]["transform"] = serde_json::json!({ "scale": 10 });
+        },
+        None,
+    );
+    check(
+        &|v| {
+            v["tracks"][1]["clips"][0]["style"]["size"] = 768.into();
+            v["tracks"][1]["clips"][0]["transform"] = serde_json::json!({ "scale": 10.01 });
+        },
+        Some(scaled),
+    );
+    check(
+        &|v| {
+            v["tracks"][1]["clips"][0]["style"]["size"] = 7680.into();
+            v["tracks"][1]["clips"][0]["transform"] = serde_json::json!({ "scale": 1.01 });
+        },
+        Some(scaled),
+    );
+    // A size already past its own limit is reported once, on size.
+    check(
+        &|v| {
+            v["tracks"][1]["clips"][0]["style"]["size"] = 7681.into();
+            v["tracks"][1]["clips"][0]["transform"] = serde_json::json!({ "scale": 2 });
+        },
+        Some(&format!("{text}.size")),
+    );
+    // Without a size, the default 96 counts: 96 × 20 is well inside.
+    check(
+        &|v| {
+            v["tracks"][1]["clips"][0]["style"]
+                .as_object_mut()
+                .unwrap()
+                .remove("size");
+            v["tracks"][1]["clips"][0]["transform"] = serde_json::json!({ "scale": 20 });
+        },
+        None,
+    );
+}
+
+/// #145: huge values in these messages are written short (`1e300`), not digit by digit.
+#[test]
+fn style_and_scale_messages_write_huge_numbers_short() {
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/invalid/opacity-out-of-range.json")).unwrap();
+    value["tracks"][0]["clips"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("opacity");
+    value["tracks"][0]["clips"][0]["transform"] = serde_json::json!({ "scale": 1e300 });
+    value["tracks"][1]["clips"][0]["style"]["size"] = 1e300.into();
+    value["tracks"][2]["style"]["outline"] = 1e300.into();
+    let project: Project = serde_json::from_value(value).unwrap();
+    let messages: Vec<String> = validate(&project).into_iter().map(|i| i.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "scale must be at most 20, got 1e300",
+            "size must be at most 4 times the output height (7680 px), got 1e300",
+            "outline must be at most the text size (64 px), got 1e300",
+        ]
+    );
 }

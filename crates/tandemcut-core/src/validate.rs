@@ -289,14 +289,19 @@ impl<'a> Validator<'a> {
                     self.push(
                         format!("{tpath}.scale"),
                         "OUT_OF_RANGE",
-                        format!("scale must be above 0, got {scale}"),
+                        format!("scale must be above 0, got {}", short_number(scale)),
                     );
                 } else if above(scale, MAX_SCALE) {
                     self.push(
                         format!("{tpath}.scale"),
                         "OUT_OF_RANGE",
-                        format!("scale must be at most {MAX_SCALE}, got {scale}"),
+                        format!(
+                            "scale must be at most {MAX_SCALE}, got {}",
+                            short_number(scale)
+                        ),
                     );
+                } else if track.kind == TrackKind::Text {
+                    self.scaled_text(clip, scale, format!("{tpath}.scale"));
                 }
             }
             if let Some(x) = t.x {
@@ -486,6 +491,32 @@ impl<'a> Validator<'a> {
                 format!("image clip {}: duration must be above 0, got {d}", clip.id),
             ),
             Some(_) => {}
+        }
+    }
+
+    /// On a text clip, `transform.scale` multiplies the text size (`\fscx`/`\fscy`), so the
+    /// product is held to the same limit as `size` alone (#145): past it libass draws nothing.
+    /// A size that is out of range on its own is reported there, not here.
+    fn scaled_text(&mut self, clip: &Clip, scale: f64, path: String) {
+        let height = f64::from(self.project.settings.height);
+        let max_size = height * MAX_SIZE_HEIGHTS;
+        let size = match clip.style.as_ref().and_then(|s| s.size) {
+            Some(size) if above(size, 0.0) && !above(size, max_size) => size,
+            Some(_) => return,
+            None => (height * crate::text::SIZE).round(),
+        };
+        let scaled = size * scale;
+        if height > 0.0 && above(scaled, max_size) {
+            self.push(
+                path,
+                "OUT_OF_RANGE",
+                format!(
+                    "size × scale must be at most {MAX_SIZE_HEIGHTS} times the output height \
+                     ({} px), got {}",
+                    short_number(max_size),
+                    short_number(scaled)
+                ),
+            );
         }
     }
 
@@ -808,7 +839,7 @@ impl<'a> Validator<'a> {
                 self.push(
                     format!("{path}.size"),
                     "OUT_OF_RANGE",
-                    format!("size must be above 0, got {size}"),
+                    format!("size must be above 0, got {}", short_number(size)),
                 );
             } else if height > 0.0 && above(size, max_size) {
                 self.push(
@@ -816,7 +847,9 @@ impl<'a> Validator<'a> {
                     "OUT_OF_RANGE",
                     format!(
                         "size must be at most {MAX_SIZE_HEIGHTS} times the output height \
-                         ({max_size} px), got {size}"
+                         ({} px), got {}",
+                        short_number(max_size),
+                        short_number(size)
                     ),
                 );
             }
@@ -831,7 +864,11 @@ impl<'a> Validator<'a> {
                 self.push(
                     format!("{path}.outline"),
                     "OUT_OF_RANGE",
-                    format!("outline must be at most the text size ({size} px), got {outline}"),
+                    format!(
+                        "outline must be at most the text size ({} px), got {}",
+                        short_number(size),
+                        short_number(outline)
+                    ),
                 );
             }
         }

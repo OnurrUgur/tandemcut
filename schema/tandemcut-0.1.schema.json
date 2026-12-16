@@ -530,7 +530,8 @@
             "null"
           ],
           "format": "double",
-          "maximum": 20
+          "maximum": 20,
+          "exclusiveMinimum": 0
         },
         "x": {
           "description": "Center of the clip, from 0 (left) to 1 (right).",

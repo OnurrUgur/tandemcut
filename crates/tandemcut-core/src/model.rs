@@ -307,7 +307,7 @@ pub struct Point {
 pub struct Transform {
     /// 1 is full size; above 0 and at most 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = 20))]
+    #[schemars(range(max = 20), extend("exclusiveMinimum" = 0))]
     pub scale: Option<f64>,
     /// Center of the clip, from 0 (left) to 1 (right).
     #[serde(default, skip_serializing_if = "Option::is_none")]
