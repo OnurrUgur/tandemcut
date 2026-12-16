@@ -1017,7 +1017,7 @@ fn decode(
     let result = decode_with(plan, &mut slots, damage, sink);
     // The last files' damage: each earlier one's was noted when the next file on its track opened.
     for slot in slots.iter().flatten() {
-        damage.note(&slot.path, &slot.decoder);
+        slot.note(damage);
     }
     result
 }
@@ -1027,7 +1027,9 @@ fn decode(
 struct Slot {
     path: PathBuf,
     image: bool,
-    decoder: VideoDecoder,
+    /// `None` for an image: its one frame is decoded as it starts, or taken from where it shows
+    /// already, and needs no decoder after (see [`Slot::start`]).
+    decoder: Option<VideoDecoder>,
     /// The clip read, and the output frame after the last one it gave: a run that starts there
     /// with the same clip reads on without a seek.
     clip: Shown,
@@ -1037,32 +1039,78 @@ struct Slot {
     end: f64,
     /// The frame showing, and the next one, read ahead.
     showing: Option<Arc<VideoFrame>>,
-    next: Option<VideoFrame>,
+    next: Option<Arc<VideoFrame>>,
 }
 
 impl Slot {
-    /// Starts reading `layer` from output frame `n`, in `slot`'s decoder when it has the same
-    /// file, else in a new one.
+    /// Starts reading `layer` from output frame `n` in slot `at` of `slots`: in the slot's
+    /// decoder when it has the same file, else in a new one.
+    ///
+    /// An image is decoded once while it shows (#137): one that this slot or another holds now,
+    /// or that is in `going` (taken from slots it left in this run), is not decoded again, so a
+    /// photo on two tracks, or in two clips one after the other, is one copy of tens of megabytes,
+    /// not two. An image is one frame, the same whatever time is read, so the picture is the one
+    /// a decode of its own would give. Its decoder goes as soon as that frame is out, with the
+    /// copy of the picture FFmpeg keeps in it.
     fn start(
-        slot: &mut Option<Slot>,
+        slots: &mut [Option<Slot>],
+        at: usize,
+        going: &[(PathBuf, Arc<VideoFrame>)],
         layer: &Shown,
         plan: &Plan,
         n: u64,
         damage: &Damage,
     ) -> Result<(), Error> {
         let (from, end) = (layer.source(plan.time(n)), layer.source_end(plan.fps));
-        let decoder = match slot.take() {
-            Some(old) if old.path == layer.path && old.image == layer.image => old.decoder,
-            old => {
-                // The old file's decoder goes before the new one opens.
-                if let Some(old) = old {
-                    damage.note(&old.path, &old.decoder);
+        let mut old = slots[at].take();
+        let decoded = if layer.image {
+            let held = old.iter().chain(slots.iter().flatten());
+            held.filter(|s| s.image && s.path == layer.path)
+                .find_map(Slot::frame)
+                .or_else(|| {
+                    going
+                        .iter()
+                        .find(|(path, _)| *path == layer.path)
+                        .map(|(_, frame)| Arc::clone(frame))
+                })
+        } else {
+            None
+        };
+        let (decoder, next) = match decoded {
+            Some(frame) => (None, Some(frame)),
+            None => {
+                let mut decoder = match old.take() {
+                    Some(Slot {
+                        path,
+                        image,
+                        decoder: Some(decoder),
+                        ..
+                    }) if path == layer.path && image == layer.image => decoder,
+                    gone => {
+                        // The old file's decoder goes before the new one opens.
+                        if let Some(gone) = gone {
+                            gone.note(damage);
+                        }
+                        // On this thread, at utility (see the module's notes).
+                        VideoDecoder::open(&layer.path, layer.options(1))
+                            .map_err(|e| layer.in_file(e))?
+                    }
+                };
+                let mut frames = decoder.frames(from, end);
+                let first = frames.next().transpose().map_err(|e| layer.in_file(e))?;
+                let first = layer.check_some(first, frames.damaged())?.map(Arc::new);
+                if layer.image {
+                    damage.note(&layer.path, &decoder);
+                    (None, first)
+                } else {
+                    (Some(decoder), first)
                 }
-                // On this thread, at utility (see the module's notes).
-                VideoDecoder::open(&layer.path, layer.options(1)).map_err(|e| layer.in_file(e))?
             }
         };
-        let mut s = Slot {
+        if let Some(old) = old {
+            old.note(damage);
+        }
+        slots[at] = Some(Slot {
             path: layer.path.clone(),
             image: layer.image,
             decoder,
@@ -1071,13 +1119,21 @@ impl Slot {
             from,
             end,
             showing: None,
-            next: None,
-        };
-        let mut frames = s.decoder.frames(from, end);
-        let first = frames.next().transpose().map_err(|e| layer.in_file(e))?;
-        s.next = layer.check_some(first, frames.damaged())?;
-        *slot = Some(s);
+            next,
+        });
         Ok(())
+    }
+
+    /// The frame it shows, or will show first.
+    fn frame(&self) -> Option<Arc<VideoFrame>> {
+        self.showing.as_ref().or(self.next.as_ref()).cloned()
+    }
+
+    /// Notes the damage its decoder met, if it has one.
+    fn note(&self, damage: &Damage) {
+        if let Some(decoder) = &self.decoder {
+            damage.note(&self.path, decoder);
+        }
     }
 
     /// The frame showing at output frame `n`, reading on as far as it needs; `None` for a file
@@ -1089,11 +1145,15 @@ impl Slot {
             .next
             .take_if(|f| self.showing.is_none() || f.pts <= at + SAME_TIME)
         {
-            self.showing = Some(Arc::new(frame));
-            self.next = match self.decoder.next_frame() {
+            self.showing = Some(frame);
+            let Some(decoder) = &mut self.decoder else {
+                // An image: its one frame shows.
+                break;
+            };
+            self.next = match decoder.next_frame() {
                 // Past the clip, as `VideoDecoder::frames` would stop.
                 Ok(Some(f)) if f.pts >= self.end - 1e-9 && f.pts > self.from + 1e-9 => None,
-                next => next.map_err(|e| self.clip.in_file(e))?,
+                next => next.map_err(|e| self.clip.in_file(e))?.map(Arc::new),
             };
         }
         self.upto = n + 1;
@@ -1111,23 +1171,29 @@ fn decode_with(
     for run in &plan.runs {
         // An image track with no layer in this run lets its decoded image go now, not when the
         // render ends: a photo is tens of megabytes. A video track keeps its decoder, which is
-        // smaller, so a track that comes back from under a cover reads on without a reopen.
+        // smaller, so a track that comes back from under a cover reads on without a reopen. An
+        // image this run shows on another slot is kept until that slot has it (#137).
+        let mut going = Vec::new();
         for (at, slot) in slots.iter_mut().enumerate() {
             let image_gone =
                 slot.as_ref().is_some_and(|s| s.image) && !run.layers.iter().any(|l| l.slot == at);
             if image_gone && let Some(old) = slot.take() {
-                damage.note(&old.path, &old.decoder);
+                let again = run.layers.iter().any(|l| l.image && l.path == old.path);
+                if again && let Some(frame) = old.frame() {
+                    going.push((old.path.clone(), frame));
+                }
+                old.note(damage);
             }
         }
         for layer in &run.layers {
-            let slot = &mut slots[layer.slot];
-            let goes_on = slot
+            let goes_on = slots[layer.slot]
                 .as_ref()
                 .is_some_and(|s| s.clip.same_clip(layer) && s.upto == run.from);
             if !goes_on {
-                Slot::start(slot, layer, plan, run.from, damage)?;
+                Slot::start(slots, layer.slot, &going, layer, plan, run.from, damage)?;
             }
         }
+        drop(going);
         for n in run.from..run.to {
             let mut shown = Vec::with_capacity(run.layers.len());
             let mut below = None;
@@ -2229,6 +2295,77 @@ mod tests {
         // Both still decode and draw: neither is a video that hides what is below for sure.
         let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
         assert_eq!(plan.runs[0].layers.len(), 2);
+    }
+
+    #[test]
+    fn an_image_is_one_decoded_copy_while_any_track_shows_it() {
+        let Some(photo) = png("shared.png", "color=c=orange@0.7:s=64x36,format=rgba") else {
+            return;
+        };
+        let copy = photo.with_file_name("shared-copy.png");
+        std::fs::copy(&photo, &copy).unwrap();
+        // Track 0 shows it from 0 to 1 s and again from 2 s; track 1 from 0.5 to 1 s, smaller;
+        // track 2 from 1 to 1.5 s, in two clips. Between 1.5 and 2 s no track shows it.
+        let project = |second: &str| {
+            layered(
+                "#000000",
+                &[],
+                &[
+                    ("a_photo", "image", photo.as_path()),
+                    ("a_copy", "image", copy.as_path()),
+                ],
+                &[
+                    json!([
+                        {"id": "c_1", "asset": "a_photo", "start": 0, "duration": 1.0},
+                        {"id": "c_3", "asset": "a_photo", "start": 2.0, "duration": 0.5}
+                    ]),
+                    json!([{"id": "c_2", "asset": second, "start": 0.5, "duration": 0.5,
+                        "transform": {"scale": 0.5, "x": 0.7}}]),
+                    json!([
+                        {"id": "c_4", "asset": second, "start": 1.0, "duration": 0.25,
+                            "transform": {"scale": 0.4, "x": 0.3}},
+                        {"id": "c_5", "asset": second, "start": 1.25, "duration": 0.25,
+                            "transform": {"scale": 0.3, "y": 0.2}}
+                    ]),
+                ],
+            )
+        };
+        let p = project("a_photo");
+        let plan = Plan::new(&p, Path::new("/"), &options()).unwrap();
+        let mut shown: Vec<Vec<Arc<VideoFrame>>> = Vec::new();
+        let mut slots: Vec<Option<Slot>> = (0..plan.slots).map(|_| None).collect();
+        decode_with(&plan, &mut slots, &Damage::default(), &mut |picture| {
+            shown.push(picture.0.into_iter().map(|(frame, _)| frame).collect());
+            true
+        })
+        .unwrap();
+        assert_eq!(shown.len(), 75);
+        // No image keeps a decoder, with FFmpeg's own copy of the picture, once it is out.
+        let held: Vec<_> = slots.iter().flatten().collect();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].decoder.is_none());
+        let first = Arc::clone(&shown[0][0]);
+        // While any track shows it, in any clip, every layer shows the first decoded copy.
+        for (n, frames) in shown[..45].iter().enumerate() {
+            let layers = if (15..30).contains(&n) { 2 } else { 1 };
+            assert_eq!(frames.len(), layers, "frame {n}");
+            for frame in frames {
+                assert!(Arc::ptr_eq(frame, &first), "frame {n}");
+            }
+        }
+        assert!(shown[45..60].iter().all(Vec::is_empty));
+        // After none showed it, it is decoded again: the first copy was let go.
+        let again = &shown[60][0];
+        assert!(!Arc::ptr_eq(again, &first));
+        assert!(again.planes == first.planes);
+        assert!(shown[60..].iter().all(|f| Arc::ptr_eq(&f[0], again)));
+        // The picture is the one a second decode would give: the same as with a copy of the file
+        // on the second track, which is decoded on its own.
+        let alone = Plan::new(&project("a_copy"), Path::new("/"), &options()).unwrap();
+        let (shared, apart) = (rendered(&plan), rendered(&alone));
+        for (n, (a, b)) in shared.iter().zip(&apart).enumerate() {
+            assert!(a.planes == b.planes, "frame {n}");
+        }
     }
 
     #[test]
