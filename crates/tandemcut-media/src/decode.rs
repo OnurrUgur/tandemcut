@@ -114,6 +114,10 @@ pub fn default_threads() -> usize {
     (cores / 2).clamp(1, 4)
 }
 
+/// How far back, in seconds, a frame out of the decoder may be from the one before it and still
+/// be taken for one put out of order and dropped (see `next_raw`).
+const OUT_OF_ORDER: f64 = 0.5;
+
 /// One plane of a decoded frame, rows packed one after another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plane {
@@ -221,11 +225,11 @@ impl VideoDecoder {
         //
         // HEVC is the exception (#131). FFmpeg's HEVC decoder conceals damage without saying so:
         // no error, no corrupt flag, nothing logged. The one check it has is the decoded picture
-        // hash some encoders write after each frame (x265 `--hash`): with `crccheck` it compares
-        // the hash, and with `explode` a frame that fails comes out as an error, so it is noted as
-        // damage. Before FFmpeg 7.1 the frame is also left out, so the frame before it shows; from
-        // 7.1 the error comes from receiving a frame and the failed one may still come out later,
-        // as FFmpeg concealed it. A file without the hash (most cameras, iPhone too) still
+        // MD5 hash some encoders write after each frame (x265 `--hash 1`; FFmpeg ignores the CRC
+        // and checksum kinds): with `crccheck` it compares the hash, and with `explode` a frame
+        // that fails comes out as an error, so it is noted as damage. Before FFmpeg 7.1 the frame
+        // is also left out, so the frame before it shows; from 7.1 the error comes from
+        // receiving a frame and the failed one still comes out, as FFmpeg concealed it. A file without the hash (most cameras, iPhone too) still
         // decodes as before, its damage unreported.
         let id = stream.parameters().id();
         let image = crate::probe::is_image(id.name(), input.format().name());
@@ -521,12 +525,22 @@ impl VideoDecoder {
                 return Ok(Some(frame));
             }
             match self.decode() {
-                Ok(frame) => {
-                    if let Some(frame) = &frame {
-                        self.decoded = Some(self.time(frame));
+                Ok(Some(frame)) => {
+                    let t = self.time(&frame);
+                    // With frame threads, FFmpeg 7.1's HEVC decoder can put a frame out after a
+                    // later one at the end of a run of frames that failed their hash (#131). Such
+                    // a frame is dropped, so times only go forward; a bigger step back is a jump
+                    // in the file's timestamps and passes.
+                    if self
+                        .decoded
+                        .is_some_and(|last| t < last && last - t < OUT_OF_ORDER)
+                    {
+                        continue;
                     }
-                    return Ok(frame);
+                    self.decoded = Some(t);
+                    return Ok(Some(frame));
                 }
+                Ok(None) => return Ok(None),
                 Err(e) if self.on_hardware => self.fall_back(&e)?,
                 Err(e) => return Err(e),
             }

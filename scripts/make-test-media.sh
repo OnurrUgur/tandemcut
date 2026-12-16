@@ -69,7 +69,7 @@
 #                      with 256 bytes about 60% into the stream written over: frames from about
 #                      2.4 s are damaged, the rest decode whole
 #   video-damaged-hevc.mp4  the same in HEVC, with a decoded picture hash after each frame
-#                      (x265 --hash), the one way FFmpeg finds damage in HEVC (#131)
+#                      (x265 --hash 1, MD5), the one way FFmpeg finds damage in HEVC (#131)
 #   demo-clip-1.mp4    H.264 360x640 (vertical, as a phone films), 30 fps, 18 s, with AAC stereo
 #                      48 kHz, a 330 Hz tone: one of Demo 2's three clips (#125)
 #   demo-clip-2.mp4    demo-clip-1.mp4 with SMPTE bars and a 440 Hz tone
@@ -208,9 +208,11 @@ yes TANDEMCUT-DAMAGE | head -c 256 > "$OUT/damage.bin"
 dd if="$OUT/damage.bin" of="$OUT/video-damaged.h264" bs=1 seek=$((SIZE * 3 / 5)) conv=notrunc \
     2>/dev/null
 ff -framerate 25 -i "$OUT/video-damaged.h264" -c copy "$OUT/video-damaged.mp4"
+# x265's output depends on its thread pool, the core count unless set: with 3 or fewer, x265 4.3's
+# stream puts a slice header under the overwritten bytes, which FFmpeg drops without a hash check.
 ff -f lavfi -i "testsrc2=size=320x240:rate=25:duration=4" -c:v libx265 \
-    -x265-params log-level=error:keyint=25:min-keyint=25:bframes=0:hash=1 -pix_fmt yuv420p \
-    -f hevc "$OUT/video-damaged.hevc"
+    -x265-params log-level=error:keyint=25:min-keyint=25:bframes=0:hash=1:pools=4 \
+    -pix_fmt yuv420p -f hevc "$OUT/video-damaged.hevc"
 SIZE=$(wc -c < "$OUT/video-damaged.hevc")
 dd if="$OUT/damage.bin" of="$OUT/video-damaged.hevc" bs=1 seek=$((SIZE * 3 / 5)) conv=notrunc \
     2>/dev/null

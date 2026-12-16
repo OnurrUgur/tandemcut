@@ -872,8 +872,8 @@ fn click(steady: &[f32]) -> f32 {
 /// Runs of silence of 1 ms or more in the sound, after its first two AAC frames. Near silence
 /// counts too: an encoder's padding is a few ten-thousandths, not exact zeros. The first two
 /// frames are left out because the chirp's own encoding dips below 1e-3 there for about 1 ms
-/// (samples 604 to 656 of `chirp.ts`, with FFmpeg 6.1), after sound, so skipping only a run
-/// at the very start is not enough.
+/// (samples 604 to 656 of `chirp.ts`, with FFmpeg 6.1; 9.1 is quiet only before sample 1024),
+/// after sound, so skipping only a run at the very start is not enough on 6.1.
 fn silent_runs(left: &[f32]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut from = None;
@@ -1266,7 +1266,12 @@ fn damage_is_noted_with_its_time() {
 fn hevc_damage_is_found_by_the_picture_hash() {
     let Some(dir) = fixtures() else { return };
     let path = dir.join("video-damaged-hevc.mp4");
-    let mut damaged = VideoDecoder::open(&path, nv12()).unwrap();
+    // One thread, as `render` decodes: from FFmpeg 7.1 every frame then comes out.
+    let one = VideoOptions {
+        threads: 1,
+        ..nv12()
+    };
+    let mut damaged = VideoDecoder::open(&path, one).unwrap();
     let mut frames = 0;
     while damaged.next_frame().unwrap().is_some() {
         frames += 1;
@@ -1277,9 +1282,7 @@ fn hevc_damage_is_found_by_the_picture_hash() {
             "{frames} frames: the damaged ones are left out"
         );
     } else {
-        // From 7.1 a frame that fails its hash can still come out (it did in one CI run, all
-        // 100, and not in the next, 85), so only the count's range is checked.
-        assert!((50..=100).contains(&frames), "{frames} frames");
+        assert_eq!(frames, 100, "the damaged ones come out, concealed");
     }
     let at = damaged
         .damaged()
@@ -1290,6 +1293,19 @@ fn hevc_damage_is_found_by_the_picture_hash() {
         assert!(early.next_frame().unwrap().is_some());
     }
     assert_eq!(early.damaged(), None, "the first second passes its hashes");
+    // With frame threads, FFmpeg 7.1 puts frames out of order after the failed ones; times still
+    // only go forward.
+    let four = VideoOptions {
+        threads: 4,
+        ..nv12()
+    };
+    let mut threaded = VideoDecoder::open(&path, four).unwrap();
+    let mut last = f64::NEG_INFINITY;
+    while let Some(frame) = threaded.next_frame().unwrap() {
+        assert!(frame.pts > last, "{} after {last}", frame.pts);
+        last = frame.pts;
+    }
+    assert!(threaded.damaged().is_some());
 
     for name in ["video-hevc-10bit.mp4", "video-hevc-444-full-range.mp4"] {
         let mut whole = VideoDecoder::open(&dir.join(name), nv12()).unwrap();
