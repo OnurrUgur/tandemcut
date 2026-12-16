@@ -1260,7 +1260,8 @@ fn damage_is_noted_with_its_time() {
 }
 
 /// HEVC damage is found where the file carries a decoded picture hash (#131): a frame that fails
-/// its hash is noted and left out. HEVC without the hash decodes as before, nothing noted.
+/// its hash is noted, and left out before FFmpeg 7.1. HEVC without the hash decodes as before,
+/// nothing noted.
 #[test]
 fn hevc_damage_is_found_by_the_picture_hash() {
     let Some(dir) = fixtures() else { return };
@@ -1270,10 +1271,14 @@ fn hevc_damage_is_found_by_the_picture_hash() {
     while damaged.next_frame().unwrap().is_some() {
         frames += 1;
     }
-    assert!(
-        (50..100).contains(&frames),
-        "{frames} frames: the damaged ones are left out"
-    );
+    if tandemcut_media::features::hevc_leaves_failed_hash_out() {
+        assert!(
+            (50..100).contains(&frames),
+            "{frames} frames: the damaged ones are left out"
+        );
+    } else {
+        assert_eq!(frames, 100, "FFmpeg 7.1 and later put every frame out");
+    }
     let at = damaged
         .damaged()
         .expect("the frames that fail their hash are noted");

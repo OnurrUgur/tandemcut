@@ -168,6 +168,8 @@ pub struct VideoDecoder {
     position: Option<f64>,
     /// Where the file was last sought to, in seconds.
     sought: f64,
+    /// Presentation time of the last packet sent to the decoder since then.
+    sent_at: Option<f64>,
     /// The pts of the first key packet since then: the keyframe decoding starts from (`i64::MIN`
     /// when it has none). `None` until that packet is read.
     keyframe: Option<i64>,
@@ -221,8 +223,10 @@ impl VideoDecoder {
         // no error, no corrupt flag, nothing logged. The one check it has is the decoded picture
         // hash some encoders write after each frame (x265 `--hash`): with `crccheck` it compares
         // the hash, and with `explode` a frame that fails comes out as an error, so it is noted as
-        // damage and left out, and the frame before it shows. A file without the hash (most
-        // cameras, iPhone too) still decodes as before, its damage unreported.
+        // damage. Before FFmpeg 7.1 the frame is also left out, so the frame before it shows; from
+        // 7.1 the error comes from receiving a frame and the failed one still comes out later,
+        // as FFmpeg concealed it. A file without the hash (most cameras, iPhone too) still
+        // decodes as before, its damage unreported.
         let id = stream.parameters().id();
         let image = crate::probe::is_image(id.name(), input.format().name());
         let strictness = if image {
@@ -265,6 +269,7 @@ impl VideoDecoder {
             last: None,
             position: None,
             sought: 0.0,
+            sent_at: None,
             keyframe: None,
             decoded: None,
             skip_before: None,
@@ -472,6 +477,7 @@ impl VideoDecoder {
         }
         self.ahead = None;
         self.sought = target;
+        self.sent_at = None;
         self.keyframe = None;
         self.decoded = None;
         self.sent_eof = false;
@@ -573,9 +579,13 @@ impl VideoDecoder {
                     return Ok(None);
                 }
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
-                // A frame the software decoder could not make: noted, and decoding goes on.
+                // A frame the software decoder could not make: noted, and decoding goes on. It
+                // was decoded from the packet sent last, or, with frame threads, one of the few
+                // before it (HEVC's failed hash from FFmpeg 7.1 comes this way); never before
+                // the seek target, where a still picture's damage counts.
                 Err(ffmpeg::Error::InvalidData) if !self.on_hardware => {
-                    self.note_damage(self.sought);
+                    let at = self.sent_at.map_or(self.sought, |t| t.max(self.sought));
+                    self.note_damage(at);
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -664,7 +674,12 @@ impl VideoDecoder {
                         ffmpeg::Discard::Default
                     });
                     match decoder.send_packet(&packet) {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => {
+                            if let Some(pts) = pts {
+                                self.sent_at = Some((pts as f64 - self.origin) * self.time_base);
+                            }
+                            return Ok(());
+                        }
                         // A broken packet: skip it, as players do. On VideoToolbox, it falls
                         // back instead: software may still read the packet.
                         Err(ffmpeg::Error::InvalidData) if !hardware => {

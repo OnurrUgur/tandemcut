@@ -26,7 +26,7 @@ Where this file and [v1-plan.md](v1-plan.md) or the README disagree (UI framewor
 | D18 | Text layers | One ASS event per text clip, drawn by libass with the captions; centered, white, 1/20 of the height, 0.3 s fades | Accepted (2026-12-15) |
 | D19 | Fades and cross-fades in the picture | Opacity on a straight line on the frame clock; a transition is one cross-fade over what is below, on both engines | Accepted (2026-12-15) |
 | D20 | Audio timing | Audio follows its timestamps: silence for a gap, the overlap dropped, only where an offset persists, with 3 ms fades | Accepted (2026-12-16) |
-| D21 | Damage in HEVC | Found by the decoded picture hash where a file has one; a frame that fails it is left out | Accepted (2026-12-16) |
+| D21 | Damage in HEVC | Found by the decoded picture hash where a file has one; a frame that fails it is noted | Accepted (2026-12-16) |
 
 ---
 
@@ -261,9 +261,9 @@ Rules:
 
 ## D21. Damage in HEVC sources
 
-**Decision (#131).** The HEVC software decoder opens with `err_detect` set to `crccheck+explode`. Where a file carries a decoded picture hash after each frame (x265 `--hash`), a frame whose picture fails its hash comes out as an error: it is noted as damage, with its time, and left out, so the frame before it shows. A file without the hash decodes exactly as before.
+**Decision (#131).** The HEVC software decoder opens with `err_detect` set to `crccheck+explode`. Where a file carries a decoded picture hash after each frame (x265 `--hash`), a frame whose picture fails its hash comes out as an error: it is noted as damage, with its time. Before FFmpeg 7.1 the frame is also left out, so the frame before it shows. From 7.1 the HEVC decoder hashes a frame after it went into its picture buffer and gives the error when a frame is received, so the failed frame still comes out later, as FFmpeg concealed it; its damage is noted all the same, at the time of the packet sent last (with frame threads, up to three frames after the damaged one). A file without the hash decodes exactly as before.
 
-**Why.** FFmpeg's HEVC decoder conceals damage without any sign: no error, no corrupt or concealed flag, nothing logged, whatever `err_detect` says (checked on FFmpeg 6.1, with 256 bytes overwritten at points from 20% to 90% of a stream; 3 to 25 frames came out different from the whole file). The hash is the one check it makes. `crccheck` alone only logs a failed hash, which the API cannot see; `explode` turns it into an error. Leaving the frame out matches what a refused H.264 packet does.
+**Why.** FFmpeg's HEVC decoder conceals damage without any sign: no error, no corrupt or concealed flag, nothing logged, whatever `err_detect` says (checked on FFmpeg 6.1, with 256 bytes overwritten at points from 20% to 90% of a stream; 3 to 25 frames came out different from the whole file). The hash is the one check it makes. `crccheck` alone only logs a failed hash, which the API cannot see; `explode` turns it into an error. Leaving the frame out, where FFmpeg does, matches what a refused H.264 packet does; dropping it ourselves on 7.1 would mean pairing the error with a frame, which frame threads and reordering make guesswork, and the warning is what tells the person.
 
 **Cost and limits.** Most cameras, and likely iPhone, write no hash, so damage in their HEVC files still goes unreported; the bitstream has no other checksum. VideoToolbox, which renders on a Mac use for HEVC where they can, is not opened with these options and not checked. Hashing a frame costs an MD5 over its picture, only in files that carry the hash.
 
