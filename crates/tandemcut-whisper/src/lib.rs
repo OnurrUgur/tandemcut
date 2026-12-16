@@ -3,3 +3,8 @@
 
 pub mod engine;
 pub mod models;
+
+/// The linked whisper.cpp's version, as it reports itself.
+pub fn version() -> &'static str {
+    whisper_rs::get_whisper_version()
+}

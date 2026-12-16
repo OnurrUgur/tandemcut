@@ -24,7 +24,7 @@ anyhow = "1"
 # Our own libass bindings (D4), generated at build time against the installed headers. Same
 # version and features as ffmpeg-sys-next already uses, so nothing new is built.
 bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "string"] }
 clap_complete = "4"
 # The user cache folder for probe results (#9).
 directories = "6"

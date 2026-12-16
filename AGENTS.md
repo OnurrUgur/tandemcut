@@ -72,4 +72,6 @@ libx265 or OpenH264.
   (also a Claude Code skill: [skills/tandemcut/SKILL.md](skills/tandemcut/SKILL.md))
 - [docs/decisions.md](docs/decisions.md): technical decisions and why (wins over the other docs)
 - [docs/project-format.md](docs/project-format.md): the project file format
+- [docs/cli.md](docs/cli.md): every `tandemcut` command and option, made from `--help`; after
+  changing a command or its help, run `cargo run -q -p tandemcut-cli -- help-markdown > docs/cli.md`
 - [docs/v1-plan.md](docs/v1-plan.md): the 12-week plan and milestones

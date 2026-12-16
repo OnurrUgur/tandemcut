@@ -2211,7 +2211,7 @@ async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
 async fn style_captions_reads_first_and_keeps_the_family() {
     // Without a project to open, it says so, as every edit does, rather than asking for a read
     // that cannot happen.
-    let empty = Scratch::new("style-captions-none");
+    let empty = Scratch::new("style-captions-no-project");
     let client = connect(&empty.0).await;
     for (tool, args) in [
         ("style_captions", json!({"preset": "clean"})),
