@@ -38,7 +38,7 @@ use tandemcut_core::time::format_time;
 use tandemcut_core::transcribe_job::{self, TranscribeJob, TranscribeJobs};
 use tandemcut_core::{
     Actor, ActorFilter, Applied, ApplyError, AssetKind, Change, Conflict, Issue, LoadError, Op,
-    Preset, Project, Selector, Session, history,
+    Preset, Project, Selector, Session, Track, TrackKind, history,
 };
 use tandemcut_media::encode_jpeg;
 use tandemcut_render::{MOST_ON_A_SHEET, contact_sheet, size_for_width, still, video_files};
@@ -430,6 +430,7 @@ impl State {
             "preview_frame" => self.preview_frame(&args),
             "contact_sheet" => self.contact_sheet(&args),
             "add_media" => self.add_media(&args, client),
+            "style_captions" => self.style_captions(&args, client),
             "transcribe" => self.transcribe(&args, client),
             "transcribe_status" => self.transcribe_status(&args),
             "render" | "render_start" => {
@@ -566,6 +567,71 @@ impl State {
         self.apply(ops, base, client)
     }
 
+    /// Sets a subtitle track's style to a caption preset, as one `set_track`: the same style
+    /// `tandemcut subs style` writes, scaled to the output height, keeping the track's font
+    /// (#148).
+    fn style_captions(&mut self, args: &Args, client: Option<&str>) -> Outcome {
+        let base = args.base()?;
+        let presets = tandemcut_core::caption::PRESETS.join(", ");
+        let name = args
+            .string("preset")?
+            .ok_or_else(|| Failure::bad_input(format!("preset is required: one of {presets}")))?;
+        if !tandemcut_core::caption::PRESETS.contains(&name.as_str()) {
+            return Err(Failure::bad_input(format!(
+                "unknown preset {name:?}; use one of {presets}"
+            )));
+        }
+        let wanted = args.string("track")?;
+        let session = self.session(client)?;
+        let path = session.path().to_owned();
+        let project = session
+            .reload()
+            .map_err(|e| apply_failure(e, Some((&path, false))))?;
+        let subtitles: Vec<&Track> = project
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Subtitle)
+            .collect();
+        let track = match (&wanted, subtitles.as_slice()) {
+            (Some(id), _) => *subtitles.iter().find(|t| &t.id == id).ok_or_else(|| {
+                Failure::new("NOT_FOUND", format!("no subtitle track has the ID {id:?}"))
+            })?,
+            (None, [one]) => *one,
+            (None, []) => {
+                return Err(Failure::new(
+                    "NOT_FOUND",
+                    "the project has no subtitle track; add one with add_track",
+                ));
+            }
+            (None, several) => {
+                return Err(Failure::bad_input(format!(
+                    "several subtitle tracks ({}); choose one with track",
+                    several
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        };
+        let font = track.style.as_ref().and_then(|s| s.font.clone());
+        let style = tandemcut_core::caption::preset(&name, &project.settings, font)
+            .expect("checked against PRESETS above");
+        let id = track.id.clone();
+        let mut fields = Map::new();
+        fields.insert(
+            "style".into(),
+            serde_json::to_value(style).expect("a style always serializes"),
+        );
+        let op = Op::SetTrack(tandemcut_core::ops::SetArgs {
+            id: id.clone(),
+            fields,
+        });
+        let mut reply = self.apply(vec![op], base, client)?;
+        reply.text = format!("Styled {id} with the {name} preset. {}", reply.text);
+        Ok(reply)
+    }
+
     fn apply(&mut self, ops: Vec<Op>, base: Option<u64>, client: Option<&str>) -> Outcome {
         // An asset's file is the one way an edit reaches media, and the agent reaches only the
         // media the server lets it (#117).
@@ -635,14 +701,8 @@ impl State {
             )));
         }
         let preset = match args.string("preset")?.as_deref() {
-            None | Some("vertical") => Preset::Vertical,
-            Some("horizontal") => Preset::Horizontal,
-            Some("square") => Preset::Square,
-            Some(other) => {
-                return Err(Failure::bad_input(format!(
-                    "unknown preset {other:?}; use vertical, horizontal or square"
-                )));
-            }
+            None => Preset::Vertical,
+            Some(name) => size_preset(name)?,
         };
         let fps = match args.0.get("fps") {
             None | Some(Value::Null) => 30.0,
@@ -1332,6 +1392,22 @@ impl Args {
 fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>), Failure> {
     let base = Args(args.clone()).base()?;
     args.remove("base");
+    if name == "set_settings"
+        && let Some(preset) = args.remove("preset")
+    {
+        // A size by name, as `new_project` and `tandemcut settings --preset` take it (#149).
+        if args.contains_key("width") || args.contains_key("height") {
+            return Err(Failure::bad_input(
+                "give either preset or width and height, not both",
+            ));
+        }
+        let Value::String(preset) = preset else {
+            return Err(Failure::bad_input("preset must be a string"));
+        };
+        let (width, height) = size_preset(&preset)?.size();
+        args.insert("width".into(), json!(width));
+        args.insert("height".into(), json!(height));
+    }
     if args.contains_key("prune") {
         return Err(Failure::bad_input("prune is not an argument of this tool"));
     }
@@ -1341,6 +1417,16 @@ fn parse_op(name: &str, mut args: Map<String, Value>) -> Result<(Op, Option<u64>
     let op =
         Op::from_parts(name, &value).map_err(|e| Failure::bad_input(format!("{name}: {e}")))?;
     Ok((op, base))
+}
+
+/// The output size preset with this name, or a bad input that lists the names.
+fn size_preset(name: &str) -> Result<Preset, Failure> {
+    Preset::from_name(name).ok_or_else(|| {
+        Failure::bad_input(format!(
+            "unknown preset {name:?}; use {}",
+            Preset::NAMES.join(", ")
+        ))
+    })
 }
 
 /// Checks the number fields of an object of arguments (see [`NUMBER_FIELDS`]) and of the known

@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use tandemcut_core::ops::{
     CAPTION_FIELDS, CLIP_FIELDS, SETTINGS_FIELDS, TEXT_FIELDS, TRACK_FIELDS, TRIM_FIELDS,
 };
-use tandemcut_core::{Asset, Caption, Clip, Marker, Settings, Track};
+use tandemcut_core::{Asset, Caption, Clip, Marker, Preset, Settings, Track};
 use tandemcut_render::MOST_ON_A_SHEET;
 
 use crate::{MAX_PICTURE_WIDTH, MIN_PICTURE_WIDTH};
@@ -296,7 +296,7 @@ pub fn all() -> Vec<Tool> {
                 )
                 .prop(
                     "preset",
-                    json!({"type": "string", "enum": ["vertical", "horizontal", "square"], "description": "vertical 1080x1920 (default), horizontal 1920x1080, square 1080x1080."}),
+                    json!({"type": "string", "enum": Preset::NAMES, "description": "vertical 1080x1920 (default), horizontal 1920x1080, square 1080x1080."}),
                     false,
                 )
                 .prop(
@@ -367,6 +367,26 @@ pub fn all() -> Vec<Tool> {
                 .prop(
                     "id",
                     json!({"type": "string", "description": "The asset ID, with one file. Default: from the file name, such as a_talk."}),
+                    false,
+                )
+                .base(),
+        ),
+        tool(
+            "style_captions",
+            "Give a subtitle track one of the caption looks, sized for the project: clean (white \
+             with a thin outline), bold-highlight (large capitals, the spoken word in yellow; \
+             needs word times) or boxed (white on a dark box). Keeps the track's font; one change. \
+             After a change of size, call it again to rescale. Example: {\"preset\": \
+             \"bold-highlight\"}",
+            Schema::new()
+                .prop(
+                    "preset",
+                    json!({"type": "string", "enum": tandemcut_core::caption::PRESETS}),
+                    true,
+                )
+                .prop(
+                    "track",
+                    json!({"type": "string", "description": "The subtitle track. Default: the only one."}),
                     false,
                 )
                 .base(),
@@ -728,10 +748,18 @@ fn ops() -> Vec<Tool> {
         ),
         tool(
             "set_settings",
-            "Change the output size, frame rate, sample rate or background color. When the size \
-             changes, video and image clips stay on screen and a caption or title line wider than \
-             the frame wraps. A size in pixels stays as set, so check a frame. Example: {\"width\": 1920, \"height\": 1080}",
-            Schema::new().fields::<Settings>(SETTINGS_FIELDS).base(),
+            "Change the output size, frame rate, sample rate or background color. Give the size \
+             as width and height, or by preset. When the size changes, video and image clips stay \
+             on screen and a caption or title line wider than the frame wraps. A size in pixels \
+             stays as set, so check a frame. Example: {\"preset\": \"square\"}",
+            Schema::new()
+                .fields::<Settings>(SETTINGS_FIELDS)
+                .prop(
+                    "preset",
+                    json!({"type": "string", "enum": Preset::NAMES, "description": "The size by name, instead of width and height: vertical 1080x1920, horizontal 1920x1080, square 1080x1080."}),
+                    false,
+                )
+                .base(),
         ),
         tool(
             "add_marker",
