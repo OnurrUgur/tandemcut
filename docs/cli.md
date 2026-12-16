@@ -89,9 +89,11 @@ Arguments:
 
 Options:
 
-- `--json`: Print the problems as a JSON array of {path, code, message} (an empty array when valid).
+- `--json`: Print the problems as a JSON array of {path, code, message} (an empty array when valid). Warnings stay on stderr.
 
 ```text
+Fields that do nothing, such as a title's style.y, are printed as warnings on stderr; they do not make the file invalid.
+
 Examples:
   tandemcut validate
   tandemcut validate my-video.tandem.json --json
@@ -808,7 +810,7 @@ The file's extension picks the format. A .ass file carries the track's style: fo
 
 ### `tandemcut subs style`
 
-Give a subtitle track the look of a preset. The track's font is kept.
+Give a subtitle track the look of a preset. The track's font (asset or family) is kept.
 
 ```text
 tandemcut subs style [OPTIONS] --preset <PRESET>
