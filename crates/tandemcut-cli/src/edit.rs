@@ -592,8 +592,12 @@ fn finish(
     base: u64,
     opts: &EditOpts,
 ) -> Result<ExitCode, Failure> {
+    let mut text_clips = tandemcut_core::ops::text_clip_ids(&plan.ops);
     if opts.dry_run {
         let (applied, next) = session.preview(plan.ops, base).map_err(Failure::apply)?;
+        text_clips.extend(applied.created_ids.iter().cloned());
+        let mut warnings = tandemcut_core::validate(&next);
+        warnings.extend(tandemcut_core::unused_fields(&next, Some(&text_clips)));
         let patch = tandemcut_core::json_patch(project, &next);
         if opts.json {
             print_json(&json!({
@@ -602,7 +606,7 @@ fn finish(
                 "rev": applied.rev,
                 "created_ids": applied.created_ids,
                 "patch": patch,
-                "warnings": tandemcut_core::validate(&next),
+                "warnings": warnings,
             }));
         } else {
             println!(
@@ -616,7 +620,13 @@ fn finish(
     }
 
     let applied = session.apply(plan.ops, base).map_err(Failure::apply)?;
-    let warnings: Vec<Issue> = tandemcut_core::validate(session.project());
+    // Old problems, and fields the text clips just written set but do not use (#150).
+    text_clips.extend(applied.created_ids.iter().cloned());
+    let mut warnings: Vec<Issue> = tandemcut_core::validate(session.project());
+    warnings.extend(tandemcut_core::unused_fields(
+        session.project(),
+        Some(&text_clips),
+    ));
     if opts.json {
         print_json(&json!({
             "ok": true,

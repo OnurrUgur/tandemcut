@@ -1864,3 +1864,77 @@ async fn render_status_reads_the_jobs_record() {
     assert_eq!(data(&no_job)["error"]["code"], "BAD_INPUT");
     client.cancel().await.unwrap();
 }
+
+/// A text clip's style fields that only subtitle tracks use are valid but do nothing: the edit
+/// goes through with a warning, and `validate` lists them as warnings (#150).
+#[tokio::test]
+async fn caption_only_style_fields_on_a_title_warn() {
+    let scratch = Scratch::new("unused-style");
+    let client = connect(&scratch.0).await;
+    ok(&client, "new_project", json!({"name": "film"})).await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_title", "kind": "text"}}),
+    )
+    .await;
+    let added = call(
+        &client,
+        "add_text",
+        json!({"track": "t_title", "clip": {"text": "Hello", "start": 0, "duration": 2,
+            "style": {"size": 96, "y": 0.15}}}),
+    )
+    .await;
+    assert_ne!(added.is_error, Some(true), "{}", text(&added));
+    assert_eq!(
+        text(&added),
+        "Done (rev 2). Created c_1.\nWarning: $.tracks[0].clips[0].style.y: text clip c_1: \
+         style.y is for subtitle tracks and does nothing here; place the title with position"
+    );
+    let warnings = &data(&added)["warnings"];
+    assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{warnings}");
+    assert_eq!(warnings[0]["code"], "UNUSED_FIELD");
+
+    // set_text names each field it sets that does nothing.
+    let set = ok(
+        &client,
+        "set_text",
+        json!({"id": "c_1", "style": {"size": 96, "uppercase": true, "max_chars": 12}}),
+    )
+    .await;
+    let fields: Vec<&str> = set["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "$.tracks[0].clips[0].style.uppercase",
+            "$.tracks[0].clips[0].style.max_chars"
+        ]
+    );
+
+    // An edit that does not touch the title does not repeat them.
+    let other = ok(&client, "set_settings", json!({"background": "#101014"})).await;
+    assert_eq!(other["warnings"], json!([]), "{other}");
+
+    // validate: still valid, with the fields as warnings.
+    let checked = call(&client, "validate", json!({})).await;
+    let checked_text = text(&checked);
+    assert_eq!(data(&checked)["valid"], true, "{checked_text}");
+    assert_eq!(data(&checked)["warnings"].as_array().map(Vec::len), Some(2));
+    assert!(
+        checked_text.starts_with("film.tandem.json is valid.\nWarning: "),
+        "{checked_text}"
+    );
+    assert!(
+        checked_text.contains(
+            "style.max_chars is for subtitle tracks and does nothing here; \
+                               break the lines with \\n"
+        ),
+        "{checked_text}"
+    );
+    client.cancel().await.unwrap();
+}

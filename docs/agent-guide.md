@@ -183,7 +183,9 @@ and `--y` put its center, from 0 (left/top) to 1 (right/bottom). `--fade`
 fades it in, out or both over 0.3 seconds. `--family` names a font installed on the computer,
 `--font` a font asset. Over MCP, `add_text` and `set_text` take `text`, `style`, `position` and
 `animation` as the project file has them; `set_text` replaces a whole `style`, so send the fields
-you keep too. Look at a frame in the middle of the title before you render.
+you keep too. A title is placed by `position`: `style.y`, `box`, `uppercase`, `highlight` and
+`max_chars` are for captions, and the reply warns when a title sets them. Look at a frame in
+the middle of the title before you render.
 
 ## Changing the shape
 

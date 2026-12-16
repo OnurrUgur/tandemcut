@@ -337,7 +337,8 @@ pub fn all() -> Vec<Tool> {
         )),
         read_only(tool(
             "validate",
-            "Check the project file and list its problems, if any. Example: {}",
+            "Check the project file and list its problems, if any, and as warnings the fields that do \
+             nothing, such as a title's style.y. Example: {}",
             Schema::new(),
         )),
         tool(
