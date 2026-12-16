@@ -250,7 +250,7 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub family: Option<String>,
-    /// Font size in pixels at the project's output size.
+    /// Font size in pixels at the project's output size; at most 4 times the output height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f64>,
     /// `#RRGGBB` or `#RRGGBBAA`.
@@ -259,7 +259,7 @@ pub struct Style {
     /// Color of the current word, for word-by-word captions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight: Option<String>,
-    /// Outline width in pixels.
+    /// Outline width in pixels; at most the font size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<f64>,
     /// Subtitle tracks: vertical position of the captions, from 0 (top) to 1 (bottom).
@@ -305,8 +305,9 @@ pub struct Point {
 /// Size and place of a clip. Default: full frame, centered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Transform {
-    /// 1 is full size.
+    /// 1 is full size; above 0 and at most 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 20))]
     pub scale: Option<f64>,
     /// Center of the clip, from 0 (left) to 1 (right).
     #[serde(default, skip_serializing_if = "Option::is_none")]

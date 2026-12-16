@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use crate::model::{Caption, CaptionBox, Extra, Project, Settings, Style, Track, Word};
 
 /// Caption size by default, as a share of the output height: 64 px at 1920.
-const SIZE: f64 = 1.0 / 30.0;
+pub const SIZE: f64 = 1.0 / 30.0;
 /// Where captions sit by default: the center of the caption, from 0 (top) to 1 (bottom).
 const Y: f64 = 0.8;
 

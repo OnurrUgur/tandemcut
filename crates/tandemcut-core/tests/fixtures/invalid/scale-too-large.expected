@@ -1,0 +1,1 @@
+$.tracks[0].clips[0].transform.scale: scale must be at most 20, got 10000

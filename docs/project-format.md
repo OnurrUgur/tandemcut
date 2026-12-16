@@ -188,7 +188,7 @@ Clips on the same track must not overlap, except during a transition (see below)
 | `start`, `duration` | text, image clips | See Time. |
 | `volume` | video, audio | 0 to 2, default 1. |
 | `fade_in`, `fade_out` | video, image, audio | Seconds, default 0. A fade weighs the sound on the equal-power curve and the picture's opacity on a straight line, from 0 at the clip's start and to 0 at its end, at each frame's time, lasting at most the clip; the tracks below, or the background color, show through a fading picture ([D19](decisions.md#d19-fades-and-cross-fades-in-the-picture)). |
-| `transform` | video, image, text | `{ "scale", "x", "y", "rotation" }`, applied after `framing`: `scale` sizes the framed picture about its center (default 1), `rotation` turns it clockwise, in degrees (default 0), and `x` and `y` put its center, from 0 (left/top) to 1 (right/bottom) of the frame (default 0.5). Outside the picture the layer is transparent. Default: full frame, centered. |
+| `transform` | video, image, text | `{ "scale", "x", "y", "rotation" }`, applied after `framing`: `scale` sizes the framed picture about its center (default 1, above 0 and at most 20), `rotation` turns it clockwise, in degrees (default 0), and `x` and `y` put its center, from 0 (left/top) to 1 (right/bottom) of the frame (default 0.5). Outside the picture the layer is transparent. Default: full frame, centered. |
 | `framing` | video, image | When the picture has another shape than the project: `fill` covers the frame and crops the edges (default for video), `fit` shows the whole picture, with bars where the tracks below, or the background color, show through (default for images). `transform` still applies on top, so changing the project's size keeps video and image clips on screen. A caption or title line wider than the frame wraps (see `max_chars` and Text clips), but a size in pixels stays as set: check a frame after the change. |
 | `opacity` | video, image, text | 0 to 1, default 1. An image's own alpha applies too. |
 | `transition_in` | video | `{ "type", "duration" }`, type `fade` in v1. The clip starts `duration` seconds before the previous clip on the same track ends, and the two cross-fade over what they share: the previous clip fades out and this one in, sound and picture, so the tracks below do not show through. `duration` is more than 0 and no longer than either clip, the previous clip starts first, and a clip overlaps no clip but the one right before it. `tandemcut clip set <id> --transition fade:<seconds>` sets it and moves the clip to overlap the previous one by that much; `--transition none` removes it and moves the clip to start where the previous one ends. The `set_clip` operation does not move the clip: send it with `move_clip` in one batch. |
@@ -199,7 +199,7 @@ Clips on the same track must not overlap, except during a transition (see below)
 A text clip is drawn as one line of an ASS script, as captions are (D4), over every video track; text and subtitle tracks are drawn in the order of the track list, so a later one covers an earlier one.
 
 - `text`: lines break where it has a line break (`\n` in JSON), and libass also wraps a line that would be wider than the frame, at a space. A title made for a wide project so stays on screen after a change to a narrow one (#29). It wraps at the width of the frame, not around its `position`, so a title placed off center (say `x` 0.8) can still reach the edge, and a single word wider than the frame is still cut: break lines yourself where you want them, and check a frame. `{` and `}` show as `(` and `)`, and `\` as `⧵`, so no text can change how the clip is drawn.
-- `style`: `font` (a font asset) or `family` (a font installed on the computer, by name; one it does not have falls back to its default font), default Arial; `size` in pixels at the output size, default 1/20 of the output height; `color`, default white; `outline`, the width of a black edge in pixels, default none. `y`, `box`, `uppercase`, `highlight` and `max_chars` are for subtitle tracks and do nothing here: an edit that writes them answers with a warning (`UNUSED_FIELD`), and `validate` lists them as warnings, not problems (#150).
+- `style`: `font` (a font asset) or `family` (a font installed on the computer, by name; one it does not have falls back to its default font), default Arial; `size` in pixels at the output size, default 1/20 of the output height, at most 4 times the output height; `color`, default white; `outline`, the width of a black edge in pixels, default none, at most the size. `y`, `box`, `uppercase`, `highlight` and `max_chars` are for subtitle tracks and do nothing here: an edit that writes them answers with a warning (`UNUSED_FIELD`), and `validate` lists them as warnings, not problems (#150).
 - `position`: the center of the text, from 0 (left/top) to 1 (right/bottom). Without it, `transform.x` and `transform.y` place the text, and the default is the middle of the frame. `transform.scale` scales it and `transform.rotation` turns it clockwise.
 - `animation`: `fade` takes 0.3 seconds, at most half the clip. `opacity` applies to the text and its outline.
 
@@ -212,10 +212,10 @@ A subtitle track's `style` sets how all its captions look (#31). Every field is 
 | Field | Meaning | Default |
 |---|---|---|
 | `font` | ID of a font asset | the renderer's default font |
-| `size` | text size in pixels at the output size | output height ÷ 30 (64 at 1920) |
+| `size` | text size in pixels at the output size, at most 4 times the output height | output height ÷ 30 (64 at 1920) |
 | `color` | text color, `#RRGGBB` or `#RRGGBBAA` | `#FFFFFF` |
 | `highlight` | color of the word being spoken; needs per-word times | none |
-| `outline` | outline width in pixels | 0 |
+| `outline` | outline width in pixels, at most the size | 0 |
 | `y` | center of the caption, from 0 (top) to 1 (bottom) | 0.8 |
 | `box` | a box behind the caption: `color`, and `padding` in pixels (default 0) | none |
 | `uppercase` | show captions in capital letters | `false` |
