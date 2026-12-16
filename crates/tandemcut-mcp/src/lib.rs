@@ -381,6 +381,112 @@ impl Reply {
     }
 }
 
+/// One file an `add_media` call added: its asset, how long it lasts as a clip, and where its
+/// clip went when a track was given (#151).
+struct AddedMedia {
+    asset: String,
+    kind: AssetKind,
+    /// Seconds: the file's own length, or [`adding::IMAGE_SECONDS`] for an image; `None` when
+    /// the probe found none (a font, or a stream of unknown length).
+    length: Option<f64>,
+    /// Where the clip begins and ends on its track.
+    span: Option<(f64, f64)>,
+    clip: Option<String>,
+}
+
+impl AddedMedia {
+    /// The line the reply gives for it, with times as `summary` writes them.
+    fn line(&self) -> String {
+        let image = self.kind == AssetKind::Image;
+        match (&self.clip, self.span, self.length) {
+            (Some(clip), Some((start, end)), _) => {
+                let span = format!(
+                    "{clip} {}–{} {}",
+                    format_time(start),
+                    format_time(end),
+                    self.asset
+                );
+                if image {
+                    format!("{span} (an image, 5 s)")
+                } else {
+                    format!("{span} ({} long)", format_time(end - start))
+                }
+            }
+            _ if image => format!("{} is an image: 5 s as a clip", self.asset),
+            (_, _, Some(length)) => format!("{} {} long", self.asset, format_time(length)),
+            (_, _, None) => format!("{} has no length ({})", self.asset, kind_name(self.kind)),
+        }
+    }
+
+    fn data(&self) -> Value {
+        let mut entry = json!({
+            "asset": self.asset,
+            "kind": self.kind,
+            "length": self.length,
+        });
+        if let (Some(clip), Some((start, end))) = (&self.clip, self.span) {
+            entry["clip"] = json!(clip);
+            entry["start"] = json!(start);
+            entry["end"] = json!(end);
+        }
+        entry
+    }
+}
+
+/// What an add's operations add, file by file: the probe gives the lengths, the plan the places.
+fn added_media(ops: &[Op], probed: &[adding::Probed]) -> Vec<AddedMedia> {
+    let mut added: Vec<AddedMedia> = Vec::new();
+    for op in ops {
+        match op {
+            Op::AddAsset { asset, .. } => {
+                let Some(file) = probed.get(added.len()) else {
+                    continue;
+                };
+                added.push(AddedMedia {
+                    asset: asset
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    kind: file.kind,
+                    length: if file.kind == AssetKind::Image {
+                        Some(adding::IMAGE_SECONDS)
+                    } else {
+                        file.duration.filter(|d| *d > 0.0)
+                    },
+                    span: None,
+                    clip: None,
+                });
+            }
+            Op::AddClip { clip, .. } => {
+                let Some(last) = added.last_mut() else {
+                    continue;
+                };
+                let number = |key: &str| clip.get(key).and_then(Value::as_f64);
+                let start = number("start").unwrap_or(0.0);
+                let length = match (number("duration"), number("in"), number("out")) {
+                    (Some(d), _, _) => d,
+                    (None, i, Some(o)) => o - i.unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                last.span = Some((start, start + length));
+            }
+            _ => {}
+        }
+    }
+    added
+}
+
+/// How an asset kind reads in a sentence.
+fn kind_name(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Video => "a video",
+        AssetKind::Audio => "an audio file",
+        AssetKind::Image => "an image",
+        AssetKind::Font => "a font",
+    }
+}
+
 /// A failed tool call: `error` is `{"code", "message", ...}`; `text` explains it to the model.
 struct Failure {
     text: String,
@@ -915,13 +1021,41 @@ impl State {
         let planned =
             adding::plan(&project, &path, &probed, &request, &taken).map_err(Failure::bad_input)?;
         let assets = planned.assets;
+        let mut added = added_media(&planned.ops, &probed);
         // The reply names the assets and clips created, in order.
-        let reply = self.apply(planned.ops, base, client)?;
+        let mut reply = self.apply(planned.ops, base, client)?;
+        // The created IDs come in the order of the operations: each asset, then its clip.
+        let created: Vec<String> = reply
+            .data
+            .get("created_ids")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut clip_ids = created.iter().filter(|id| !assets.contains(id));
+        for entry in added.iter_mut().filter(|e| e.span.is_some()) {
+            entry.clip = clip_ids.next().cloned();
+        }
+        // The lengths go right after the line that names what was created, before any warning,
+        // so an agent can plan a cut without reading the project again (#151).
+        let lines: Vec<String> = added.iter().map(AddedMedia::line).collect();
+        let (head, rest) = match reply.text.split_once('\n') {
+            Some((head, rest)) => (head.to_owned(), format!("\n{rest}")),
+            None => (reply.text.clone(), String::new()),
+        };
+        reply.text = format!("{head}\n{}{rest}", lines.join("\n"));
         // Videos whose keyframes are far apart get a preview copy in the background, so the
         // picture tools are fast on them (#122).
         let files: Vec<PathBuf> = probed.into_iter().map(|p| p.file).collect();
         self.start_previews(&files);
-        Ok(reply.with("assets", json!(assets)))
+        let added: Vec<Value> = added.iter().map(AddedMedia::data).collect();
+        Ok(reply
+            .with("assets", json!(assets))
+            .with("added", json!(added)))
     }
 
     /// Starts `tandemcut transcribe` in the background as a job, in this connection's session

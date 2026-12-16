@@ -25,9 +25,8 @@ What came back on Linux, on 16 December 2026. Revs are the project's revision af
 | 1 | `new_project {"name": "demo", "preset": "vertical", "fps": 30}` | `Created and opened demo.tandem.json (1080x1920, 30 fps, rev 0).` |
 | | `set_settings {"background": "#101014"}` | `Done (rev 1).` |
 | 2 | `add_track` video `t_main`, audio `t_music` | `Done (rev 2). Created t_main.`, then rev 3 |
-| | `add_media` the three clips onto `t_main` | `Done (rev 9). Created a_demo-clip-1, c_1, a_demo-clip-2, c_2, a_demo-clip-3, c_3.` The clips sit one after another, 0–18, 18–36, 36–54 s. |
-| | `add_media` the music onto `t_music` | `Done (rev 11). Created a_demo-music, c_4.` |
-| | `get_project` | The project, to read the clips' lengths (gap 4). |
+| | `add_media` the three clips onto `t_main` | `Done (rev 9). Created a_demo-clip-1, c_1, a_demo-clip-2, c_2, a_demo-clip-3, c_3.`, then a line a clip: `c_1 0:00.000–0:18.000 a_demo-clip-1 (0:18.000 long)`, 18–36 and 36–54 s for the others. |
+| | `add_media` the music onto `t_music` | `Done (rev 11). Created a_demo-music, c_4.` and the music's place and length. |
 | 3 | `apply_batch`: three `trim_clip` to 15 s each, `move_clip` c_2 to 30 and c_3 to 15, `trim_clip` the music to 45 s | `Done (rev 17).` Moving c_3 to 15 s alone would overlap c_2, so the moves go in one batch. |
 | 4 | `add_track` subtitle `t_subs`, then `style_captions {"track": "t_subs", "preset": "bold-highlight"}` | `Done (rev 18). Created t_subs.`, then rev 19 with size 84, `#FFD400` and 16 characters a line |
 | | `replace_captions` three captions with word times | `Done (rev 20). Created s_1, s_2, s_3.` |
@@ -61,8 +60,9 @@ misread an answer:
 3. **A text clip's `style.y` is ignored without a word** (#150, fixed). The first try put the
    title at `style.y` 0.15; it said `Done` and showed in the middle. A text clip is placed by
    `position`, and the reply now warns about `style.y` and the other caption-only fields.
-4. **`add_media` does not say how long the clips are** (#151). The agent needs a `summary` or
-   `get_project` before it can plan the cut.
+4. **`add_media` does not say how long the clips are** (#151, fixed). The agent needed a
+   `summary` or `get_project` before it could plan the cut. The reply now gives each clip's place
+   and length, and `added` in `structuredContent` the numbers.
 
 Not gaps, but worth knowing for the recording:
 
