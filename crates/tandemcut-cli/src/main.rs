@@ -10,10 +10,12 @@ use tandemcut_core::{Issue, Preset, Project};
 
 mod add;
 mod complete;
+mod doctor;
 mod edit;
 mod frame;
 mod history;
 mod models;
+mod reference;
 mod render;
 mod summary;
 mod transcribe;
@@ -53,12 +55,13 @@ enum Command {
     },
     /// Check a project file. Exits with 0 when it is valid, 1 when it is not.
     #[command(
-        after_help = "Examples:\n  tandemcut validate\n  tandemcut validate my-video.tandem.json --json"
+        after_help = "Fields that do nothing, such as a title's style.y, are printed as warnings on stderr; they do not make the file invalid.\n\nExamples:\n  tandemcut validate\n  tandemcut validate my-video.tandem.json --json"
     )]
     Validate {
         /// The project file. Default: the only *.tandem.json in the current folder.
         file: Option<PathBuf>,
         /// Print the problems as a JSON array of {path, code, message} (an empty array when valid).
+        /// Warnings stay on stderr.
         #[arg(long)]
         json: bool,
     },
@@ -177,6 +180,12 @@ enum Command {
         after_help = "Examples:\n  tandemcut probe media/interview.mp4\n  tandemcut probe media/interview.mp4 --json\n\nResults are cached by path, size and modification time in the user cache folder (TANDEMCUT_CACHE_DIR to choose another)."
     )]
     Probe(add::ProbeArgs),
+    /// Check what this machine can do: FFmpeg and its codecs, libass, whisper.cpp, the speech
+    /// models and the cache folder. Downloads and writes nothing.
+    #[command(
+        after_help = "Examples:\n  tandemcut doctor\n  tandemcut doctor --json\n\nOne line per check: ok, warn or fail, and what to do. Exits with 1 when a check fails; a warning does not. In a bug report, paste the output of tandemcut doctor --json. It hashes each downloaded model, so it reads those files whole."
+    )]
+    Doctor(doctor::DoctorArgs),
     /// List or download the speech models transcribe uses. Changes no project.
     #[command(
         after_help = "Examples:\n  tandemcut models list\n  tandemcut models download small\n\nModels go in the user cache folder (TANDEMCUT_CACHE_DIR to choose another), never in a project, and are kept only when their SHA-256 matches the pinned one. Downloads use the curl command."
@@ -212,6 +221,9 @@ enum Command {
         /// The video files.
         files: Vec<PathBuf>,
     },
+    /// Print the whole command line as Markdown: the page docs/cli.md holds (#127).
+    #[command(hide = true)]
+    HelpMarkdown,
     /// Apply a list of operations from a JSON file as one change (one undo step).
     #[command(
         after_help = "Example (ops.json holds [{\"op\": \"trim_clip\", \"args\": {\"id\": \"c_3\", \"out\": 9.4}}, {\"op\": \"remove_clip\", \"args\": {\"id\": \"c_4\"}}]):\n  tandemcut apply ops.json --base 12 --json\n\nThe file holds one operation, a list, or {\"ops\": [...]}; - reads standard input. Operations and their arguments: docs/project-format.md."
@@ -284,6 +296,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
         Command::Probe(args) => Ok(add::probe(args)),
         Command::Models { cmd } => models::run(cmd),
+        Command::Doctor(args) => Ok(doctor::doctor(args)),
         Command::Add { cmd, opts } => Ok(edit_run(Edit::Add(cmd), &opts)),
         Command::Transcribe { cmd, opts } => Ok(edit_run(Edit::Transcribe(cmd), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
@@ -297,6 +310,10 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Undo(args) => Ok(history::undo(args, here)),
         Command::Redo(args) => Ok(history::redo(args, here)),
         Command::PreviewCopy { files } => Ok(preview_copy(&files)),
+        Command::HelpMarkdown => {
+            print!("{}", reference::markdown(Cli::command()));
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

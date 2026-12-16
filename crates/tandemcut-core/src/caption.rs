@@ -29,13 +29,19 @@ pub fn default_max_chars(settings: &Settings) -> usize {
 pub const PRESETS: [&str; 3] = ["clean", "bold-highlight", "boxed"];
 
 /// The style a preset gives a track of a project with this output size. The font stays as it
-/// was, so a chosen font survives a change of preset.
-pub fn preset(name: &str, settings: &Settings, font: Option<String>) -> Option<Style> {
+/// was, the font asset and the installed family both, so a chosen font survives a change of
+/// preset (#157).
+pub fn preset(
+    name: &str,
+    settings: &Settings,
+    font: Option<String>,
+    family: Option<String>,
+) -> Option<Style> {
     let h = f64::from(settings.height);
     let px = |at_1920: f64| (at_1920 * h / 1920.0).round();
     let base = Style {
         font,
-        family: None,
+        family,
         size: Some(px(64.0)),
         color: Some("#FFFFFF".to_owned()),
         highlight: None,

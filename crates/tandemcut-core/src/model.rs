@@ -384,7 +384,8 @@ pub struct Marker {
     pub extra: Extra,
 }
 
-/// Output size presets for `tandemcut new`.
+/// Output size presets by name, for `tandemcut new` and `tandemcut settings --preset`, and the
+/// `preset` of MCP's `new_project` and `set_settings`, alone or in `apply_batch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     /// 1080×1920, 9:16.

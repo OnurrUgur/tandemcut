@@ -174,7 +174,8 @@ fn kind_name(kind: AssetKind) -> &'static str {
     }
 }
 
-fn article(kind: AssetKind) -> &'static str {
+/// How an asset kind reads in a sentence: "a video", "audio", "an image", "a font".
+pub fn article(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::Audio => "audio",
         AssetKind::Image => "an image",

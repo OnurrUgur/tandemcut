@@ -138,7 +138,7 @@ impl std::error::Error for ModelFailure {}
 fn model_failure(e: models::Error, downloading: bool, name: &str) -> anyhow::Error {
     match e {
         models::Error::HashMismatch { .. } if !downloading => ModelFailure {
-            exit: 2,
+            exit: crate::edit::EXIT_VALIDATION,
             code: "MODEL_CHANGED",
             message: format!(
                 "{e}: the downloaded file changed; fetch it again with \

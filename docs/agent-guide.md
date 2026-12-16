@@ -189,20 +189,21 @@ the middle of the title before you render.
 
 Captions have three looks, `clean`, `bold-highlight` and `boxed`: `tandemcut subs style --preset
 bold-highlight`, or over MCP `style_captions {"preset": "bold-highlight"}`, sizes one for the
-output and keeps the track's font. `bold-highlight` colors the spoken word, so it needs
-captions with word times. After a change of size, set the look again.
+output and keeps the track's font, a font asset or an installed family. `style_captions` is a
+change of its own, not an `apply_batch` operation. `bold-highlight` colors the spoken word, so it
+needs captions with word times. After a change of size, set the look again.
 
 ## Changing the shape
 
 `tandemcut settings --preset vertical` (or `horizontal`, `square`; over MCP `set_settings
 {"preset": "square"}`, or `width` and `height`) changes the output size. Video and image
 clips stay on screen by their `framing`: video fills the frame and crops the edges, images fit
-inside it. A caption or title
-line wider than the new frame wraps into lines of even length, and one that fits stays as it is;
-a track's `max_chars` still breaks its captions at that many characters. Default sizes
-follow the output height, but a size you set in pixels (`text add --size`, `subs style --preset`,
-`style_captions`) stays as it is, so a style made for vertical looks bigger in horizontal: set it
-again after the change, and look at a frame with captions and titles before you render.
+inside it. A caption or title line wider than the new frame wraps into lines of even length,
+and one that fits stays as it is; a track's `max_chars` still breaks its captions at that many
+characters. Default sizes follow the output height, but a size you set in pixels
+(`text add --size`, `subs style --preset`, `style_captions`) stays as it is, so a style made for
+vertical looks bigger in horizontal: set it again after the change, and look at a frame with
+captions and titles before you render.
 
 ## Rules
 
