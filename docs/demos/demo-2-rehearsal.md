@@ -66,4 +66,10 @@ Not gaps, but worth knowing for the recording:
 
 - `add_media` and `apply_batch` move the rev by one per operation (rev 3 to 9 for three files),
   while each is one change and one undo step. `undo` takes the whole call back.
-- The render step has run only in CI's macOS job; the recording should be timed on the Mac.
+- The 1080p render takes about 8 s on an M1 Pro, and the whole test about 17 s.
+- Over MCP, `transcribe` downloads about 190 MB of models on its first call. Download them before
+  the recording, and rehearse the `transcribe_status` loop; this test uses fixed captions instead.
+- Picking the best parts from the transcript is not rehearsed: the cut uses fixed in and out points.
+- #33's "Undo the title." can read as a request to the agent (MCP `undo`); here the person undoes
+  it from the CLI. There is no undo by clip, so the person needs `tandemcut log` to find the
+  change's number (#21 here).

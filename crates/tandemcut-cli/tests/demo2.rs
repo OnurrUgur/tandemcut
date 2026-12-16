@@ -11,9 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -21,10 +19,10 @@ use serde_json::{Value, json};
 fn fixtures() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        if !has_ffmpeg() {
+        if !has("ffmpeg") || !has("ffprobe") {
             eprintln!(
-                "skipped: the ffmpeg command is not installed, so the test media cannot be made \
-                 (macOS: brew install ffmpeg)"
+                "skipped: the ffmpeg or ffprobe command is not installed, so the test media \
+                 cannot be made or measured (macOS: brew install ffmpeg)"
             );
             return None;
         }
@@ -41,8 +39,8 @@ fn fixtures() -> Option<&'static Path> {
     .as_deref()
 }
 
-fn has_ffmpeg() -> bool {
-    Command::new("ffmpeg")
+fn has(command: &str) -> bool {
+    Command::new(command)
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -87,20 +85,35 @@ impl Scratch {
 }
 
 impl Drop for Scratch {
-    /// Asks a render the test started to stop, so that nothing goes on writing in a folder that
-    /// is gone, even after a failed step.
+    /// Asks a render the test started to stop, and waits for it a little, so that nothing goes
+    /// on writing in a folder that is gone, even after a failed step.
     fn drop(&mut self) {
         let jobs = self.0.join(".demo.tandem.jobs");
-        if let Ok(entries) = std::fs::read_dir(&jobs) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if let Some(id) = name.strip_suffix(".json")
-                    && !id.ends_with(".project")
-                {
-                    let _ = std::fs::write(jobs.join(format!("{id}.cancel")), b"");
-                }
+        let records = || -> Vec<(String, Value)> {
+            std::fs::read_dir(&jobs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let id = name.strip_suffix(".json")?;
+                    if id.ends_with(".project") {
+                        return None;
+                    }
+                    let job = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?);
+                    Some((id.to_owned(), job.ok()?))
+                })
+                .collect()
+        };
+        let running = |job: &Value| matches!(job["state"].as_str(), Some("queued" | "running"));
+        for (id, job) in records() {
+            if running(&job) {
+                let _ = std::fs::write(jobs.join(format!("{id}.cancel")), b"");
             }
-            std::thread::sleep(Duration::from_millis(500));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while records().iter().any(|(_, job)| running(job)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
         }
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -249,14 +262,19 @@ fn difference(a: &[u8], b: &[u8], w: usize, rows: std::ops::Range<usize>) -> f64
     sum as f64 / a.len() as f64
 }
 
-/// The three clips' IDs on track `t_main`, in timeline order, with their (start, end).
-fn clips(project: &Value, track: &str) -> Vec<(String, f64, f64)> {
-    let track = project["tracks"]
+/// A track of the project, by its ID.
+fn track<'a>(project: &'a Value, id: &str) -> &'a Value {
+    project["tracks"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["id"] == track)
-        .unwrap_or_else(|| panic!("no track {track}"));
+        .find(|t| t["id"] == id)
+        .unwrap_or_else(|| panic!("no track {id}"))
+}
+
+/// The clips' IDs on a track, in timeline order, with their (start, end).
+fn clips(project: &Value, track_id: &str) -> Vec<(String, f64, f64)> {
+    let track = track(project, track_id);
     let mut clips: Vec<(String, f64, f64)> = track["clips"]
         .as_array()
         .unwrap()
@@ -378,6 +396,11 @@ fn demo_2_plays_end_to_end_over_mcp() {
         "replace_captions",
         json!({"track": "t_subs", "captions": captions}),
     );
+    let project = project_of(&mut mcp);
+    let subs = track(&project, "t_subs");
+    assert_eq!(subs["captions"].as_array().unwrap().len(), 3, "{subs}");
+    assert_eq!(subs["style"]["highlight"], "#FFD400", "{subs}");
+    assert_eq!(subs["style"]["max_chars"], 16, "{subs}");
 
     // 5. The title, on a text track above the clips.
     mcp.ok(
@@ -398,8 +421,15 @@ fn demo_2_plays_end_to_end_over_mcp() {
         json!({"id": music, "volume": 0.2, "fade_out": 3.0}),
     );
 
+    let project = project_of(&mut mcp);
+    let music_clip = &track(&project, "t_music")["clips"][0];
+    assert_eq!(music_clip["volume"], 0.2, "{music_clip}");
+    assert_eq!(music_clip["fade_out"], 3.0, "{music_clip}");
+    assert_eq!(clips(&project, "t_music")[0].2, 45.0, "{music_clip}");
+
     let summary = text(&mcp.ok("summary", json!({})));
-    assert!(summary.contains("0:45"), "{summary}");
+    assert!(summary.contains("0:45.000 long"), "{summary}");
+    assert!(summary.contains("t_subs subtitle: 3 captions"), "{summary}");
     assert!(summary.contains("One day, three places"), "{summary}");
 
     // 7. Looking at the edit.
@@ -474,13 +504,16 @@ fn demo_2_plays_end_to_end_over_mcp() {
     // 9. The person undoes the title from the CLI; the agent sees it gone.
     let undone = p.person(&["undo", "--rev", &title_rev.to_string()]);
     assert!(
-        undone.contains("c_title") || undone.contains("Undid"),
+        undone.contains(&format!("Undid #{title_rev}: removed clip c_title")),
         "{undone}"
     );
     let summary = text(&mcp.ok("summary", json!({})));
     assert!(!summary.contains("One day, three places"), "{summary}");
     let history = text(&mcp.ok("history", json!({"last": 3})));
-    assert!(history.contains("cli"), "{history}");
+    assert!(
+        history.contains(&format!("cli undid #{title_rev}")),
+        "{history}"
+    );
     p.person(&[
         "frame",
         "--at",
@@ -492,7 +525,8 @@ fn demo_2_plays_end_to_end_over_mcp() {
     ]);
 
     // The title shows in the frame where it was, and is gone after the undo: the top fifth of the
-    // picture changes, the bottom half (the clip, no captions at 1 s) does not.
+    // picture changes, the bottom half (the clip, and the first caption, the same in both) does
+    // not.
     let (w, h) = (270, 480);
     let with = gray(&p.0.join("with-title.jpg"), None, w, h);
     let without = gray(&p.0.join("without-title.jpg"), None, w, h);
