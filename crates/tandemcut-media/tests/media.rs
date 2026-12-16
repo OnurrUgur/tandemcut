@@ -37,41 +37,43 @@ fn linked_ffmpeg_is_lgpl() {
 #[test]
 fn the_codecs_tandemcut_uses_are_linked() {
     tandemcut_media::init().unwrap();
-    let decoders = [
-        "h264",
-        "hevc",
-        "prores",
-        "vp9",
-        "png",
-        "mjpeg",
-        "aac",
-        "mp3float",
-        "flac",
-        "vorbis",
-        "opus",
-        "pcm_s16le",
-        "pcm_s24le",
-        "pcm_f32le",
-    ];
-    let encoders = [
-        "h264_videotoolbox",
-        "hevc_videotoolbox",
-        "aac",
-        "png",
-        "mjpeg",
-    ];
-    let missing: Vec<String> = decoders
+    use tandemcut_media::features::{DECODERS, ENCODERS, MUXERS};
+    let missing: Vec<String> = DECODERS
         .iter()
         .filter(|name| ffmpeg::decoder::find_by_name(name).is_none())
         .map(|name| format!("decoder {name}"))
         .chain(
-            encoders
+            ENCODERS
                 .iter()
                 .filter(|name| ffmpeg::encoder::find_by_name(name).is_none())
                 .map(|name| format!("encoder {name}")),
         )
+        .chain(
+            MUXERS
+                .iter()
+                .filter(|name| !tandemcut_media::features::has_muxer(name))
+                .map(|name| format!("muxer {name}")),
+        )
         .collect();
     assert!(missing.is_empty(), "not in the linked FFmpeg: {missing:?}");
+}
+
+/// The lookups `tandemcut doctor` uses answer by name, and no for a name FFmpeg lacks.
+#[test]
+fn features_are_looked_up_by_name() {
+    use tandemcut_media::features;
+    tandemcut_media::init().unwrap();
+    assert!(features::has_muxer("mp4"));
+    assert!(!features::has_muxer("no-such-muxer"));
+    assert!(!features::has_muxer("mp\0"));
+    assert!(features::has_decoder("png"));
+    assert!(!features::has_decoder("no-such-decoder"));
+    assert!(!features::has_encoder("no-such-encoder"));
+    let (major, minor, _) = features::avformat_version();
+    assert_eq!(
+        features::reads_heic_grids(),
+        (major, minor) >= features::HEIC_GRIDS_SINCE
+    );
 }
 
 #[test]

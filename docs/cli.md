@@ -46,6 +46,7 @@ Every command also takes `-h` or `--help`; `tandemcut --version` prints the vers
   - [`tandemcut subs style`](#tandemcut-subs-style)
 - [`tandemcut settings`](#tandemcut-settings)
 - [`tandemcut probe`](#tandemcut-probe)
+- [`tandemcut doctor`](#tandemcut-doctor)
 - [`tandemcut models`](#tandemcut-models)
   - [`tandemcut models list`](#tandemcut-models-list)
   - [`tandemcut models download`](#tandemcut-models-download)
@@ -883,6 +884,26 @@ Examples:
   tandemcut probe media/interview.mp4 --json
 
 Results are cached by path, size and modification time in the user cache folder (TANDEMCUT_CACHE_DIR to choose another).
+```
+
+## `tandemcut doctor`
+
+Check what this machine can do: FFmpeg and its codecs, libass, whisper.cpp, the speech models and the cache folder. Downloads and writes nothing.
+
+```text
+tandemcut doctor [OPTIONS]
+```
+
+Options:
+
+- `--json`: Print every check as one JSON object: {"ok", "checks": [{"name", "status", "detail", "fix", "data"}]}. Paths under your home folder start with ~.
+
+```text
+Examples:
+  tandemcut doctor
+  tandemcut doctor --json
+
+One line per check: ok, warn or fail, and what to do. Exits with 1 when a check fails; a warning does not. In a bug report, paste the output of tandemcut doctor --json. It hashes each downloaded model, so it reads those files whole.
 ```
 
 ## `tandemcut models`

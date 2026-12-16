@@ -10,6 +10,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use tandemcut_core::{Issue, Preset, Project};
 
 mod add;
+mod doctor;
 mod edit;
 mod frame;
 mod history;
@@ -171,6 +172,12 @@ enum Command {
         after_help = "Examples:\n  tandemcut probe media/interview.mp4\n  tandemcut probe media/interview.mp4 --json\n\nResults are cached by path, size and modification time in the user cache folder (TANDEMCUT_CACHE_DIR to choose another)."
     )]
     Probe(add::ProbeArgs),
+    /// Check what this machine can do: FFmpeg and its codecs, libass, whisper.cpp, the speech
+    /// models and the cache folder. Downloads and writes nothing.
+    #[command(
+        after_help = "Examples:\n  tandemcut doctor\n  tandemcut doctor --json\n\nOne line per check: ok, warn or fail, and what to do. Exits with 1 when a check fails; a warning does not. In a bug report, paste the output of tandemcut doctor --json. It hashes each downloaded model, so it reads those files whole."
+    )]
+    Doctor(doctor::DoctorArgs),
     /// List or download the speech models transcribe uses. Changes no project.
     #[command(
         after_help = "Examples:\n  tandemcut models list\n  tandemcut models download small\n\nModels go in the user cache folder (TANDEMCUT_CACHE_DIR to choose another), never in a project, and are kept only when their SHA-256 matches the pinned one. Downloads use the curl command."
@@ -273,6 +280,7 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Apply { file, opts } => Ok(edit_run(Edit::Apply(file), &opts)),
         Command::Probe(args) => Ok(add::probe(args)),
         Command::Models { cmd } => models::run(cmd),
+        Command::Doctor(args) => Ok(doctor::doctor(args)),
         Command::Add { cmd, opts } => Ok(edit_run(Edit::Add(cmd), &opts)),
         Command::Transcribe { cmd, opts } => Ok(edit_run(Edit::Transcribe(cmd), &opts)),
         Command::Summary(args) => Ok(summary::summary(args, here)),
