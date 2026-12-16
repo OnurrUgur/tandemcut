@@ -192,8 +192,9 @@ you keep too. Look at a frame in the middle of the title before you render.
 
 Captions have three looks, `clean`, `bold-highlight` and `boxed`: `tandemcut subs style --preset
 bold-highlight`, or over MCP `style_captions {"preset": "bold-highlight"}`, sizes one for the
-output and keeps the track's font. `bold-highlight` colors the spoken word, so it needs
-captions with word times. After a change of size, set the look again.
+output and keeps the track's font, a font asset or an installed family. `style_captions` is a
+change of its own, not an `apply_batch` operation. `bold-highlight` colors the spoken word, so it
+needs captions with word times. After a change of size, set the look again.
 
 ## Changing the shape
 

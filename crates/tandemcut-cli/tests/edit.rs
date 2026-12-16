@@ -1284,3 +1284,31 @@ fn a_transition_moves_the_clip_to_overlap_the_one_before_it() {
     );
     assert!(refused("c_2", "wipe:1").contains("use fade:SECONDS, for example fade:0.5, or none"));
 }
+
+/// `subs style` keeps a font installed on the computer, by family, as it keeps a font asset
+/// (#157).
+#[test]
+fn a_caption_preset_keeps_the_font_family() {
+    let dir = Scratch::project("subs-family");
+    std::fs::write(
+        dir.0.join("in.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nHi\n\n",
+    )
+    .unwrap();
+    ok(&dir.0, &["subs", "import", "in.srt"]);
+    std::fs::write(
+        dir.0.join("family.json"),
+        r#"{"op": "set_track", "args": {"id": "t_subs", "style": {"family": "Helvetica"}}}"#,
+    )
+    .unwrap();
+    ok(&dir.0, &["apply", "family.json"]);
+    ok(&dir.0, &["subs", "style", "--preset", "clean"]);
+    let project: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("film.tandem.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["tracks"][1]["style"],
+        json!({"family": "Helvetica", "size": 36, "color": "#FFFFFF", "outline": 2,
+               "y": 0.8, "max_chars": 32})
+    );
+}

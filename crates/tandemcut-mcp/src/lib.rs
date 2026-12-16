@@ -582,6 +582,10 @@ impl State {
             )));
         }
         let wanted = args.string("track")?;
+        // Before the tracks are looked at, as for every edit: a fresh connection reads first.
+        if base.or(self.seen_rev).is_none() {
+            return Err(Failure::new("READ_FIRST", READ_FIRST));
+        }
         let session = self.session(client)?;
         let path = session.path().to_owned();
         let project = session
@@ -614,8 +618,10 @@ impl State {
                 )));
             }
         };
-        let font = track.style.as_ref().and_then(|s| s.font.clone());
-        let style = tandemcut_core::caption::preset(&name, &project.settings, font)
+        let kept = track.style.as_ref();
+        let font = kept.and_then(|s| s.font.clone());
+        let family = kept.and_then(|s| s.family.clone());
+        let style = tandemcut_core::caption::preset(&name, &project.settings, font, family)
             .expect("checked against PRESETS above");
         let id = track.id.clone();
         let mut fields = Map::new();
@@ -628,7 +634,10 @@ impl State {
             fields,
         });
         let mut reply = self.apply(vec![op], base, client)?;
-        reply.text = format!("Styled {id} with the {name} preset. {}", reply.text);
+        // A track already in the preset's style: the reply says only that nothing changed.
+        if reply.data.get("changed") == Some(&json!(true)) {
+            reply.text = format!("Styled {id} with the {name} preset. {}", reply.text);
+        }
         Ok(reply)
     }
 

@@ -137,8 +137,9 @@ fn preset_project(preset: &str, caption: serde_json::Value) -> serde_json::Value
     let settings =
         json!({"width": PORTRAIT.w, "height": PORTRAIT.h, "fps": 30, "sample_rate": 48000});
     let parsed: tandemcut_core::Settings = serde_json::from_value(settings.clone()).unwrap();
-    let mut style = tandemcut_core::caption::preset(preset, &parsed, Some("a_font".to_owned()))
-        .unwrap_or_else(|| panic!("no preset {preset}"));
+    let mut style =
+        tandemcut_core::caption::preset(preset, &parsed, Some("a_font".to_owned()), None)
+            .unwrap_or_else(|| panic!("no preset {preset}"));
     if style.highlight.is_some() {
         style.highlight = Some(GREY.to_owned());
     }

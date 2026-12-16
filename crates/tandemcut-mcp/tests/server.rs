@@ -1916,7 +1916,8 @@ async fn style_captions_gives_a_track_a_preset_sized_for_the_project() {
         );
         // The same style `tandemcut subs style` writes: sized for 1080 px high, font kept.
         let expected =
-            tandemcut_core::caption::preset(preset, &settings, Some("a_font".to_owned())).unwrap();
+            tandemcut_core::caption::preset(preset, &settings, Some("a_font".to_owned()), None)
+                .unwrap();
         let written: tandemcut_core::Style =
             serde_json::from_value(track_style(&scratch.0, "t_subs")).unwrap();
         assert_eq!(written, expected, "{preset}");
@@ -1996,4 +1997,70 @@ async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
         "{}",
         text(&result)
     );
+}
+
+/// Like every edit, `style_captions` answers `READ_FIRST` on a connection that has not read the
+/// project, whatever its tracks are; it keeps an installed font family as well as a font asset,
+/// and a call that changes nothing says only that (#157).
+#[tokio::test]
+async fn style_captions_reads_first_and_keeps_the_family() {
+    let scratch = Scratch::new("style-captions-family");
+    let path = scratch.path("film.tandem.json");
+    let project = tandemcut_core::Project::new(tandemcut_core::Preset::Horizontal, 30.0);
+    tandemcut_core::write_new_file(&path, &project).unwrap();
+    let client = connect(&scratch.0).await;
+    // No subtitle track yet, then two, then a track that does not exist: the read comes first.
+    let blind = call(&client, "style_captions", json!({"preset": "clean"})).await;
+    assert_eq!(
+        data(&blind)["error"]["code"],
+        "READ_FIRST",
+        "{}",
+        text(&blind)
+    );
+    for id in ["t_en", "t_de"] {
+        person(
+            &scratch,
+            "add_track",
+            json!({"track": {"id": id, "kind": "subtitle",
+                "style": {"family": "Helvetica", "size": 30}}}),
+        );
+    }
+    let before = std::fs::read_to_string(&path).unwrap();
+    for args in [
+        json!({"preset": "clean"}),
+        json!({"preset": "clean", "track": "t_9"}),
+    ] {
+        let blind = call(&client, "style_captions", args.clone()).await;
+        assert_eq!(data(&blind)["error"]["code"], "READ_FIRST", "{args}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    ok(&client, "summary", json!({})).await;
+    let styled = call(
+        &client,
+        "style_captions",
+        json!({"preset": "boxed", "track": "t_en"}),
+    )
+    .await;
+    assert!(
+        text(&styled).starts_with("Styled t_en with the boxed preset. Done (rev"),
+        "{}",
+        text(&styled)
+    );
+    let style = track_style(&scratch.0, "t_en");
+    assert_eq!(style["family"], "Helvetica", "{style}");
+    assert_eq!(style["size"], 36, "{style}");
+    let again = call(
+        &client,
+        "style_captions",
+        json!({"preset": "boxed", "track": "t_en"}),
+    )
+    .await;
+    assert_ne!(again.is_error, Some(true), "{}", text(&again));
+    assert!(
+        text(&again).starts_with("Nothing changed"),
+        "{}",
+        text(&again)
+    );
+    client.cancel().await.unwrap();
 }
