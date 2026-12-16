@@ -653,6 +653,7 @@ impl State {
             .or(seen)
             .ok_or_else(|| Failure::new("READ_FIRST", READ_FIRST))?;
         let path = session.path().to_owned();
+        let mut text_clips = tandemcut_core::ops::text_clip_ids(&ops);
         let Applied {
             rev,
             created_ids,
@@ -660,7 +661,13 @@ impl State {
         } = session
             .apply(ops, base)
             .map_err(|e| apply_failure(e, Some((&path, false))))?;
-        let warnings = tandemcut_core::validate(session.project());
+        // Old problems, and fields the text clips just written set but do not use (#150).
+        text_clips.extend(created_ids.iter().cloned());
+        let mut warnings = tandemcut_core::validate(session.project());
+        warnings.extend(tandemcut_core::unused_fields(
+            session.project(),
+            Some(&text_clips),
+        ));
         self.advance_seen(base, rev);
         let mut text = if changed == 0 {
             format!("Nothing changed: it is already that way, so nothing was logged (rev {rev}).")
@@ -818,26 +825,34 @@ impl State {
     fn validate(&mut self) -> Outcome {
         let path = self.path()?;
         let file = file_name(&path);
-        let issues: Vec<Issue> = match tandemcut_core::read_file(&path) {
-            Ok(project) => tandemcut_core::validate(&project),
+        let (issues, warnings): (Vec<Issue>, Vec<Issue>) = match tandemcut_core::read_file(&path) {
+            Ok(project) => (
+                tandemcut_core::validate(&project),
+                tandemcut_core::unused_fields(&project, None),
+            ),
             Err(LoadError::Io { source, .. }) => {
                 return Err(Failure::new(
                     "ERROR",
                     format!("cannot read {file}: {source}"),
                 ));
             }
-            Err(e) => vec![e.to_issue()],
+            Err(e) => (vec![e.to_issue()], Vec::new()),
         };
-        let text = if issues.is_empty() {
+        let mut text = if issues.is_empty() {
             format!("{file} is valid.")
         } else {
             let mut lines: Vec<String> = issues.iter().map(ToString::to_string).collect();
             lines.push(format!("{file} has {} problem(s).", issues.len()));
             lines.join("\n")
         };
+        // Fields that do nothing do not make the file invalid (#150).
+        for w in &warnings {
+            text.push_str(&format!("\nWarning: {w}"));
+        }
         Ok(Reply::new(text)
             .with("valid", json!(issues.is_empty()))
-            .with("issues", json!(issues)))
+            .with("issues", json!(issues))
+            .with("warnings", json!(warnings)))
     }
 
     /// Probes the files and adds them as assets, and as clips one after another when a track is
