@@ -55,8 +55,9 @@ misread an answer:
 
 1. **No caption preset over MCP** (#148, fixed). The agent had to write `bold-highlight`'s sizes
    by hand, and they depend on the project's height. `style_captions` now names the preset.
-2. **`set_settings` takes no preset name** (#149). `new_project` and `tandemcut settings` do.
-   Demo 2 starts vertical, so the run does not need it; a "make it square" would.
+2. **`set_settings` takes no preset name** (#149, fixed). `new_project` and `tandemcut settings`
+   did; now `set_settings {"preset": "square"}` does too. Demo 2 starts vertical, so the run
+   does not need it; a "make it square" would.
 3. **A text clip's `style.y` is ignored without a word** (#150). The first try put the title at
    `style.y` 0.15; it said `Done` and showed in the middle. A text clip is placed by `position`.
 4. **`add_media` does not say how long the clips are** (#151). The agent needs a `summary` or
