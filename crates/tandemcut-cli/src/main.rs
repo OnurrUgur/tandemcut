@@ -277,7 +277,7 @@ fn run(command: Command) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Completions { shell } => {
-            print!("{}", complete::script(shell, &mut Cli::command()));
+            print!("{}", complete::script(shell, &Cli::command()));
             Ok(ExitCode::SUCCESS)
         }
         Command::CompleteIds { words } => {

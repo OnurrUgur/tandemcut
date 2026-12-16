@@ -228,7 +228,7 @@ pub struct TextLook {
     #[arg(long)]
     pub outline: Option<f64>,
     /// A font asset's ID.
-    #[arg(long, conflicts_with = "family")]
+    #[arg(long, conflicts_with = "family", value_name = "ASSET")]
     pub font: Option<String>,
     /// A font installed on the computer, by family name, such as Helvetica.
     #[arg(long)]

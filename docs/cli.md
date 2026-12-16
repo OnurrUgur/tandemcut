@@ -554,7 +554,7 @@ Options:
 - `--size <SIZE>`: Font size in pixels at the output size.
 - `--color <COLOR>`: Text color, #RRGGBB or #RRGGBBAA.
 - `--outline <OUTLINE>`: Width of a black outline in pixels; 0 for none.
-- `--font <FONT>`: A font asset's ID.
+- `--font <ASSET>`: A font asset's ID.
 - `--family <FAMILY>`: A font installed on the computer, by family name, such as Helvetica.
 - `--x <X>`: Center of the text across the frame, from 0 (left) to 1 (right). Default 0.5.
 - `--y <Y>`: Center of the text down the frame, from 0 (top) to 1 (bottom). Default 0.5.
@@ -591,7 +591,7 @@ Options:
 - `--size <SIZE>`: Font size in pixels at the output size.
 - `--color <COLOR>`: Text color, #RRGGBB or #RRGGBBAA.
 - `--outline <OUTLINE>`: Width of a black outline in pixels; 0 for none.
-- `--font <FONT>`: A font asset's ID.
+- `--font <ASSET>`: A font asset's ID.
 - `--family <FAMILY>`: A font installed on the computer, by family name, such as Helvetica.
 - `--x <X>`: Center of the text across the frame, from 0 (left) to 1 (right). Default 0.5.
 - `--y <Y>`: Center of the text down the frame, from 0 (top) to 1 (bottom). Default 0.5.

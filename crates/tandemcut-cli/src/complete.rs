@@ -73,7 +73,7 @@ pub fn wanted(cli: &Command, words: &[String]) -> Option<Wanted> {
     let mut project = None;
     let mut give = |arg: &Arg, value: &str| {
         if arg.get_id() == "project" {
-            project = Some(PathBuf::from(value));
+            project = Some(unquote(value));
         }
     };
     for word in before {
@@ -139,6 +139,24 @@ pub fn wanted(cli: &Command, words: &[String]) -> Option<Wanted> {
         kind: Kind::of(arg)?,
         project,
     })
+}
+
+/// A path as the shell has it on the line, before the shell reads it: quotes around it,
+/// spaces after a backslash and a leading `~/` are read as the shell would (bash hands the word
+/// over as typed).
+fn unquote(word: &str) -> PathBuf {
+    let bare = match word.as_bytes() {
+        [q @ (b'\'' | b'"'), .., last] if last == q && word.len() > 1 => &word[1..word.len() - 1],
+        _ => word,
+    };
+    let bare = bare.replace("\\ ", " ");
+    match bare.strip_prefix("~/") {
+        Some(rest) => match std::env::var_os("HOME") {
+            Some(home) => Path::new(&home).join(rest),
+            None => PathBuf::from(bare),
+        },
+        None => PathBuf::from(bare),
+    }
 }
 
 /// The option of `cmd` called `--name`, when it takes a value.
@@ -246,8 +264,17 @@ fn short(text: &str) -> String {
     }
 }
 
+/// The largest project file `complete-ids` reads: a project is far smaller, so a bigger file is
+/// not one.
+const PROJECT_MAX: u64 = 64 << 20;
+
 /// `tandemcut complete-ids -- <words>`: the IDs the word at the cursor can be, one
 /// `id<TAB>description` a line. Silent, with nothing printed, whenever there is nothing to offer.
+///
+/// The project can come from any folder the user is in, a cloned one included, so nothing in it
+/// is trusted: only IDs a shell takes as they are ([`plain_id`]) are printed, control characters
+/// in descriptions become spaces so they cannot reach the terminal, and a `--project` that is not
+/// a file of a sensible size (a link to `/dev/zero`, a pipe) is not opened.
 pub fn print(cli: &Command, words: &[String], dir: &Path) {
     let Some(wanted) = wanted(cli, words) else {
         return;
@@ -259,22 +286,67 @@ pub fn print(cli: &Command, words: &[String], dir: &Path) {
             Err(_) => return,
         },
     };
+    let a_file = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= PROJECT_MAX);
+    if !a_file {
+        return;
+    }
     let Ok(project) = tandemcut_core::read_file(&path) else {
         return;
     };
     for (id, about) in ids(wanted.kind, &project, &path) {
-        // A tab or a line break in an ID would break the shell's reading of the list.
-        if !id.contains(['\t', '\n']) {
-            println!("{id}\t{}", about.replace(['\t', '\n'], " "));
+        if plain_id(&id) {
+            let about: String = about
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            println!("{id}\t{about}");
         }
     }
 }
 
+/// Whether a shell can take `id` as it is: letters, digits, `_` and `-`, not first a `-`. The IDs
+/// tandemcut makes are all such; a hand-edited file can hold any string, and one with `$(…)`,
+/// `;` or a space would run or split when a shell's completion inserts it.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `cmd` without its hidden subcommands and arguments: clap's scripts offer those too
+/// (`complete-ids`, `preview-copy`, `help-markdown`).
+fn visible(cmd: &Command) -> Command {
+    let mut out = Command::new(cmd.get_name().to_owned())
+        .args(cmd.get_arguments().filter(|a| !a.is_hide_set()).cloned())
+        .visible_aliases(
+            cmd.get_visible_aliases()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+        .disable_help_subcommand(cmd.is_disable_help_subcommand_set())
+        .disable_help_flag(cmd.is_disable_help_flag_set())
+        .disable_version_flag(cmd.is_disable_version_flag_set());
+    if let Some(about) = cmd.get_about() {
+        out = out.about(about.clone());
+    }
+    if let Some(version) = cmd.get_version() {
+        out = out.version(version.to_owned());
+    }
+    for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+        out = out.subcommand(visible(sub));
+    }
+    out
+}
+
 /// The completion script for `shell`: clap's, wrapped so that IDs come from `complete-ids`
 /// first. Other shells get clap's script as it is.
-pub fn script(shell: Shell, cli: &mut Command) -> String {
+pub fn script(shell: Shell, cli: &Command) -> String {
+    let mut shown = visible(cli);
     let mut out = Vec::new();
-    clap_complete::generate(shell, cli, "tandemcut", &mut out);
+    clap_complete::generate(shell, &mut shown, "tandemcut", &mut out);
+    let cli = &shown;
     let script = String::from_utf8_lossy(&out).into_owned();
     match shell {
         Shell::Bash => {
@@ -320,14 +392,22 @@ pub fn each_arg<'a>(cmd: &'a Command, f: &mut impl FnMut(&'a Arg)) {
 }
 
 const BASH: &str = r#"# IDs from the project (tandemcut complete-ids), then clap's completion.
+# Each ID is matched in a loop, never through `compgen -W`, which would expand `$(...)` in it.
 _tandemcut_ids() {
-    local ids cur
+    local ids cur id rest pre=""
     ids="$(command tandemcut complete-ids -- "${COMP_WORDS[@]:0:COMP_CWORD+1}" 2>/dev/null)"
     if [[ -n "$ids" ]]; then
         cur="${COMP_WORDS[COMP_CWORD]}"
         [[ "$cur" == "=" ]] && cur=""
-        local IFS=$'\n'
-        COMPREPLY=($(compgen -W "$(printf '%s\n' "$ids" | cut -f1)" -- "$cur"))
+        if [[ "$cur" == --*=* ]]; then
+            [[ "$COMP_WORDBREAKS" == *=* ]] || pre="${cur%%=*}="
+            cur="${cur#*=}"
+        fi
+        COMPREPLY=()
+        while IFS=$'\t' read -r id rest; do
+            [[ "$id" == "$cur"* ]] && COMPREPLY+=("$pre$id")
+        done <<< "$ids"
+        type compopt >/dev/null 2>&1 && compopt +o default +o bashdefault 2>/dev/null
         return 0
     fi
     _tandemcut "$@"
@@ -337,9 +417,10 @@ _tandemcut_ids() {
 const ZSH: &str = r#"# IDs from the project (tandemcut complete-ids), then clap's completion.
 _tandemcut() {
     local -a ids
-    ids=(${(f)"$(command tandemcut complete-ids -- "${(@)words[1,CURRENT]}" 2>/dev/null)"})
+    ids=(${(f)"$(command tandemcut complete-ids -- "${(@Q)words[1,CURRENT]}" 2>/dev/null)"})
     if (( ${#ids} )); then
         ids=("${(@)ids/$'\t'/:}")
+        [[ $PREFIX == --*=* ]] && compset -P '*='
         _describe -t ids 'ID' ids
         return
     fi
@@ -369,7 +450,9 @@ mod tests {
         cli.build();
         let mut tagged = 0;
         each_arg(&cli, &mut |arg| {
-            let named = ["id", "track", "into", "clip", "asset", "to_track", "job"];
+            let named = [
+                "id", "track", "into", "clip", "asset", "to_track", "job", "font",
+            ];
             if Kind::of(arg).is_some() {
                 tagged += 1;
             } else if named.contains(&arg.get_id().as_str())

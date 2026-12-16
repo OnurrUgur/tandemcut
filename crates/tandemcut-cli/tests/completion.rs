@@ -236,12 +236,22 @@ fn path_with_binary() -> String {
     format!("{}:{path}", bin.display())
 }
 
+/// Whether `shell` is installed. On CI it must be (the workflow installs fish), so a missing
+/// shell fails there rather than passing unseen; elsewhere its test is skipped, said on stderr.
 fn shell_exists(shell: &str) -> bool {
-    Command::new(shell)
+    let here = Command::new(shell)
         .arg("-c")
         .arg("exit 0")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    if !here {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{shell} is not installed on CI"
+        );
+        eprintln!("no {shell} here; skipped");
+    }
+    here
 }
 
 /// Runs `script` in `shell` in the sample project, with the completion script in `$1`.
@@ -267,7 +277,6 @@ fn run_shell(shell: &str, dir: &Path, completion: &str, script: &str) -> String 
 #[test]
 fn bash_offers_ids_and_still_completes_commands() {
     if !shell_exists("bash") {
-        eprintln!("no bash here; skipped");
         return;
     }
     let dir = sample("bash");
@@ -288,7 +297,11 @@ t tandemcut clip move c_1 --track t_m
 t tandemcut transcribe --into = ""
 t tandemcut mar
 t tandemcut clip trim c_1 --ou
-complete -p tandemcut"#,
+complete -p tandemcut
+t tandemcut marker rm zz
+COMP_WORDBREAKS=$' \t\n'
+t tandemcut transcribe --into=
+t tandemcut marker rm --project "'film.tandem.json'" m"#,
     );
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[0], "m_1 m_2");
@@ -297,12 +310,16 @@ complete -p tandemcut"#,
     assert_eq!(lines[3], "marker");
     assert_eq!(lines[4], "--out");
     assert!(lines[5].contains("-F _tandemcut_ids"), "{out}");
+    // IDs exist but none starts with `zz`: nothing, not the folder's files.
+    assert_eq!(lines[6], "");
+    // Where `=` does not split words (bash 3.2 on macOS can), the option stays in the word.
+    assert_eq!(lines[7], "--into=t_subs");
+    assert_eq!(lines[8], "m_1 m_2");
 }
 
 #[test]
 fn zsh_offers_ids_with_their_descriptions() {
     if !shell_exists("zsh") {
-        eprintln!("no zsh here; skipped");
         return;
     }
     let dir = sample("zsh");
@@ -317,16 +334,24 @@ fn zsh_offers_ids_with_their_descriptions() {
 source "$1"
 _describe() { print -rl -- "${(@P)${@[-1]}}" }
 _tandemcut_clap() { print -r -- clap }
+compset() { print -r -- "compset $*"; PREFIX=${PREFIX#*=} }
 words=(tandemcut marker rm ''); CURRENT=4; _tandemcut
-words=(tandemcut mar); CURRENT=2; _tandemcut"#,
+words=(tandemcut mar); CURRENT=2; _tandemcut
+words=(tandemcut transcribe --into=); CURRENT=3; PREFIX=--into=; _tandemcut; PREFIX=
+mkdir -p sub; cd sub
+words=(tandemcut marker rm --project "'../film.tandem.json'" ''); CURRENT=6; _tandemcut"#,
     );
-    assert_eq!(out, "m_1:1:12.500 cut here\nm_2:0:03.000\nclap\n");
+    assert_eq!(
+        out,
+        "m_1:1:12.500 cut here\nm_2:0:03.000\nclap\n\
+         compset -P *=\nt_subs:subtitle\n\
+         m_1:1:12.500 cut here\nm_2:0:03.000\n"
+    );
 }
 
 #[test]
 fn fish_offers_ids_for_arguments_and_options() {
     if !shell_exists("fish") {
-        eprintln!("no fish here; skipped");
         return;
     }
     let dir = sample("fish");
@@ -350,4 +375,123 @@ complete -C 'tandemcut mar'"#,
     assert_eq!(parts[1], "t_main\tvideo\nt_music\taudio\n");
     assert_eq!(parts[2], "--into=t_subs\tsubtitle\n");
     assert!(parts[3].starts_with("marker\t"), "{out}");
+}
+
+/// IDs a shell could run or split (`$(…)`, `;`, a space, a leading `-`) are never printed, and
+/// control characters in the words about an ID (terminal escapes, tabs) become spaces (#166).
+#[test]
+fn ids_a_shell_could_run_are_left_out_and_escapes_are_blanked() {
+    let dir = sample("unsafe");
+    let d = &dir.0;
+    let file = d.join("film.tandem.json");
+    let mut project: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    project["markers"] = serde_json::json!([
+        {"id": "$(touch pwned)", "time": 1, "label": "a"},
+        {"id": "m_1;touch pwned", "time": 1, "label": "b"},
+        {"id": "-rf", "time": 1, "label": "c"},
+        {"id": "m 2", "time": 1, "label": "d"},
+        {"id": "m_9", "time": 2, "label": "red\u{1b}[31m\tnext\nline"},
+    ]);
+    std::fs::write(&file, serde_json::to_string(&project).unwrap()).unwrap();
+    assert_eq!(
+        ok(d, &["complete-ids", "--", "tandemcut", "marker", "rm", ""]),
+        "m_9\t0:02.000 red [31m next line\n"
+    );
+    assert!(!d.join("pwned").exists());
+}
+
+/// Runs `complete-ids` for `line` in `dir` and fails if it has not ended within ten seconds:
+/// reading `/dev/zero` or a pipe as a project or a job record would never end.
+#[cfg(unix)]
+fn ids_soon(dir: &Path, line: &[&str]) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tandemcut"))
+        .args(["complete-ids", "--", "tandemcut"])
+        .args(line)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("{line:?} still running after ten seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A project or a job record that is a device, a pipe or a link to one gives nothing, at once.
+#[cfg(unix)]
+#[test]
+fn a_device_or_a_pipe_never_holds_up_the_tab_key() {
+    let dir = sample("devices");
+    let d = &dir.0;
+    let jobs = d.join(".film.tandem.jobs");
+    std::os::unix::fs::symlink("/dev/zero", jobs.join("jzero.json")).unwrap();
+    assert_eq!(
+        ids_soon(d, &["render", "status", ""]),
+        "j19c1f2a3b4c00042\tdone film.mp4\n"
+    );
+    assert_eq!(
+        ids_soon(d, &["marker", "rm", "--project", "/dev/zero", ""]),
+        ""
+    );
+    let elsewhere = Scratch::new("devices-elsewhere");
+    let e = &elsewhere.0;
+    std::os::unix::fs::symlink("/dev/zero", e.join("zero.tandem.json")).unwrap();
+    assert_eq!(ids_soon(e, &["marker", "rm", ""]), "");
+    let fifo = d.join("pipe.tandem.json");
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    if made.is_ok_and(|s| s.success()) {
+        let fifo = fifo.to_str().unwrap();
+        assert_eq!(ids_soon(d, &["marker", "rm", "--project", fifo, ""]), "");
+    }
+}
+
+/// A `--project` value as the shell's line holds it, quoted or under `~`, is read as the shell
+/// would read it.
+#[test]
+fn a_quoted_project_on_the_line_is_unquoted() {
+    let dir = sample("quoted");
+    let d = &dir.0;
+    let spaced = d.join("my film.tandem.json");
+    std::fs::copy(d.join("film.tandem.json"), &spaced).unwrap();
+    let elsewhere = Scratch::new("quoted-elsewhere");
+    let e = &elsewhere.0;
+    let spaced = spaced.to_str().unwrap();
+    for project in [
+        format!("'{spaced}'"),
+        format!("\"{spaced}\""),
+        spaced.replace(' ', "\\ "),
+    ] {
+        assert_eq!(
+            ids(e, &["marker", "rm", "--project", &project, ""]),
+            ["m_1", "m_2"],
+            "{project}"
+        );
+    }
+}
+
+/// The scripts offer no hidden command or option: `complete-ids`, `preview-copy` and
+/// `help-markdown` are for tandemcut itself and its docs (#166).
+#[test]
+fn hidden_commands_are_not_offered() {
+    let dir = Scratch::new("hidden");
+    for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
+        let script = ok(&dir.0, &["completions", shell]);
+        for hidden in ["preview-copy", "help-markdown"] {
+            assert!(!script.contains(hidden), "{shell} offers {hidden}");
+        }
+        for line in script.lines().filter(|l| l.contains("complete-ids")) {
+            assert!(
+                line.trim_start().starts_with('#')
+                    || line.contains("command tandemcut complete-ids"),
+                "{shell} offers complete-ids: {line}"
+            );
+        }
+    }
 }
