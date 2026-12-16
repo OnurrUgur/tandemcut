@@ -659,10 +659,49 @@ async fn undo_and_redo_need_a_read_first() {
         let blind = call(&client, tool, json!({})).await;
         assert_eq!(data(&blind)["error"]["code"], "READ_FIRST", "{tool}");
         assert!(text(&blind).contains("open_project"), "{}", text(&blind));
+        assert!(text(&blind).contains("history"), "{}", text(&blind));
     }
     let named = call(&client, "undo", json!({"by": "human"})).await;
     assert_eq!(data(&named)["error"]["code"], "READ_FIRST");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    client.cancel().await.unwrap();
+}
+
+/// After a restart the connection is new: `history` shows the old session's ID in its text and
+/// is read enough for `undo {"session": …}`, though not for an edit (#142).
+#[tokio::test]
+async fn after_a_restart_history_is_enough_to_undo_an_old_session() {
+    let scratch = Scratch::new("undo-after-restart");
+    let first = connect(&scratch.0).await;
+    talk_without_media(&first).await;
+    ok(&first, "add_track", json!({"track": {"kind": "video"}})).await;
+    let old = ok(&first, "history", json!({})).await["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    first.cancel().await.unwrap();
+    let path = scratch.path("film.tandem.json");
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(!before["tracks"].as_array().unwrap().is_empty(), "{before}");
+
+    let client = connect(&scratch.0).await;
+    let listed = call(&client, "history", json!({})).await;
+    let listing = text(&listed);
+    let header = format!("\nSession {old}:\n  #");
+    assert!(listing.contains(&header), "{listing}");
+    // History is not a read of the project: an edit still asks for one.
+    let blind = call(&client, "add_track", json!({"track": {"kind": "audio"}})).await;
+    assert_eq!(
+        data(&blind)["error"]["code"],
+        "READ_FIRST",
+        "{}",
+        text(&blind)
+    );
+
+    let undone = ok(&client, "undo", json!({"session": old})).await;
+    assert!(undone["rev"].as_u64().is_some(), "{undone}");
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(after["tracks"], json!([]), "{after}");
     client.cancel().await.unwrap();
 }
 
@@ -2071,6 +2110,74 @@ async fn caption_only_style_fields_on_a_title_warn() {
     client.cancel().await.unwrap();
 }
 
+/// Text far too large, an outline wider than its text and a huge scale are refused, naming the
+/// limit, instead of drawing nothing (#145).
+#[tokio::test]
+async fn out_of_range_text_sizes_are_refused() {
+    let scratch = Scratch::new("style-bounds");
+    let client = connect(&scratch.0).await;
+    ok(&client, "new_project", json!({"name": "film"})).await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_title", "kind": "text"}}),
+    )
+    .await;
+    ok(
+        &client,
+        "add_track",
+        json!({"track": {"id": "t_subs", "kind": "subtitle"}}),
+    )
+    .await;
+    let refused = |out: &rmcp::model::CallToolResult, limit: &str| {
+        assert_eq!(out.is_error, Some(true), "{}", text(out));
+        assert_eq!(data(out)["error"]["code"], "INVALID", "{}", text(out));
+        assert!(text(out).contains(limit), "{}", text(out));
+    };
+    let big = call(
+        &client,
+        "add_text",
+        json!({"track": "t_title", "clip": {"text": "Hello", "start": 0, "duration": 2,
+            "style": {"size": 1e7}}}),
+    )
+    .await;
+    refused(&big, "size must be at most 4 times the output height");
+
+    ok(
+        &client,
+        "add_text",
+        json!({"track": "t_title", "clip": {"text": "Hello", "start": 0, "duration": 2,
+            "style": {"size": 40}}}),
+    )
+    .await;
+    let outline = call(
+        &client,
+        "set_text",
+        json!({"id": "c_1", "style": {"size": 40, "outline": 1e5}}),
+    )
+    .await;
+    refused(&outline, "outline must be at most the text size (40 px)");
+    let scale = call(
+        &client,
+        "set_clip",
+        json!({"id": "c_1", "transform": {"scale": 1e4}}),
+    )
+    .await;
+    refused(&scale, "scale must be at most 20");
+
+    let captions = call(
+        &client,
+        "set_track",
+        json!({"id": "t_subs", "style": {"size": 1e7}}),
+    )
+    .await;
+    refused(
+        &captions,
+        "$.tracks[1].style.size: size must be at most 4 times",
+    );
+    client.cancel().await.unwrap();
+}
+
 /// The style a subtitle track has in the project file.
 fn track_style(dir: &Path, track: &str) -> Value {
     let project: Value =
@@ -2120,9 +2227,12 @@ async fn style_captions_gives_a_track_a_preset_sized_for_the_project() {
             text(&styled)
         );
         // The same style `tandemcut subs style` writes: sized for 1080 px high, font kept.
-        let expected =
-            tandemcut_core::caption::preset(preset, &settings, Some("a_font".to_owned()), None)
-                .unwrap();
+        let expected = tandemcut_core::caption::preset(
+            preset,
+            &settings,
+            Some(&serde_json::from_value(json!({"font": "a_font"})).unwrap()),
+        )
+        .unwrap();
         let written: tandemcut_core::Style =
             serde_json::from_value(track_style(&scratch.0, "t_subs")).unwrap();
         assert_eq!(written, expected, "{preset}");
@@ -2206,7 +2316,8 @@ async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
 
 /// Like every edit, `style_captions` answers `READ_FIRST` on a connection that has not read the
 /// project, whatever its tracks are; it keeps an installed font family as well as a font asset,
-/// and a call that changes nothing says only that (#157).
+/// and style fields this version does not know (#163); a call that changes nothing says only
+/// that (#157).
 #[tokio::test]
 async fn style_captions_reads_first_and_keeps_the_family() {
     // Without a project to open, it says so, as every edit does, rather than asking for a read
@@ -2245,7 +2356,7 @@ async fn style_captions_reads_first_and_keeps_the_family() {
             &scratch,
             "add_track",
             json!({"track": {"id": id, "kind": "subtitle",
-                "style": {"family": "Helvetica", "size": 30}}}),
+                "style": {"family": "Helvetica", "size": 30, "extra_field": 7}}}),
         );
     }
     let before = std::fs::read_to_string(&path).unwrap();
@@ -2272,6 +2383,7 @@ async fn style_captions_reads_first_and_keeps_the_family() {
     );
     let style = track_style(&scratch.0, "t_en");
     assert_eq!(style["family"], "Helvetica", "{style}");
+    assert_eq!(style["extra_field"], 7, "{style}");
     assert_eq!(style["size"], 36, "{style}");
     let again = call(
         &client,

@@ -171,12 +171,13 @@ Tools: `contact_sheet`, `preview_frame`.
 
 One connection is one session: `undo {"session": "this"}` takes back everything the agent
 changed since Claude Code started the server, transcriptions included, in one step. After a
-restart the connection is new, so the agent reads `history` to find the session it wants by its
-changes, reads the project with `summary` (an undo on a new connection is refused with
-`READ_FIRST` until it has), and passes the session's ID. It takes back your own changes only when
-you ask. If you changed the same thing since, nothing changes and it tells you (see `CONFLICT` below).
+restart the connection is new, so the agent reads `history`, which lists the changes under the
+ID of the session that made them, and passes that ID: `undo {"session": "<ID>"}`. Reading
+`history` is enough for an undo; an edit still needs `summary`. It takes back your own changes
+only when you ask. If you changed the same thing since, nothing changes and it tells you (see
+`CONFLICT` below).
 
-Tools: `history`, `summary`, `undo`.
+Tools: `history`, `undo`.
 
 ## What the agent can't do yet
 
@@ -190,8 +191,9 @@ Tools: `history`, `summary`, `undo`.
   far from a keyframe can take a second or two:
   [#113](https://github.com/OnurrUgur/tandemcut/issues/113).
 - **HEIC photos** show only one tile: [#107](https://github.com/OnurrUgur/tandemcut/issues/107).
-  **Damage in HEVC video** (iPhone video) goes unreported:
-  [#131](https://github.com/OnurrUgur/tandemcut/issues/131).
+  **Damage in HEVC video** (iPhone video) is found only in files that carry an MD5 picture
+  hash after each frame (x265's `hash=1`), which most cameras do not write; FFmpeg's HEVC
+  decoder gives no other sign ([#131](https://github.com/OnurrUgur/tandemcut/issues/131)).
 - **The whole Demo 2 scenario** has not been run end to end yet:
   [#125](https://github.com/OnurrUgur/tandemcut/issues/125).
 
@@ -201,9 +203,11 @@ A failed tool call comes back as a tool error with a code. The agent usually han
 itself; this is what they mean when you see them.
 
 - **`READ_FIRST`**: "read the project first with summary, get_project or open_project; then edit
-  with the rev it shows as base, or undo or redo". The agent tried to edit, undo or redo before
-  it read the project over this connection, so it cannot know what it would change. It should
-  call `summary` and try again. Nothing was changed.
+  with the rev it shows as base, or undo or redo". The agent tried to edit before it read the
+  project over this connection, so it cannot know what it would change. It should call `summary`
+  and try again. An undo or redo says "read the project or its changes first with history,
+  summary, get_project or open_project; then undo or redo": for those, `history` is enough.
+  Nothing was changed.
 - **`CONFLICT`**: "CONFLICT: what this edit touches changed since your revision.", followed by
   what the file has now and who changed it, and "Nothing was changed." Someone, you in the app or
   another tool, changed the same thing after the agent read it. The agent should read the project

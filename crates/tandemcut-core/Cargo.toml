@@ -23,6 +23,7 @@ test-hooks = []
 
 [dev-dependencies]
 tandemcut-core = { path = ".", features = ["test-hooks"] }
+proptest.workspace = true
 
 [lints]
 workspace = true
