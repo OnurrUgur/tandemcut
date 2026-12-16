@@ -105,10 +105,10 @@ pub fn plan(
         };
         if !fits {
             return Err(format!(
-                "{} is {} and {track} is a {} track; put it on {} track",
+                "{} is {} and {track} is {} track; put it on {} track",
                 file.display(),
                 article(probed.kind),
-                track_kind_name(kind),
+                track_article(kind),
                 if probed.kind == AssetKind::Audio {
                     "an audio"
                 } else {
@@ -184,12 +184,13 @@ pub fn article(kind: AssetKind) -> &'static str {
     }
 }
 
-fn track_kind_name(kind: TrackKind) -> &'static str {
+/// A track kind with its article, for "is an audio track" (#163).
+fn track_article(kind: TrackKind) -> &'static str {
     match kind {
-        TrackKind::Video => "video",
-        TrackKind::Audio => "audio",
-        TrackKind::Text => "text",
-        TrackKind::Subtitle => "subtitle",
+        TrackKind::Video => "a video",
+        TrackKind::Audio => "an audio",
+        TrackKind::Text => "a text",
+        TrackKind::Subtitle => "a subtitle",
     }
 }
 
@@ -389,7 +390,10 @@ mod tests {
             &none,
         )
         .unwrap_err();
-        assert!(e.contains("put it on a video track"), "{e}");
+        assert_eq!(
+            e,
+            "/w/a.mp4 is a video and t_a is an audio track; put it on a video track"
+        );
         let e = plan(&project, path, &[video], &request("t_x"), &none).unwrap_err();
         assert_eq!(e, "no track with ID t_x");
         let two = Request {

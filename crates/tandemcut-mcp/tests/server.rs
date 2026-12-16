@@ -2120,9 +2120,12 @@ async fn style_captions_gives_a_track_a_preset_sized_for_the_project() {
             text(&styled)
         );
         // The same style `tandemcut subs style` writes: sized for 1080 px high, font kept.
-        let expected =
-            tandemcut_core::caption::preset(preset, &settings, Some("a_font".to_owned()), None)
-                .unwrap();
+        let expected = tandemcut_core::caption::preset(
+            preset,
+            &settings,
+            Some(&serde_json::from_value(json!({"font": "a_font"})).unwrap()),
+        )
+        .unwrap();
         let written: tandemcut_core::Style =
             serde_json::from_value(track_style(&scratch.0, "t_subs")).unwrap();
         assert_eq!(written, expected, "{preset}");
@@ -2206,7 +2209,8 @@ async fn style_captions_without_a_subtitle_track_says_how_to_add_one() {
 
 /// Like every edit, `style_captions` answers `READ_FIRST` on a connection that has not read the
 /// project, whatever its tracks are; it keeps an installed font family as well as a font asset,
-/// and a call that changes nothing says only that (#157).
+/// and style fields this version does not know (#163); a call that changes nothing says only
+/// that (#157).
 #[tokio::test]
 async fn style_captions_reads_first_and_keeps_the_family() {
     // Without a project to open, it says so, as every edit does, rather than asking for a read
@@ -2245,7 +2249,7 @@ async fn style_captions_reads_first_and_keeps_the_family() {
             &scratch,
             "add_track",
             json!({"track": {"id": id, "kind": "subtitle",
-                "style": {"family": "Helvetica", "size": 30}}}),
+                "style": {"family": "Helvetica", "size": 30, "extra_field": 7}}}),
         );
     }
     let before = std::fs::read_to_string(&path).unwrap();
@@ -2272,6 +2276,7 @@ async fn style_captions_reads_first_and_keeps_the_family() {
     );
     let style = track_style(&scratch.0, "t_en");
     assert_eq!(style["family"], "Helvetica", "{style}");
+    assert_eq!(style["extra_field"], 7, "{style}");
     assert_eq!(style["size"], 36, "{style}");
     let again = call(
         &client,
