@@ -32,7 +32,7 @@ ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", 
 schemars = { version = "1.2", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
-json-patch = "5"
+json-patch = "6"
 pkg-config = "0.3"
 # Generated edit sequences for the core's undo and sync guarantees (#129). Dev only; no fork or
 # timeout support, so no extra process crates.
